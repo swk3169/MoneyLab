@@ -408,6 +408,156 @@ def test_diagnostic_seeds_are_distinct_from_stage1():
     assert len({D.STAGE1_SEED, D.DA_SEED, D.DB_SEED, D.DC_SEED}) == 4
 
 
+# --- D-a report, verification, seed check -------------------------------------------------------------------
+
+def test_band_and_two_sided_p():
+    lo, hi = D.nominal_band(0.05, 2000)
+    assert lo == pytest.approx(0.05 - 2 * math.sqrt(0.05 * 0.95 / 2000)) and hi > 0.05
+    assert D.two_sided_p(0.0, 0.0) == 1.0 and D.two_sided_p(0.1, 0.0) == 0.0 and D.two_sided_p(None, 1.0) is None
+    assert D.two_sided_p(1.96, 1.0) == pytest.approx(0.05, abs=1e-3)
+
+
+def _fake_da_records(reps: int, abnormal: dict[str, float], drop: tuple[str, ...] = ()) -> list[dict]:
+    """Records of one window '300': every cell has p = (k + 0.5) / reps (exact size at both alphas)
+    unless `abnormal` gives it a constant p."""
+    cells = [f"{r}.h1" for r in ("L0", "L1", "L2", "L3", "L4", "L5")] + [f"{r}.fut" for r in D.DA_FUTILITY]
+    out = []
+    for k in range(reps):
+        u = (k + 0.5) / reps
+        row = {}
+        for c in cells:
+            if c.split(".")[0] in drop:
+                continue
+            p = abnormal.get(c, u)
+            row[c] = {"p": {b: [p, p, 0.01] for b in ("5", "20", "60")}}
+        out.append({"300": row})
+    return out
+
+
+def test_da_report_attributes_the_first_abnormal_rung():
+    recs = _fake_da_records(400, {"L2.h1": 0.9, "L3.h1": 0.9, "L4.h1": 0.9, "L5.h1": 0.9})
+    rep = D.da_report({"all": recs})
+    assert rep["evidence"].startswith("SYNTHETIC / NOT_EVIDENCE")
+    assert rep["h_a0"]["stop_and_investigate"] is False and rep["h_a0"]["checks"] == 2 * 2 * 3 * 2
+    assert rep["steps"]["family_size"] == (5 + 3) * 1 * 2 and rep["steps"]["complete"]
+    h1 = rep["first_occurrence"]["h1.n300.0.05"]
+    assert h1["attributed"] == "L2" and h1["status"] == "attributed" and h1["factor"].startswith("position")
+    # at 0.0125 the same drop (0.0125 -> 0) is z ~ -2.2 with 400 replications: abnormal but not Holm-significant
+    low = rep["first_occurrence"]["h1.n300.0.0125"]
+    assert low["first_abnormal"] == "L2" and low["attributed"] is None and low["status"].startswith("abnormal")
+    for a in ("0.05", "0.0125"):
+        assert rep["first_occurrence"][f"fut.n300.{a}"]["status"] == "no abnormal rung"
+    cell = rep["cells"]["300"]["L2.h1.b20.centred.0.05"]
+    assert cell["reject"]["estimate"] == 0.0 and cell["reject_outside"] and cell["abnormal"]
+    assert rep["cells"]["300"]["L1.h1.b20.centred.0.05"]["abnormal"] is False
+    assert all(not t["holm_reject"] for t in rep["method_effects"]["tests"])        # identical methods here
+    assert rep["block_effects"]["L2.h1.n300.centred.0.05"]["monotone"] is False
+    # a set still missing: its steps count as p = 1 and the result is marked interim
+    basic = D.da_report({"basic": _fake_da_records(400, {"L2.h1": 0.9, "L3.h1": 0.9}, drop=("L4", "L5"))})
+    assert basic["steps"]["complete"] is False and basic["steps"]["family_size"] == 16
+    assert basic["first_occurrence"]["h1.n300.0.05"]["attributed"] == "L2"
+    assert basic["first_occurrence"]["h1.n300.0.05"]["interim"] is True
+    # an abnormal L0 stops the interpretation
+    bad = D.da_report({"all": _fake_da_records(400, {"L0.h1": 0.001})})
+    assert bad["h_a0"]["stop_and_investigate"] and bad["first_occurrence"]["h1.n300.0.05"]["l0_abnormal"]
+
+
+def test_merge_da_records_keeps_replications_paired():
+    basic = D.DaConfig(rungs=D.DA_BASIC, windows=(300,), blocks=(20.0,), bootstrap=9)
+    ext = replace_cfg(basic, rungs=D.DA_EXTENDED)
+    b = [D.da_replication(basic, s) for s in (1, 2)]
+    e = [D.da_replication(ext, s) for s in (1, 2)]
+    merged = D.merge_da_records(b, e)
+    assert set(merged[0]["300"]) == D.DA_SET_CELLS["basic"] | D.DA_SET_CELLS["extended"]
+    assert merged[1]["300"]["L4.h1"] == e[1]["300"]["L4.h1"]
+    with pytest.raises(ValueError):
+        D.merge_da_records(b, e[:1])
+    with pytest.raises(ValueError):
+        D.merge_da_records(b, b)
+
+
+def test_da_anchor_table_separates_truth_se_from_mc_se():
+    rec = {"p": {"20": {"p1": [0.01, 0.2], "p_fut_e0": [0.5, 0.5], "p_maxt": [0.6, 0.4]}}}
+    anchor = {"scenario": "x", "anchor": {"checked": 4, "identical": 4}, "records": [rec] * 4}
+    t = D.da_anchor_table(anchor, {"sr": 0.0, "se": 0.01})
+    na = t["rows"]["p1.b20.centred.0.05"]["normal_approx"]
+    assert na["expected"] == pytest.approx(0.05) and na["difference"] == pytest.approx(0.95)
+    assert na["truth_se_rate"] == pytest.approx(NormalDistPdf(1.6448536) * math.sqrt(2227 / 365) * 0.01, rel=1e-4)
+    assert t["rows"]["p1.b20.studentized.0.05"]["reject"]["estimate"] == 0.0 and t["bit_identical_all"]
+    assert "normal_approx" not in t["rows"]["p_maxt.b20.centred.0.05"]
+    assert D.da_anchor_table({**anchor, "anchor": {"checked": 4, "identical": 3}})["bit_identical_all"] is False
+
+
+def NormalDistPdf(x: float) -> float:
+    return math.exp(-x * x / 2) / math.sqrt(2 * math.pi)
+
+
+def _run_da_set(out: Path, set_name: str, reps: int = 3) -> None:
+    assert D.main(["da", "--set", set_name, "--reps", str(reps), "--windows", "300", "--blocks", "20", "60",
+                   "--bootstrap", "9", "--workers", "1", "--pilot", "--out", str(out)]) == 0
+
+
+def test_da_verify_report_cli_round_trip(tmp_path, capsys):
+    b, e = tmp_path / "b", tmp_path / "e"
+    _run_da_set(b, "basic")
+    _run_da_set(e, "extended")
+    commit = json.loads((b / "manifest.json").read_text(encoding="utf-8"))["git"]["commit"]
+    common = ["--reps", "3", "--workers", "1", "--bootstrap", "9", "--windows", "300", "--blocks", "20", "60",
+              "--pilot", "--commit", commit]
+    probs = D.da_verify(b, "basic", commit=commit, reps=3, workers=1, seed=D.DA_SEED, bootstrap=9, windows=[300],
+                        blocks=[20.0, 60.0], theta_min=0.3, pilot=True)
+    assert [x for x in probs if x != "uncommitted changes"] == []     # tests may run in a dirty tree
+    wrong = D.da_verify(b, "basic", commit=commit, reps=4, workers=1, seed=D.DA_SEED, bootstrap=9, windows=[300],
+                        blocks=[20.0, 60.0], theta_min=0.3, pilot=False)
+    assert any("reps" in x for x in wrong) and "pilot flag" in wrong
+    assert D.da_verify(e, "basic", commit=commit, reps=3, workers=1, seed=D.DA_SEED, bootstrap=9, windows=[300],
+                       blocks=[20.0, 60.0], theta_min=0.3, pilot=True)                 # wrong set is refused
+    capsys.readouterr()
+    rc = D.main(["da-verify", "--dir", str(e), "--set", "extended", *common])
+    assert rc in (0, 1) and capsys.readouterr().out.strip() in ("OK", "uncommitted changes")
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    assert D.main(["da-report", "--basic", str(b), "--extended", str(e)]) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["sets"] == ["basic", "extended"] and rep["replications"] == 3 and rep["steps"]["complete"]
+    assert len(rep["inputs"]) == 2 and sorted(p.name for p in tmp_path.rglob("*")) == before   # nothing written
+    # a corrupted result fails the checksum check
+    f = e / "da_extended.json"
+    f.write_bytes(f.read_bytes() + b" ")
+    assert any(x.startswith("checksum") for x in D.da_verify(
+        e, "extended", commit=commit, reps=3, workers=1, seed=D.DA_SEED, bootstrap=9, windows=[300],
+        blocks=[20.0, 60.0], theta_min=0.3, pilot=True))
+    # unpaired runs (different reps) are refused by the report
+    e2 = tmp_path / "e2"
+    _run_da_set(e2, "extended", reps=2)
+    with pytest.raises(ValueError):
+        D.main(["da-report", "--basic", str(b), "--extended", str(e2)])
+
+
+def test_da_seeds_are_the_seeds_the_ladder_uses():
+    cfg = D.DaConfig(rungs=("L1",), windows=(300,), blocks=(20.0,), bootstrap=9)
+    rep = derived_seed(D.DA_SEED, "D-a", "rep", "0")
+    seeds = D.da_seeds(D.DA_SEED, 1, (300,), (20.0,))
+    assert len(seeds["all"]) == 1 + 2 + 1 + 1 + 1 and seeds["all"][0] == rep
+    from moneylab.research.v06.synthetic import Path as SPath, add_drift, draw_noise, segment_market_positions
+    days = D.WARMUP + 300 + 3
+    path = SPath(*add_drift(D.GARCH_T, draw_noise(D.GARCH_T, days, seeds["paths"][0])))
+    market, _ = segment_market_positions(path, P.signals(path.log_close, "momentum", 60), "E0", D.WARMUP, D.WARMUP + 300)
+    assert D._da_series(cfg, rep)[300]["L1.h1"]["x"] == market
+
+
+def test_da_seedcheck_counts_every_stage1_seed(tmp_path, capsys):
+    s1 = tmp_path / "stage1"
+    _fake_stage1(s1)
+    sets = D.stage1_seed_sets(s1)
+    man = json.loads((s1 / "baseline" / "null_flat" / "manifest.json").read_text(encoding="utf-8"))
+    r0 = derived_seed(man["seed"], "null_flat", "rep", "0")
+    assert r0 in sets["paths"] and derived_seed(r0, "final", "b1", "R5") in sets["all"]
+    assert len(sets["all"]) == 1 + 4 + 2 * (2 + 4 + 3 * 5)
+    assert D.main(["da-seedcheck", "--stage1", str(s1), "--reps", "5"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["shared"] == 0 and res["da_seeds"] == 5 * (4 + 2 + 6) and res["stage1_seeds"] == len(sets["all"])
+
+
 def test_stage1_lookup_skips_manifest_only_units(tmp_path):
     (tmp_path / "baseline" / "a").mkdir(parents=True)
     (tmp_path / "baseline" / "a" / "manifest.json").write_text("{}", encoding="utf-8")

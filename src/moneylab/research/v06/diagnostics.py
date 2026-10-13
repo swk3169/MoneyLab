@@ -21,6 +21,8 @@ every resampled series (resample = the concatenated stationary-bootstrap blocks,
 statistic is t = (m - c) / se and the resampled pivot t* = (m* - m) / se*.
 
 Run: python -m moneylab.research.v06.diagnostics {da,db,dc} --help
+Read only (no files written): da-report (pre-registered D-a criteria, JSON on stdout), da-verify (one
+finished D-a job), da-seedcheck (D-a seeds against every Stage 1 seed).
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
+from statistics import NormalDist
 from typing import Any
 
 from moneylab import __version__
@@ -53,6 +56,7 @@ from moneylab.research.v06.procedures import (
     futility_delta,
     futility_pvalue,
     h1_pvalue,
+    holm,
     maxt_futility_pvalue,
     mean,
     randomization_pvalues,
@@ -494,6 +498,414 @@ def summarize_da(records: Sequence[dict[str, Any]], cfg: DaConfig) -> dict[str, 
                                 _hits(records, n, c, blk, mi, a), _hits(records, n, c, "20", mi, a))
         out[n] = {"cells": win, "paired": diffs}
     return out
+
+
+# --- D-a report: the pre-registered criteria (reads results only) -------------------------------------------
+
+DA_ALPHAS = (0.05, 0.0125)
+DA_HOLM_ALPHA = 0.05
+DA_PRIMARY_BLOCK = "20"                 # Stage 1 mean block: the configuration of the attribution steps
+DA_METHODS = ("centred", "studentized")
+DA_CHAINS = {"h1": ("L0", "L1", "L2", "L3", "L4", "L5"), "fut": DA_FUTILITY}
+DA_STEP_FACTOR = {
+    "L1": "noise (iid normal -> GARCH(1,1)-t4)",
+    "L2": "position construction (always long -> exogenous Markov long/flat)",
+    "L3": "position construction (spell structure of the M60 rule, shifted signal)",
+    "L4": "signal dependence (signal-return alignment)",
+    "L5": "trading costs (Stage 1 E0)",
+}
+DA_TWO_SE_TAIL = 0.0455                 # chance that one exact-size check falls outside alpha +- 2 SE
+DA_CRITERIA = (
+    "cell: each tail (reject p <= alpha, opposite p >= 1 - alpha) against alpha +- 2 SE, SE = sqrt(alpha(1-alpha)/n)",
+    "asymmetry A = opposite - reject, paired within replications; flagged when |A| > 2 SE",
+    "abnormal cell: a tail outside its band or a flagged asymmetry",
+    "H-a0: any L0 centred tail outside its band -> stop interpreting and investigate the implementation",
+    "attribution: block 20, centred; the first rung (L1 -> L5, futility L1 -> L3) that is abnormal AND whose "
+    "paired reject-tail difference from the previous rung is Holm-significant (family of all steps x N x alpha, "
+    "alpha_FWER 0.05) names the added factor; abnormal without a significant step = cumulative, not attributed",
+    "Holm while a set is missing: missing steps count as p = 1 (conservative); the final report has the full family",
+    "method effect: studentized - centred reject-tail difference, own Holm family (method-change candidate only)",
+    "block effect: blocks 5 and 60 against 20, paired; monotone when both differences exceed 2 SE in opposite "
+    "directions (block-length candidate only, descriptive)",
+    "L6 anchor: every checked replication must be bit-identical to Stage 1; rates are compared with the normal "
+    "approximation at the D-c truth, with the truth SE kept apart from the Monte Carlo SE",
+)
+
+
+def nominal_band(alpha: float, n: int) -> tuple[float, float]:
+    s = math.sqrt(alpha * (1 - alpha) / n)
+    return alpha - 2 * s, alpha + 2 * s
+
+
+def two_sided_p(estimate: float | None, se: float | None) -> float | None:
+    if estimate is None or se is None:
+        return None
+    if se > 0:
+        return math.erfc(abs(estimate / se) / math.sqrt(2))
+    return 1.0 if estimate == 0 else 0.0
+
+
+def _beyond_two_se(d: dict[str, Any] | None) -> bool:
+    if not d or d["estimate"] is None or d["se"] is None:
+        return False
+    return abs(d["estimate"]) > 2 * d["se"]
+
+
+def merge_da_records(*sets: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per replication, the cells of D-a sets run with the same seed and replication count (the same
+    replication index has the same paths and resamples, so differences across sets stay paired)."""
+    if len({len(s) for s in sets}) != 1:
+        raise ValueError("D-a sets have different replication counts")
+    out = []
+    for rows in zip(*sets):
+        rec: dict[str, Any] = {}
+        for row in rows:
+            for n, cells in row.items():
+                dup = set(rec.get(n, {})) & set(cells)
+                if dup:
+                    raise ValueError(f"cells {sorted(dup)} appear in more than one set")
+                rec.setdefault(n, {}).update(cells)
+        out.append(rec)
+    return out
+
+
+def _p_hits(records: Sequence[dict[str, Any]], n: str, cell: str, blk: str, method: int, alpha: float,
+            upper: bool = False) -> list[float | None]:
+    out: list[float | None] = []
+    for r in records:
+        c = r.get(n, {}).get(cell)
+        if c is None:
+            out.append(None)
+            continue
+        p = c["p"][blk][method]
+        out.append(float(p >= 1 - alpha) if upper else float(p <= alpha))
+    return out
+
+
+def _rate_of(hits: Sequence[float | None]) -> dict[str, float | int | None]:
+    return rate([h > 0 for h in hits if h is not None])
+
+
+def da_cell_table(records: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for n in sorted(records[0], key=int):
+        cells = sorted({c for r in records for c in r[n]})
+        blocks = sorted(records[0][n][cells[0]]["p"], key=float)
+        win: dict[str, Any] = {}
+        for c in cells:
+            for blk in blocks:
+                for mi, meth in enumerate(DA_METHODS):
+                    for a in DA_ALPHAS:
+                        rej = _p_hits(records, n, c, blk, mi, a)
+                        opp = _p_hits(records, n, c, blk, mi, a, upper=True)
+                        r_rate, o_rate = _rate_of(rej), _rate_of(opp)
+                        lo, hi = nominal_band(a, r_rate["n"])
+                        asym = paired_difference(opp, rej)
+                        row = {"reject": r_rate, "opposite": o_rate, "band": [lo, hi],
+                               "reject_outside": not lo <= r_rate["estimate"] <= hi,
+                               "opposite_outside": not lo <= o_rate["estimate"] <= hi,
+                               "asymmetry": asym, "asymmetry_flag": _beyond_two_se(asym)}
+                        row["abnormal"] = row["reject_outside"] or row["opposite_outside"] or row["asymmetry_flag"]
+                        win[f"{c}.b{blk}.{meth}.{a:g}"] = row
+        out[n] = win
+    return out
+
+
+def da_h_a0(cells: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    outside, checks = [], 0
+    for n, win in cells.items():
+        for key, row in win.items():
+            if key.startswith("L0.") and ".centred." in key:
+                checks += 2
+                for tail in ("reject", "opposite"):
+                    if row[f"{tail}_outside"]:
+                        outside.append({"n": n, "cell": key, "tail": tail, "rate": row[tail]["estimate"],
+                                        "band": row["band"]})
+    return {"checks": checks, "outside": outside, "expected_outside_by_chance": round(checks * DA_TWO_SE_TAIL, 2),
+            "stop_and_investigate": bool(outside)}
+
+
+def _step_key(kind: str, cur: str, prev: str, n: str, alpha: float, blk: str = DA_PRIMARY_BLOCK) -> str:
+    return f"{cur}.{kind}-{prev}.{kind}.n{n}.b{blk}.centred.{alpha:g}"
+
+
+def da_steps(records: Sequence[dict[str, Any]], windows: Sequence[str]) -> dict[str, Any]:
+    """Paired reject-tail differences between adjacent rungs (block 20, centred), one Holm family."""
+    tests = []
+    for kind, chain in DA_CHAINS.items():
+        for prev, cur in zip(chain, chain[1:]):
+            for n in windows:
+                for a in DA_ALPHAS:
+                    have = all(f"{x}.{kind}" in records[0].get(n, {}) for x in (prev, cur))
+                    d = paired_difference(_p_hits(records, n, f"{cur}.{kind}", DA_PRIMARY_BLOCK, 0, a),
+                                          _p_hits(records, n, f"{prev}.{kind}", DA_PRIMARY_BLOCK, 0, a)) if have else None
+                    tests.append({"key": _step_key(kind, cur, prev, n, a), "kind": kind, "rung": cur, "n": n,
+                                  "alpha": a, "difference": d,
+                                  "p": two_sided_p(d["estimate"], d["se"]) if d else None})
+    adj = holm([t["p"] if t["p"] is not None else 1.0 for t in tests])
+    for t, q in zip(tests, adj):
+        t["holm_p"] = q
+        t["holm_reject"] = t["p"] is not None and q <= DA_HOLM_ALPHA
+    return {"family_size": len(tests), "complete": all(t["p"] is not None for t in tests),
+            "missing_as": "p = 1 (conservative while a set is missing)", "alpha_fwer": DA_HOLM_ALPHA, "tests": tests}
+
+
+def da_first_occurrence(cells: dict[str, dict[str, Any]], steps: dict[str, Any]) -> dict[str, Any]:
+    idx = {t["key"]: t for t in steps["tests"]}
+    out: dict[str, Any] = {}
+    for kind, chain in DA_CHAINS.items():
+        for n in cells:
+            for a in DA_ALPHAS:
+                l0 = cells[n].get(f"L0.{kind}.b{DA_PRIMARY_BLOCK}.centred.{a:g}")
+                first, attributed, evaluated = None, None, "L0"
+                for prev, cur in zip(chain, chain[1:]):
+                    row = cells[n].get(f"{cur}.{kind}.b{DA_PRIMARY_BLOCK}.centred.{a:g}")
+                    if row is None:
+                        break
+                    evaluated = cur
+                    if row["abnormal"]:
+                        first = first or cur
+                        if idx[_step_key(kind, cur, prev, n, a)]["holm_reject"]:
+                            attributed = cur
+                            break
+                complete = evaluated == chain[-1] or attributed is not None
+                if attributed:
+                    status = "attributed"
+                elif first:
+                    status = "abnormal, not attributable to one step (cumulative)"
+                else:
+                    status = "no abnormal rung" if complete else "no abnormal rung among the rungs evaluated so far"
+                out[f"{kind}.n{n}.{a:g}"] = {
+                    "l0_abnormal": bool(l0 and l0["abnormal"]), "first_abnormal": first, "attributed": attributed,
+                    "factor": DA_STEP_FACTOR.get(attributed) if attributed else None, "evaluated_up_to": evaluated,
+                    "status": status, "interim": not steps["complete"]}
+    return out
+
+
+def da_method_effects(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    tests = []
+    for n in sorted(records[0], key=int):
+        for c in sorted({c for r in records for c in r[n]}):
+            for blk in sorted(records[0][n][c]["p"], key=float):
+                for a in DA_ALPHAS:
+                    d = paired_difference(_p_hits(records, n, c, blk, 1, a), _p_hits(records, n, c, blk, 0, a))
+                    tests.append({"key": f"{c}.n{n}.b{blk}.{a:g}", "difference": d,
+                                  "p": two_sided_p(d["estimate"], d["se"])})
+    adj = holm([t["p"] if t["p"] is not None else 1.0 for t in tests])
+    for t, q in zip(tests, adj):
+        t["holm_p"] = q
+        t["holm_reject"] = t["p"] is not None and q <= DA_HOLM_ALPHA
+    return {"family_size": len(tests), "alpha_fwer": DA_HOLM_ALPHA, "tests": tests}
+
+
+def da_block_effects(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for n in sorted(records[0], key=int):
+        for c in sorted({c for r in records for c in r[n]}):
+            blocks = set(records[0][n][c]["p"])
+            if not {"5", DA_PRIMARY_BLOCK, "60"} <= blocks:
+                continue
+            for mi, meth in enumerate(DA_METHODS):
+                for a in DA_ALPHAS:
+                    base = _p_hits(records, n, c, DA_PRIMARY_BLOCK, mi, a)
+                    d5 = paired_difference(_p_hits(records, n, c, "5", mi, a), base)
+                    d60 = paired_difference(_p_hits(records, n, c, "60", mi, a), base)
+                    mono = (_beyond_two_se(d5) and _beyond_two_se(d60)
+                            and (d5["estimate"] > 0) != (d60["estimate"] > 0))
+                    out[f"{c}.n{n}.{meth}.{a:g}"] = {"b5-b20": d5, "b60-b20": d60, "monotone": mono}
+    return out
+
+
+DA_ANCHOR_P = ("p1", "p_fut_e0", "p_maxt")
+
+
+def da_anchor_table(anchor: dict[str, Any], truth: dict[str, float] | None = None,
+                    days: int = Layout().confirmatory) -> dict[str, Any]:
+    """L6 rates per p-value x block x method x alpha. With a D-c truth (M60 sr_E0 pooled mean and its
+    SE), p1 is compared with the normal approximation 1 - Phi(z_a - SR sqrt(T)); the truth SE in rate
+    units (|dP/dSR| x SE) is reported apart from the Monte Carlo SE."""
+    recs = anchor["records"]
+    nd = NormalDist()
+    root_t = math.sqrt(days / ANNUALIZATION_DAYS)
+    rows: dict[str, Any] = {}
+    for key in DA_ANCHOR_P:
+        for blk in sorted(recs[0]["p"], key=float):
+            for mi, meth in enumerate(DA_METHODS):
+                for a in DA_ALPHAS:
+                    ps = [r["p"][blk][key][mi] for r in recs]
+                    row: dict[str, Any] = {"reject": rate([p <= a for p in ps]),
+                                           "opposite": rate([p >= 1 - a for p in ps])}
+                    if truth and key == "p1":
+                        za = nd.inv_cdf(1 - a)
+                        x = za - truth["sr"] * root_t
+                        na = 1 - nd.cdf(x)
+                        se_rate = nd.pdf(x) * root_t * truth["se"]
+                        mc = row["reject"]["se"]
+                        diff = row["reject"]["estimate"] - na
+                        comb = math.hypot(mc, se_rate)
+                        row["normal_approx"] = {"expected": na, "difference": diff, "mc_se": mc,
+                                                "truth_se_rate": se_rate, "combined_se": comb,
+                                                "z": diff / comb if comb > 0 else None}
+                    rows[f"{key}.b{blk}.{meth}.{a:g}"] = row
+    check = anchor.get("anchor", {})
+    return {"scenario": anchor.get("scenario"), "replications": len(recs), "anchor_check": check,
+            "bit_identical_all": bool(check) and check.get("checked") == check.get("identical") == len(recs),
+            "truth": truth, "rows": rows}
+
+
+def da_report(sets: dict[str, Sequence[dict[str, Any]]], anchors: Sequence[dict[str, Any]] = (),
+              truths: dict[str, dict[str, float]] | None = None) -> dict[str, Any]:
+    """Everything the pre-registered D-a criteria need, from the result records only."""
+    out: dict[str, Any] = {"evidence": EVIDENCE, "sets": sorted(sets), "criteria": list(DA_CRITERIA)}
+    if sets:
+        records = merge_da_records(*sets.values())
+        cells = da_cell_table(records)
+        steps = da_steps(records, list(cells))
+        out.update({"replications": len(records), "h_a0": da_h_a0(cells),
+                    "first_occurrence": da_first_occurrence(cells, steps), "steps": steps,
+                    "method_effects": da_method_effects(records), "block_effects": da_block_effects(records),
+                    "cells": cells})
+    out["anchors"] = [da_anchor_table(a, (truths or {}).get(a.get("scenario", ""))) for a in anchors]
+    return out
+
+
+# --- D-a run checks (used by the runner; read only) -----------------------------------------------------------
+
+DA_SET_CELLS = {
+    "basic": {f"{r}.h1" for r in DA_BASIC} | {f"{r}.fut" for r in DA_FUTILITY},
+    "extended": {f"{r}.h1" for r in DA_EXTENDED},
+}
+
+
+def _check_sums(out: FsPath) -> list[str]:
+    problems = []
+    sums = out / "SHA256SUMS.txt"
+    if not sums.is_file():
+        return ["SHA256SUMS.txt missing"]
+    raw = sums.read_bytes()
+    if b"\r" in raw or raw.startswith(b"\xef\xbb\xbf"):
+        problems.append("SHA256SUMS.txt is not LF / UTF-8 without BOM")
+    for line in raw.decode("utf-8").splitlines():
+        digest, name = line.split("  ", 1)
+        f = out / name
+        if not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest() != digest:
+            problems.append(f"checksum {name}")
+    return problems
+
+
+def _finite_p(p: Any) -> bool:
+    return isinstance(p, float) and math.isfinite(p) and 0 < p <= 1
+
+
+def da_verify(out: FsPath, set_name: str, *, commit: str, reps: int, workers: int, seed: int, bootstrap: int,
+              windows: Sequence[int], blocks: Sequence[float], theta_min: float, pilot: bool,
+              scenario: str | None = None) -> list[str]:
+    """Problems of one finished D-a job (empty list = verified)."""
+    p: list[str] = []
+    try:
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"manifest unreadable: {exc}"]
+    s = m.get("settings", {})
+    if not str(m.get("evidence", "")).startswith("SYNTHETIC / NOT_EVIDENCE"):
+        p.append("manifest evidence")
+    if m.get("git", {}).get("commit") != commit:
+        p.append(f"commit {m.get('git', {}).get('commit')}")
+    if m.get("git", {}).get("uncommitted_changes") is not False:
+        p.append("uncommitted changes")
+    if m.get("pilot") is not pilot:
+        p.append("pilot flag")
+    expected = {"set": set_name, "reps": reps, "workers": workers, "seed": seed, "bootstrap": bootstrap,
+                "windows": list(windows), "blocks": [float(b) for b in blocks], "theta_min": theta_min}
+    for k, v in expected.items():
+        if s.get(k) != v:
+            p.append(f"setting {k} = {s.get(k)!r}, expected {v!r}")
+    if m.get("reps") != reps or m.get("seed") != seed or m.get("workers") != workers:
+        p.append("manifest reps/seed/workers")
+    if set_name == "anchor":
+        if not scenario or s.get("scenarios") != [scenario]:
+            p.append("anchor scenario")
+        f = out / f"da_anchor_{scenario}.json"
+    else:
+        f = out / f"da_{set_name}.json"
+    try:
+        r = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return p + [f"result unreadable: {exc}"]
+    if not str(r.get("evidence", "")).startswith("SYNTHETIC / NOT_EVIDENCE"):
+        p.append("result evidence")
+    recs = r.get("records", [])
+    if len(recs) != reps:
+        p.append(f"replications {len(recs)} != {reps}")
+    bk = {f"{b:g}" for b in blocks}
+    if set_name == "anchor":
+        chk = r.get("anchor", {})
+        if chk.get("checked") != len(recs) or chk.get("identical") != len(recs):
+            p.append(f"anchor not bit-identical to Stage 1: {chk}")
+        for rec in recs:
+            if set(rec["p"]) != bk or not all(_finite_p(x) for b in rec["p"].values() for v in b.values() for x in v):
+                p.append("anchor p-values")
+                break
+    else:
+        want = DA_SET_CELLS[set_name]
+        for rec in recs:
+            if set(rec) != {str(n) for n in windows} or any(set(rec[n]) != want for n in rec):
+                p.append("cells")
+                break
+            if not all(set(c["p"]) == bk and _finite_p(v[0]) and _finite_p(v[1])
+                       for row in rec.values() for c in row.values() for v in c["p"].values()):
+                p.append("p-values")
+                break
+    return p + _check_sums(out)
+
+
+STAGE1_LATER_TAGS = ("holdout", "interim", "final")
+
+
+def stage1_seed_sets(stage1_dir: FsPath) -> dict[str, set[int]]:
+    """Every RNG seed the Stage 1 harness derived (montecarlo.resolve and run_replication):
+    'paths' = seeds of simulated price paths (truth and replication paths), 'all' = every seed."""
+    paths: set[int] = set()
+    every: set[int] = set()
+    for name, f in stage1_files(stage1_dir).items():
+        man = json.loads((f.parent / "manifest.json").read_text(encoding="utf-8"))
+        a = man["seed"]
+        truth, tb1 = derived_seed(a, name, "truth"), derived_seed(a, name, "truth-b1")
+        paths.add(truth)
+        every |= {truth} | {tb1 + i for i in range(len(STRATEGIES))}
+        for i in range(man["reps"]):
+            r = derived_seed(a, name, "rep", str(i))
+            paths.add(r)
+            every |= {r, derived_seed(r, "conf", "boot")} | {derived_seed(r, "conf", "b1", s) for s in STRATEGIES}
+            for tag in STAGE1_LATER_TAGS:
+                every |= {derived_seed(r, tag, "boot")} | {derived_seed(r, tag, "b1", s) for s in STRATEGIES}
+    return {"paths": paths, "all": every}
+
+
+def da_seeds(seed: int, reps: int, windows: Sequence[int], blocks: Sequence[float]) -> dict[str, list[int]]:
+    """Seeds of the D-a basic/extended sets (as _da_series and da_replication derive them). The L6
+    anchor reuses Stage 1 seeds on purpose (reproduction) and is not part of this list."""
+    paths: list[int] = []
+    every: list[int] = []
+    for i in range(reps):
+        r = derived_seed(seed, "D-a", "rep", str(i))
+        noise = [derived_seed(r, "noise", "garch"), derived_seed(r, "noise", "normal")]
+        paths += noise
+        every += [r, *noise, derived_seed(r, "markov")]
+        every += [derived_seed(r, "shift", str(n)) for n in windows]
+        every += [derived_seed(r, "boot", str(n), f"{b:g}") for n in windows for b in blocks]
+    return {"paths": paths, "all": every}
+
+
+def da_seed_check(stage1_dir: FsPath, seed: int, reps: int, windows: Sequence[int],
+                  blocks: Sequence[float]) -> dict[str, Any]:
+    s1 = stage1_seed_sets(stage1_dir)
+    da = da_seeds(seed, reps, windows, blocks)
+    a = set(da["all"])
+    return {"reps": reps, "da_seeds": len(da["all"]), "da_duplicates": len(da["all"]) - len(a),
+            "stage1_seeds": len(s1["all"]), "shared": len(a & s1["all"]),
+            "shared_path_seeds": len(set(da["paths"]) & s1["paths"]),
+            "expected_shared_by_chance": len(a) * len(s1["all"]) / 2 ** 32}
 
 
 # --- D-b: B1 bias -------------------------------------------------------------------------------------------
@@ -970,11 +1382,110 @@ def build_parser() -> argparse.ArgumentParser:
     dc.add_argument("--paths", type=int, default=50)
     dc.add_argument("--b1-draws", type=int, default=200)
     dc.add_argument("--scenarios", nargs="+", default=None)
+    # read-only commands (no --out; they never create or write files)
+    rep = sub.add_parser("da-report", help="D-a pre-registered criteria from finished runs (JSON on stdout)")
+    rep.add_argument("--basic", type=FsPath, default=None, help="basic set result directory")
+    rep.add_argument("--extended", type=FsPath, default=None, help="extended set result directory")
+    rep.add_argument("--anchor", type=FsPath, nargs="*", default=[], help="anchor result directories")
+    rep.add_argument("--dc", type=FsPath, default=None, help="D-c main result root (truths for the anchors)")
+    ver = sub.add_parser("da-verify", help="verify one finished D-a job (exit 0 = verified)")
+    ver.add_argument("--dir", type=FsPath, required=True)
+    ver.add_argument("--set", choices=["basic", "extended", "anchor"], required=True)
+    ver.add_argument("--commit", required=True)
+    ver.add_argument("--reps", type=int, required=True)
+    ver.add_argument("--workers", type=int, required=True)
+    ver.add_argument("--seed", type=int, default=DA_SEED)
+    ver.add_argument("--bootstrap", type=int, default=1999)
+    ver.add_argument("--windows", type=int, nargs="+", default=[730, 2227])
+    ver.add_argument("--blocks", type=float, nargs="+", default=[5.0, 20.0, 60.0])
+    ver.add_argument("--theta-min", type=float, default=0.3)
+    ver.add_argument("--scenario", default=None)
+    ver.add_argument("--pilot", action="store_true")
+    sc = sub.add_parser("da-seedcheck", help="D-a seeds against every Stage 1 seed (exit 0 = none shared)")
+    sc.add_argument("--stage1", type=FsPath, required=True)
+    sc.add_argument("--reps", type=int, required=True)
+    sc.add_argument("--seed", type=int, default=DA_SEED)
+    sc.add_argument("--windows", type=int, nargs="+", default=[730, 2227])
+    sc.add_argument("--blocks", type=float, nargs="+", default=[5.0, 20.0, 60.0])
     return p
+
+
+def _file_sha(f: FsPath) -> str:
+    return hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+def _read_da_dir(d: FsPath, pattern: str) -> tuple[dict[str, Any], list[tuple[FsPath, dict[str, Any]]]]:
+    man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    files = sorted(d.glob(pattern))
+    if not files:
+        raise ValueError(f"no {pattern} in {d}")
+    return man, [(f, json.loads(f.read_text(encoding="utf-8"))) for f in files]
+
+
+DA_SAME_SETTINGS = ("seed", "reps", "windows", "blocks", "bootstrap", "theta_min")
+
+
+def run_da_report(args: argparse.Namespace) -> dict[str, Any]:
+    sets: dict[str, list[dict[str, Any]]] = {}
+    mans: dict[str, dict[str, Any]] = {}
+    inputs: dict[str, str] = {}
+    for name in ("basic", "extended"):
+        d = getattr(args, name)
+        if d is None:
+            continue
+        man, files = _read_da_dir(d, f"da_{name}.json")
+        mans[name] = man
+        for f, data in files:
+            inputs[str(f)] = _file_sha(f)
+            sets[name] = data["records"]
+    if len(mans) == 2:
+        a, b = mans["basic"], mans["extended"]
+        diff = [k for k in DA_SAME_SETTINGS if a["settings"].get(k) != b["settings"].get(k)]
+        if diff or a["git"]["commit"] != b["git"]["commit"]:
+            raise ValueError(f"basic and extended runs differ in {diff or ['commit']}: not paired")
+    anchors = []
+    for d in args.anchor:
+        _, files = _read_da_dir(d, "da_anchor_*.json")
+        for f, data in files:
+            inputs[str(f)] = _file_sha(f)
+            anchors.append(data)
+    truths: dict[str, dict[str, float]] = {}
+    if args.dc is not None:
+        for a in anchors:
+            name = a["scenario"]
+            f = args.dc / name / f"dc_{name}.json"
+            if f.is_file():
+                row = json.loads(f.read_text(encoding="utf-8"))["summary"]["M60"]["sr_E0"]
+                truths[name] = {"sr": row["pooled_mean"], "se": row["se_of_pooled_mean"], "source": str(f)}
+                inputs[str(f)] = _file_sha(f)
+    report = da_report(sets, anchors, truths)
+    report["inputs"] = inputs
+    report["manifests"] = {k: {"commit": v["git"]["commit"], "settings": v["settings"]} for k, v in mans.items()}
+    return report
+
+
+def run_readonly(args: argparse.Namespace) -> int:
+    if args.cmd == "da-report":
+        print(json.dumps(run_da_report(args), indent=1))
+        return 0
+    if args.cmd == "da-verify":
+        problems = da_verify(args.dir, args.set, commit=args.commit, reps=args.reps, workers=args.workers,
+                             seed=args.seed, bootstrap=args.bootstrap, windows=args.windows, blocks=args.blocks,
+                             theta_min=args.theta_min, pilot=args.pilot, scenario=args.scenario)
+        print("; ".join(problems) if problems else "OK")
+        return 1 if problems else 0
+    res = da_seed_check(args.stage1, args.seed, args.reps, args.windows, args.blocks)
+    print(json.dumps(res))
+    return 1 if res["shared"] or res["da_duplicates"] else 0
+
+
+READONLY_COMMANDS = ("da-report", "da-verify", "da-seedcheck")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.cmd in READONLY_COMMANDS:
+        return run_readonly(args)
     if getattr(args, "reps", 1) < 1 or args.workers < 1 or getattr(args, "paths", 2) < 2:
         print("--reps and --workers must be >= 1, --paths >= 2", file=sys.stderr)
         return 2
