@@ -1,11 +1,14 @@
 """v0.6 follow-up diagnostics (D-a, D-b, D-c): building blocks, reproduction of the Stage 1 harness,
 determinism and output format. Small sizes only; nothing here is a statistical result."""
 
+import hashlib
 import itertools
 import json
 import math
 import os
 import random
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -301,7 +304,8 @@ def test_runner_writes_manifest_results_and_checksums(tmp_path):
                  "--out", str(out), "--pilot"])
     assert rc == 0
     man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert man["evidence"].startswith("NOT_EVIDENCE") and man["pilot"] and man["pilot_note"].startswith("PILOT")
+    assert man["evidence"].startswith("SYNTHETIC / NOT_EVIDENCE") and man["pilot"] and man["pilot_note"].startswith("PILOT")
+    assert man["reps"] == 2 and man["settings"]["reps"] == 2 and man["settings"]["out"] == str(out)
     assert man["seed"] == D.DA_SEED and "commit" in man["git"] and man["config"]["rungs"] == list(D.DA_BASIC)
     res = json.loads((out / "da_basic.json").read_text(encoding="utf-8"))
     assert len(res["records"]) == 2 and "summary" in res
@@ -349,6 +353,55 @@ def test_runner_refuses_before_creating_anything(tmp_path):
     tree = tmp_path / "research_v06_sim" / "run"
     assert D.main(["db", "--reps", "1", "--out", str(tree)]) == 2
     assert sorted(p.name for p in s1.iterdir()) == [] and not tree.exists()
+
+
+def test_checksum_file_is_lf_utf8_without_bom_and_sha256sum_compatible(tmp_path):
+    out = tmp_path / "db"
+    assert D.main(["db", "--reps", "1", "--rules", "M20", "--windows", "365", "--draws", "9", "--out", str(out)]) == 0
+    raw = (out / "SHA256SUMS.txt").read_bytes()
+    assert b"\r" not in raw and not raw.startswith(b"\xef\xbb\xbf") and raw.endswith(b"\n")
+    for line in raw.decode("utf-8").splitlines():
+        digest, name = line.split("  ", 1)
+        assert len(digest) == 64 and hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
+    tool = shutil.which("sha256sum")
+    if tool:
+        r = subprocess.run([tool, "-c", "SHA256SUMS.txt"], cwd=out, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_stage1_sr_min_is_derived_only_when_missing():
+    truth = {"M60": {"sr_E0": 0.35, "sr_E1": 0.33, "sr_E2": 0.299, "excess_E0": 1e-4},
+             "R5": {"sr_E0": -0.5, "sr_E1": -0.6, "sr_E2": -0.55, "sr_min": -0.7}}
+    out = D.stage1_truth_with_min(truth)
+    assert out["M60"]["sr_min"] == 0.299 and out["R5"]["sr_min"] == -0.7
+    assert "sr_min" not in truth["M60"]                       # the Stage 1 data is not modified
+    assert D.stage1_truth_with_min({"X": {"sr_E0": 1.0}}) == {"X": {"sr_E0": 1.0}}
+
+
+def _fake_stage1(root: Path) -> None:
+    """A tiny Stage 1-shaped result tree written by the real harness (into tmp_path)."""
+    cfg = MC.RunConfig(reps=2, truth_years=3, procedure=MC.Procedure(bootstrap=9, draws=9), layout=LAYOUT)
+    scn = MC.Scenario("null_flat", DGP())
+    unit = root / "baseline" / "null_flat"
+    unit.mkdir(parents=True)
+    (unit / "null_flat.json").write_text(json.dumps(MC.run_scenario(scn, cfg)), encoding="utf-8")
+    (unit / "manifest.json").write_text(json.dumps(MC.manifest(cfg, [scn])), encoding="utf-8")
+
+
+def test_dc_end_to_end_reproduces_truth_and_records_its_settings(tmp_path):
+    s1 = tmp_path / "stage1"
+    _fake_stage1(s1)
+    out = tmp_path / "dc"
+    assert D.main(["dc", "--stage1", str(s1), "--paths", "2", "--b1-draws", "5", "--workers", "1", "--out", str(out)]) == 0
+    man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert "reps" not in man and "reps" not in man["settings"]
+    assert man["paths"] == 2 and man["b1_draws"] == 5 and man["seed"] == D.DC_SEED and man["workers"] == 1
+    assert man["settings"]["paths"] == 2 and man["settings"]["stage1"] == str(s1)
+    res = json.loads((out / "dc_null_flat.json").read_text(encoding="utf-8"))
+    assert res["evidence"].startswith("SYNTHETIC / NOT_EVIDENCE") and res["stage1_truth_reproduced"] is True
+    assert res["seed_overlap_with_stage1"]["shared"] == 0 and len(res["paths"]) == 2
+    assert "stage1" in res["summary"]["M60"]["sr_min"] and res["stage1_sr_min_source"] == D.STAGE1_SR_MIN_SOURCE
+    assert D.main(["dc", "--stage1", str(s1), "--paths", "1", "--out", str(tmp_path / "dc1")]) == 2
 
 
 def test_diagnostic_seeds_are_distinct_from_stage1():

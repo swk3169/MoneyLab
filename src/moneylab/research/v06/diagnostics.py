@@ -74,7 +74,7 @@ from moneylab.research.v06.synthetic import (
     true_metrics,
 )
 
-EVIDENCE = "NOT_EVIDENCE (synthetic diagnostic of the v0.6 Monte Carlo; does not change Stage 1 verdicts)"
+EVIDENCE = "SYNTHETIC / NOT_EVIDENCE (diagnostic of the v0.6 Monte Carlo; does not change Stage 1 verdicts)"
 PILOT_NOTE = "PILOT: checks run stability, reproducibility and output format only; not statistical evidence"
 SCHEMA = "moneylab.research_v06_diag/1"
 
@@ -730,6 +730,21 @@ def seed_overlap(seeds_a: Sequence[int], seeds_b: Sequence[int]) -> dict[str, in
 
 # --- Stage 1 inputs (read only) ---------------------------------------------------------------------------------
 
+STAGE1_SR_MIN_SOURCE = "Stage 1 truth sr_min if recorded, else min(sr_E0, sr_E1, sr_E2) of the Stage 1 truth"
+
+
+def stage1_truth_with_min(truth: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Copy of the Stage 1 per-strategy truth with sr_min added when it is missing (Stage 1 records
+    only sr_E0/E1/E2; the boundary target is their minimum). The input is not modified."""
+    out = {}
+    for name, row in truth.items():
+        row = dict(row)
+        if "sr_min" not in row and all(f"sr_{s}" in row for s in SCENARIOS):
+            row["sr_min"] = min(row[f"sr_{s}"] for s in SCENARIOS)
+        out[name] = row
+    return out
+
+
 def stage1_files(stage1_dir: FsPath) -> dict[str, FsPath]:
     """Result JSON per scenario name under baseline/ and boundary/ (manifest-only units skipped)."""
     out: dict[str, FsPath] = {}
@@ -800,10 +815,12 @@ def _write_json(path: FsPath, payload: Any) -> None:
 
 
 def _finish(out: FsPath) -> None:
+    """SHA256SUMS.txt in `sha256sum -c` format: '<hex>  <name>' lines, LF only, UTF-8 without BOM
+    (bytes are written directly so Windows newline translation cannot add CR)."""
     lines = []
     for f in sorted(out.glob("*.json")):
         lines.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}")
-    (out / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out / "SHA256SUMS.txt").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def _map(fn: Callable, tasks: list, workers: int) -> list:
@@ -813,14 +830,21 @@ def _map(fn: Callable, tasks: list, workers: int) -> list:
     return [fn(t) for t in tasks]
 
 
+def run_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Every parsed command-line setting of this run (paths as text), exactly as used."""
+    return {k: (str(v) if isinstance(v, FsPath) else v) for k, v in sorted(vars(args).items())}
+
+
 def _base_manifest(args: argparse.Namespace, diagnostic: str, extra: dict[str, Any]) -> dict[str, Any]:
-    return {
+    base: dict[str, Any] = {
         "schema": SCHEMA, "diagnostic": diagnostic, "evidence": EVIDENCE,
         "pilot": bool(args.pilot), "pilot_note": PILOT_NOTE if args.pilot else None,
         "git": git_state(), "moneylab_version": __version__, "python": platform.python_version(),
-        "seed": args.seed, "reps": args.reps, "workers": args.workers,
-        "started_utc": datetime.now(UTC).isoformat(), **extra,
+        "seed": args.seed, "workers": args.workers,
     }
+    if hasattr(args, "reps"):                       # D-a and D-b only; D-c has paths instead
+        base["reps"] = args.reps
+    return {**base, "settings": run_settings(args), "started_utc": datetime.now(UTC).isoformat(), **extra}
 
 
 def run_da(args: argparse.Namespace, out: FsPath) -> None:
@@ -898,7 +922,7 @@ def run_dc(args: argparse.Namespace, out: FsPath) -> None:
         tasks = [(dgp, days, s, costs, args.b1_draws, derived_seed(s, "b1")) for s in seeds]
         paths = _map(_dc_task, tasks, args.workers)
         s1_seed = derived_seed(man["seed"], name, "truth")
-        s1_truth = {k: v["truth"] for k, v in data["metrics"]["per_strategy"].items()}
+        s1_truth = stage1_truth_with_min({k: v["truth"] for k, v in data["metrics"]["per_strategy"].items()})
         repro = true_metrics(make_path(dgp, days, s1_seed), costs.log_costs(),
                              seed=derived_seed(man["seed"], name, "truth-b1"))
         identical = all(repro[k][key] == s1_truth[k][key] for k in repro for key in repro[k] if key in s1_truth[k])
@@ -907,6 +931,7 @@ def run_dc(args: argparse.Namespace, out: FsPath) -> None:
             "scenario": name, "evidence": EVIDENCE, "truth_years": years, "dgp": asdict(dgp),
             "calibration": data["scenario"]["calibration"],
             "stage1_truth_reproduced": identical,
+            "stage1_sr_min_source": STAGE1_SR_MIN_SOURCE,
             "seed_overlap_with_stage1": seed_overlap(seeds, stage1_seeds),
             "summary": summarize_dc(paths, years, s1_truth), "paths": paths})
 
@@ -916,11 +941,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 description="v0.6 Monte Carlo follow-up diagnostics (SYNTHETIC, NOT_EVIDENCE)")
     sub = p.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--reps", type=int, default=20)
     common.add_argument("--workers", type=int, default=1)
     common.add_argument("--out", type=FsPath, required=True, help="new directory (must not exist)")
     common.add_argument("--pilot", action="store_true", help="mark the output as a pilot (format/stability only)")
     da = sub.add_parser("da", parents=[common], help="D-a bootstrap tail asymmetry")
+    da.add_argument("--reps", type=int, default=20)
     da.add_argument("--set", choices=["basic", "extended", "anchor"], default="basic")
     da.add_argument("--seed", type=int, default=DA_SEED)
     da.add_argument("--windows", type=int, nargs="+", default=[730, 2227])
@@ -930,6 +955,7 @@ def build_parser() -> argparse.ArgumentParser:
     da.add_argument("--stage1", default=None, help="Stage 1 result directory (anchor set)")
     da.add_argument("--scenarios", nargs="+", default=["garch_t_M60_+0p0", "normal_M60_+0p0", "boundary"])
     db = sub.add_parser("db", parents=[common], help="D-b B1 bias")
+    db.add_argument("--reps", type=int, default=20)
     db.add_argument("--dgp", choices=sorted(DB_DGPS), default="flat_garch")
     db.add_argument("--seed", type=int, default=DB_SEED)
     db.add_argument("--rules", nargs="+", choices=sorted(DB_RULES), default=None)
@@ -949,8 +975,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.reps < 1 or args.workers < 1:
-        print("--reps and --workers must be >= 1", file=sys.stderr)
+    if getattr(args, "reps", 1) < 1 or args.workers < 1 or getattr(args, "paths", 2) < 2:
+        print("--reps and --workers must be >= 1, --paths >= 2", file=sys.stderr)
         return 2
     if args.cmd == "da" and args.set == "anchor" and not args.stage1:
         print("--stage1 is required for the anchor set", file=sys.stderr)
