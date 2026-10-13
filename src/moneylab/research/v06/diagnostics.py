@@ -908,6 +908,74 @@ def da_seed_check(stage1_dir: FsPath, seed: int, reps: int, windows: Sequence[in
             "expected_shared_by_chance": len(a) * len(s1["all"]) / 2 ** 32}
 
 
+def stage1_seed_roles(stage1_dir: FsPath):
+    """The seeds of stage1_seed_sets()['all'], one (seed, role) per derivation, with what consumes the
+    seed in the Stage 1 harness. Every consumer is random.Random(seed)."""
+    for name, f in stage1_files(stage1_dir).items():
+        man = json.loads((f.parent / "manifest.json").read_text(encoding="utf-8"))
+        a = man["seed"]
+        yield derived_seed(a, name, "truth"), {"scenario": name, "role": "truth", "rep": None,
+                                               "consumer": "draw_noise (truth path)"}
+        tb1 = derived_seed(a, name, "truth-b1")
+        for i, s in enumerate(STRATEGIES):
+            yield tb1 + i, {"scenario": name, "role": f"truth-b1+{i}", "rep": None,
+                            "consumer": f"b1_means (truth, {s})"}
+        for i in range(man["reps"]):
+            r = derived_seed(a, name, "rep", str(i))
+            yield r, {"scenario": name, "role": "rep", "rep": i, "consumer": "draw_noise (replication path)"}
+            for tag in ("conf", *STAGE1_LATER_TAGS):
+                yield derived_seed(r, tag, "boot"), {"scenario": name, "role": f"{tag}/boot", "rep": i,
+                                                     "consumer": f"bootstrap_means ({tag})"}
+                for s in STRATEGIES:
+                    yield derived_seed(r, tag, "b1", s), {"scenario": name, "role": f"{tag}/b1/{s}", "rep": i,
+                                                          "consumer": f"b1_means ({tag}, {s})"}
+
+
+def da_seed_roles(seed: int, reps: int, windows: Sequence[int], blocks: Sequence[float]):
+    """The seeds of da_seeds()['all'], one (seed, role) per derivation, with what consumes the seed in
+    _da_series / da_replication. The rep seed only derives the others and never seeds an RNG."""
+    for i in range(reps):
+        r = derived_seed(seed, "D-a", "rep", str(i))
+        yield r, {"role": "rep", "rep": i, "consumer": None}
+        yield derived_seed(r, "noise", "garch"), {"role": "noise/garch", "rep": i, "consumer": "draw_noise (L1-L5 path)"}
+        yield derived_seed(r, "noise", "normal"), {"role": "noise/normal", "rep": i, "consumer": "draw_noise (L0 path)"}
+        yield derived_seed(r, "markov"), {"role": "markov", "rep": i, "consumer": "markov_positions (L2)"}
+        for n in windows:
+            yield derived_seed(r, "shift", str(n)), {"role": f"shift/{n}", "rep": i, "consumer": f"randint (L3 shift, N={n})"}
+        for n in windows:
+            for b in blocks:
+                yield derived_seed(r, "boot", str(n), f"{b:g}"), {
+                    "role": f"boot/{n}/{b:g}", "rep": i,
+                    "consumer": f"resample_with_se (N={n}, block {b:g}, every rung)"}
+
+
+def _stream_digest(seed: int, draws: int = 1000) -> str:
+    rng = random.Random(seed)
+    return hashlib.sha256(json.dumps([rng.random() for _ in range(draws)]).encode()).hexdigest()
+
+
+def da_seed_collisions(stage1_dir: FsPath, seed: int, reps: int, windows: Sequence[int],
+                       blocks: Sequence[float]) -> list[dict[str, Any]]:
+    """Every D-a seed that Stage 1 also derived, with both roles. Both harnesses pass the integer to
+    random.Random, so a shared seed means the same MT19937 stream by construction; 'same_stream' rebuilds
+    the generator twice and compares the first 1000 random() draws (a determinism check, digest in
+    'stream_sha256'). 'both_consume' says whether the seed actually seeds an RNG on both sides."""
+    da: dict[int, list[dict[str, Any]]] = {}
+    for s, role in da_seed_roles(seed, reps, windows, blocks):
+        da.setdefault(s, []).append(role)
+    hits: dict[int, list[dict[str, Any]]] = {}
+    for s, role in stage1_seed_roles(stage1_dir):
+        if s in da:
+            hits.setdefault(s, []).append(role)
+    out = []
+    for s in sorted(hits):
+        d1 = _stream_digest(s)
+        out.append({"seed": s, "da": da[s], "stage1": hits[s],
+                    "both_consume": any(r["consumer"] for r in da[s]) and any(r["consumer"] for r in hits[s]),
+                    "stream_sha256": d1, "same_stream": d1 == _stream_digest(s)})
+    return out
+
+
 # --- D-b: B1 bias -------------------------------------------------------------------------------------------
 
 DB_RULES: dict[str, tuple[str, int]] = {
@@ -1407,6 +1475,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--seed", type=int, default=DA_SEED)
     sc.add_argument("--windows", type=int, nargs="+", default=[730, 2227])
     sc.add_argument("--blocks", type=float, nargs="+", default=[5.0, 20.0, 60.0])
+    sc.add_argument("--list", action="store_true", help="also list every shared seed with its roles on both sides")
     return p
 
 
@@ -1475,6 +1544,8 @@ def run_readonly(args: argparse.Namespace) -> int:
         print("; ".join(problems) if problems else "OK")
         return 1 if problems else 0
     res = da_seed_check(args.stage1, args.seed, args.reps, args.windows, args.blocks)
+    if args.list:
+        res["collisions"] = da_seed_collisions(args.stage1, args.seed, args.reps, args.windows, args.blocks)
     print(json.dumps(res))
     return 1 if res["shared"] or res["da_duplicates"] else 0
 

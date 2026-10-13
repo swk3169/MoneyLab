@@ -558,6 +558,43 @@ def test_da_seedcheck_counts_every_stage1_seed(tmp_path, capsys):
     assert res["shared"] == 0 and res["da_seeds"] == 5 * (4 + 2 + 6) and res["stage1_seeds"] == len(sets["all"])
 
 
+def test_seed_roles_list_exactly_the_checked_seeds(tmp_path):
+    s1 = tmp_path / "stage1"
+    _fake_stage1(s1)
+    roles = list(D.stage1_seed_roles(s1))
+    assert {s for s, _ in roles} == D.stage1_seed_sets(s1)["all"] and len(roles) == 1 + 4 + 2 * (2 + 4 + 3 * 5)
+    da = list(D.da_seed_roles(D.DA_SEED, 3, (730, 2227), (5.0, 20.0, 60.0)))
+    assert [s for s, _ in da] == D.da_seeds(D.DA_SEED, 3, (730, 2227), (5.0, 20.0, 60.0))["all"]
+    assert all(r["consumer"] for _, r in da if r["role"] != "rep")
+
+
+def test_seed_collisions_report_both_roles_and_the_stream(tmp_path, monkeypatch, capsys):
+    s1 = tmp_path / "stage1"
+    _fake_stage1(s1)
+    assert D.da_seed_collisions(s1, D.DA_SEED, 2, (300,), (20.0,)) == []
+    stage1 = dict((r["role"], s) for s, r in D.stage1_seed_roles(s1) if r["rep"] in (None, 1))
+    real = D.da_seed_roles
+
+    def planted(seed, reps, windows, blocks):
+        yield from real(seed, reps, windows, blocks)
+        yield stage1["truth"], {"role": "markov", "rep": 7, "consumer": "markov_positions (L2)"}
+        yield stage1["rep"], {"role": "rep", "rep": 8, "consumer": None}
+
+    monkeypatch.setattr(D, "da_seed_roles", planted)
+    hits = {h["seed"]: h for h in D.da_seed_collisions(s1, D.DA_SEED, 2, (300,), (20.0,))}
+    assert set(hits) == {stage1["truth"], stage1["rep"]}
+    t = hits[stage1["truth"]]
+    assert t["da"][0]["rep"] == 7 and t["stage1"][0]["role"] == "truth" and t["stage1"][0]["scenario"] == "null_flat"
+    assert t["both_consume"] and t["same_stream"]
+    rng = random.Random(stage1["truth"])
+    assert t["stream_sha256"] == hashlib.sha256(json.dumps([rng.random() for _ in range(1000)]).encode()).hexdigest()
+    r = hits[stage1["rep"]]
+    assert r["stage1"][0]["rep"] == 1 and not r["both_consume"]
+    monkeypatch.setattr(D, "da_seed_roles", real)
+    assert D.main(["da-seedcheck", "--stage1", str(s1), "--reps", "2", "--list"]) == 0
+    assert json.loads(capsys.readouterr().out)["collisions"] == []
+
+
 def test_stage1_lookup_skips_manifest_only_units(tmp_path):
     (tmp_path / "baseline" / "a").mkdir(parents=True)
     (tmp_path / "baseline" / "a" / "manifest.json").write_text("{}", encoding="utf-8")
