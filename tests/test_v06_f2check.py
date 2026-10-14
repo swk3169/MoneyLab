@@ -211,3 +211,53 @@ def test_colliding_candidate_is_skipped_and_recorded(tmp_path, monkeypatch, caps
     assert man["seed_check"]["pilot"]["excluded"] == 1 and man["seed_check"]["pilot"]["accepted"] == 3
     recs = json.loads((tmp_path / "p" / "f2_records.json").read_text(encoding="utf-8"))["records"]
     assert [r["candidate"] for r in recs] == [1, 2, 3]
+
+
+def _flow_bytes(out):
+    return {f: (out / f).read_bytes() for f in ("f2.json", "f2_records.json")}
+
+
+def test_progress_log_leaves_the_results_unchanged(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(K, "F2_CONFIG", SMALL)
+    monkeypatch.setattr(K, "PLANNED_REPS", {"pilot": 6, "dev": 6, "val": 6})
+    monkeypatch.setattr(K, "external_seed_sets", lambda *a: {"fake": {1}})
+    assert K.main(_args(tmp_path, "pilot", tmp_path / "plain", reps=6)) == 0
+    base = _flow_bytes(tmp_path / "plain")
+    for workers in (1, 2):
+        log = tmp_path / f"w{workers}.progress.jsonl"
+        out = tmp_path / f"w{workers}"
+        assert K.main(_args(tmp_path, "pilot", out, reps=6) + ["--workers", str(workers), "--progress", str(log)]) == 0
+        assert _flow_bytes(out) == base                                     # same bytes as without the log
+        assert sorted(p.name for p in out.iterdir()) == ["SHA256SUMS.txt", "f2.json", "f2_records.json", "manifest.json"]
+        lines = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        phases = [x["phase"] for x in lines]
+        assert phases[0] == "replications_start" and phases[-3:] == ["analysis_start", "analysis_done", "written"]
+        reps = [x for x in lines if x["phase"] == "replications"]
+        assert reps[-1]["done"] == reps[-1]["total"] == 6 and reps[-1]["workers"] == workers
+        assert all(x["evidence"] == "SYNTHETIC / NOT_EVIDENCE" and x["stage"] == "pilot" for x in lines)
+        assert [x["done"] for x in lines] == sorted(x["done"] for x in lines)
+        if os.name == "nt":
+            assert reps[-1]["resources"]["processes"] >= 1 and reps[-1]["resources"]["available_mb"] > 0
+    capsys.readouterr()
+
+
+def test_map_replications_keeps_task_order(tmp_path):
+    tasks = [("pilot", i, K.rep_seed("pilot", i), SMALL, False, False) for i in range(3)]
+    want = D._map(K._rep_task, tasks, 1)
+    for workers in (1, 2):
+        prog = K.Progress(tmp_path / f"m{workers}.jsonl", "pilot", len(tasks), workers)
+        assert K.map_replications(tasks, workers, prog) == want
+        assert prog.done == 3
+    assert K.map_replications(tasks, 1, None) == want
+
+
+def test_progress_log_location_is_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(K, "F2_CONFIG", SMALL)
+    monkeypatch.setattr(K, "PLANNED_REPS", {"pilot": 2, "dev": 2, "val": 2})
+    monkeypatch.setattr(K, "external_seed_sets", lambda *a: {"fake": {1}})
+    taken = tmp_path / "taken.jsonl"
+    taken.write_text("keep\n", encoding="utf-8")
+    for bad in (tmp_path / "o" / "p.jsonl", tmp_path / "da" / "p.jsonl", taken, tmp_path / "missing" / "p.jsonl"):
+        with pytest.raises(SystemExit):
+            K.main(_args(tmp_path, "pilot", tmp_path / "o", reps=2) + ["--progress", str(bad)])
+    assert taken.read_text(encoding="utf-8") == "keep\n" and not (tmp_path / "o").exists()

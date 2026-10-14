@@ -19,6 +19,7 @@ against the planted errors, from a Gaussian approximation of a 2000-replication 
 Commands (python -m moneylab.research.v06.f2check ...):
   prespec                                        print the pre-specification and its SHA-256
   run --stage pilot|dev|val --reps N --out DIR --da-root --stage1 --dc-root [--workers] [--selection FILE]
+      [--progress FILE]   progress log (JSON lines) outside DIR; it never enters the results
 """
 
 from __future__ import annotations
@@ -28,12 +29,15 @@ import hashlib
 import json
 import math
 import operator
+import os
 import platform
 import random
 import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path as FsPath
@@ -752,6 +756,131 @@ def analyse(recs: Sequence[dict[str, Any]], cfg: F2Config, stage: str, workers: 
     return out
 
 
+# --- progress log (separate from the results; reads clocks and process counters only) --------------------
+
+PROGRESS_EVERY_S = 30.0          # at most one progress line per 30 s (phase lines are always written)
+RATE_WINDOW_S = 600.0            # recent rate: completions in the last 10 minutes
+
+
+def process_resources(pids: Sequence[int]) -> dict[str, Any] | None:
+    """Working set, private bytes and CPU seconds summed over `pids`, and available physical memory.
+    Windows only (kernel32 through ctypes); None elsewhere or if a query fails."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (f, ctypes.c_size_t) for f in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                                              "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                                              "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                                              "PrivateUsage")]
+
+        class _MSX(ctypes.Structure):
+            _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD)] + [
+                (f, ctypes.c_ulonglong) for f in ("TotalPhys", "AvailPhys", "TotalPageFile", "AvailPageFile",
+                                                 "TotalVirtual", "AvailVirtual", "AvailExtendedVirtual")]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+        k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.c_void_p,) * 4
+        ws = priv = 0
+        cpu = 0.0
+        seen = 0
+        for pid in pids:
+            h = k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                continue
+            try:
+                pmc = _PMC()
+                pmc.cb = ctypes.sizeof(pmc)
+                t = [ctypes.c_ulonglong() for _ in range(4)]   # creation, exit, kernel, user (100 ns units)
+                if k32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb) and \
+                        k32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+                    ws, priv, cpu, seen = ws + pmc.WorkingSetSize, priv + pmc.PrivateUsage, \
+                        cpu + (t[2].value + t[3].value) / 1e7, seen + 1
+            finally:
+                k32.CloseHandle(h)
+        msx = _MSX()
+        msx.dwLength = ctypes.sizeof(msx)
+        avail = msx.AvailPhys // 2**20 if k32.GlobalMemoryStatusEx(ctypes.byref(msx)) else None
+        return {"processes": seen, "ws_mb": ws // 2**20, "private_mb": priv // 2**20, "cpu_s": round(cpu, 1),
+                "available_mb": avail}
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+class Progress:
+    """Append-only JSON-lines progress log. Written beside, never inside, the result directory."""
+
+    def __init__(self, path: FsPath, stage: str, total: int, workers: int):
+        self.path, self.stage, self.total, self.workers = path, stage, total, workers
+        self.t0 = time.perf_counter()
+        self.done = 0
+        self.recent: deque[float] = deque()
+        self.last_write = -math.inf
+        self.last_cpu: tuple[float, float] | None = None
+        with path.open("x", encoding="utf-8") as fh:            # never appends to an existing log
+            fh.write("")
+
+    def _write(self, phase: str, pids: Sequence[int]) -> None:
+        now = time.perf_counter()
+        el = now - self.t0
+        while self.recent and self.recent[0] < now - RATE_WINDOW_S:
+            self.recent.popleft()
+        span = min(el, RATE_WINDOW_S)
+        rate = len(self.recent) / span if span > 0 and self.recent else None
+        res = process_resources([os.getpid(), *pids])
+        if res is not None:
+            if self.last_cpu is not None and now > self.last_cpu[0]:
+                res["cpu_pct_of_machine"] = round(100 * (res["cpu_s"] - self.last_cpu[1])
+                                                  / ((now - self.last_cpu[0]) * (os.cpu_count() or 1)), 1)
+            self.last_cpu = (now, res["cpu_s"])
+        line = {"utc": datetime.now(UTC).isoformat(timespec="seconds"), "evidence": "SYNTHETIC / NOT_EVIDENCE",
+                "stage": self.stage, "phase": phase, "done": self.done, "total": self.total,
+                "elapsed_s": round(el, 1), "rate_recent_per_s": rate and round(rate, 4),
+                "rate_overall_per_s": round(self.done / el, 4) if el > 0 else None,
+                "eta_replications_s": round((self.total - self.done) / rate, 0) if rate else None,
+                "workers": self.workers, "worker_processes": len(pids), "resources": res}
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(line) + "\n")
+        self.last_write = now
+
+    def phase(self, name: str, pids: Sequence[int] = ()) -> None:
+        self._write(name, pids)
+
+    def step(self, pids: Sequence[int] = ()) -> None:
+        self.done += 1
+        self.recent.append(time.perf_counter())
+        if self.done == self.total or time.perf_counter() - self.last_write >= PROGRESS_EVERY_S:
+            self._write("replications", pids)
+
+
+def map_replications(tasks: list, workers: int, progress: Progress | None) -> list:
+    """The replication results in task order. Without a progress log this is the original `_map`; with one,
+    each task is submitted on its own so completions can be counted. Each task carries its own seeds, so
+    the results do not depend on the scheduling (tested against `_map` and the pilot)."""
+    if progress is None:
+        return _map(_rep_task, tasks, workers)
+    out: list[Any] = [None] * len(tasks)
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_rep_task, t): k for k, t in enumerate(tasks)}
+            for f in as_completed(futs):
+                out[futs.pop(f)] = f.result()
+                progress.step(list(getattr(pool, "_processes", None) or ()))
+    else:
+        for k, t in enumerate(tasks):
+            out[k] = _rep_task(t)
+            progress.step()
+    return out
+
+
 # --- command --------------------------------------------------------------------------------------------
 
 def _git(args: Sequence[str]) -> str:
@@ -778,6 +907,13 @@ def run(args: argparse.Namespace) -> int:
         raise SystemExit(f"refusing to use an existing directory: {out}")
     if args.reps > PLANNED_REPS[args.stage]:
         raise SystemExit(f"--reps above the planned {PLANNED_REPS[args.stage]} for {args.stage}")
+    prog_p: FsPath | None = args.progress
+    if prog_p is not None:
+        for parent in (out, args.da_root, args.stage1, args.dc_root):
+            if _inside(prog_p, parent):
+                raise SystemExit(f"refusing to write the progress log inside {parent}")
+        if prog_p.exists() or not prog_p.parent.is_dir():
+            raise SystemExit(f"the progress log must be a new file in an existing directory: {prog_p}")
     selection = None
     if args.stage == "val":
         if not args.selection:
@@ -794,8 +930,11 @@ def run(args: argparse.Namespace) -> int:
     margins = selection["margins"] if selection else {f"{a:g}": cfg.margin for a in ALPHAS}
     tasks = [(args.stage, i, rs, cfg, i < cfg.k3_reps, args.stage == "pilot" or i < cfg.engine_reps)
              for i, rs in mine["accepted"][:args.reps]]
+    prog = Progress(prog_p, args.stage, len(tasks), args.workers) if prog_p is not None else None
+    if prog:
+        prog.phase("replications_start")
     t1 = time.perf_counter()
-    recs = _map(_rep_task, tasks, args.workers)
+    recs = map_replications(tasks, args.workers, prog)
     timing["replications_s"] = time.perf_counter() - t1
     gen_bad = sum(1 for rr in recs for w in rr["windows"].values() if not w["generator_identical"])
     k3_bad = sum(1 for rr in recs for w in rr["windows"].values() for bw in w["blocks"].values()
@@ -804,12 +943,18 @@ def run(args: argparse.Namespace) -> int:
     if gen_bad or k3_bad or eng_bad:
         print(json.dumps({"error": "independent reference or engine check differs; nothing written",
                           "generator": gen_bad, "k3": k3_bad, "engine": eng_bad}), file=sys.stderr)
+        if prog:
+            prog.phase("checks_failed")
         return 2
+    if prog:
+        prog.phase("analysis_start")
     t2 = time.perf_counter()
     res = {"evidence": EVIDENCE, "stage": args.stage, "prespec_sha256": prespec_sha256(), "seed_check": sc,
            "analysis": analyse(recs, cfg, args.stage, args.workers, selection, margins,
                                {k: x["seed"] for k, x in mine["mvn"].items()})}
     timing["analysis_s"] = time.perf_counter() - t2
+    if prog:
+        prog.phase("analysis_done")
     timing["total_s"] = time.perf_counter() - t0
     out.mkdir(parents=True)
     atomic_write_json(out / "f2_records.json", {"evidence": EVIDENCE, "stage": args.stage, "records": recs})
@@ -829,6 +974,8 @@ def run(args: argparse.Namespace) -> int:
     atomic_write_json(out / "manifest.json", manifest)
     files.append("manifest.json")
     atomic_write_text(out / "SHA256SUMS.txt", "".join(f"{sha256_file(out / f)}  {f}\n" for f in files))
+    if prog:
+        prog.phase("written")
     print(json.dumps({"out": str(out), "stage": args.stage, "timing": timing,
                       "F2-H1": res["analysis"]["F2-H1"]["lower_bound_above_0.05"]}, indent=1))
     return 0
@@ -847,6 +994,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--dc-root", type=FsPath, required=True)
     r.add_argument("--workers", type=int, default=1)
     r.add_argument("--selection", type=FsPath, default=None)
+    r.add_argument("--progress", type=FsPath, default=None)
     return p
 
 
