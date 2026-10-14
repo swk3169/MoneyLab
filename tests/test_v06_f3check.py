@@ -133,6 +133,33 @@ def test_f3_seed_plan_reserves_every_f2_seed():
             assert not set(K.consumed_seeds(rs, K.F3_CONFIG)) & used
 
 
+# Seed plan before O2 (bench had the stage seeds unc.r200..unc.r399 of the R = 400 comparison, appended after
+# the V names) and after it, as recorded in the P3 bench run A and the O1/O2 runs. The main stages must not move.
+PLAN_SHA_BEFORE_O2 = "e999802f102984dc63be8b76dd2c1692f3fd5323d04ee185abc1cd418cbf26e6"
+PLAN_SHA_AFTER_O2 = "76cd070497c9aa76ce061fa9a6826cc7cbdb3d2cd40e441b7364dcf648d32624"
+STAGE_PLAN_SHA = {"T": "9fc0c5cc6115a95c97c12093d825f38ff2261a508ace08c0589faa40ac3b9a12",
+                  "D1": "45f649d6a5294605453da99db5bd16478851915cbe662188b278c0806710e05e",
+                  "D2": "a85ca66a8a57b0e8d3122b75f12e0dcd7266bd1eb1c7ebfba5ff78c5c80e0bc0",
+                  "V": "499be5584fbb7a4a91c24581ffe63c0ea17eaec39f9deac4b75a16571354885b"}
+
+
+@pytest.mark.skipif(not os.environ.get("MONEYLAB_V06_STAGE1"), reason="needs the Stage 1 directory")
+def test_o2_bench_seed_removal_leaves_the_main_stage_plans_unchanged(monkeypatch):
+    stage1 = Path(os.environ["MONEYLAB_V06_STAGE1"])
+    prior, _ = K.prior_seed_sets(stage1, stage1.parent.parent / "research_v06_diag")
+    after = K.seed_plan(K.F3_CONFIG, prior, K.PLANNED_REPS)
+    names = K.stage_seed_names
+    monkeypatch.setattr(K, "stage_seed_names", lambda st, cfg: names(st, cfg) + (
+        [f"unc.r{r}" for r in range(cfg.unc_resamples, 400)] if st == "bench" else []))
+    before = K.seed_plan(K.F3_CONFIG, prior, K.PLANNED_REPS)
+    assert (before["sha256"], after["sha256"]) == (PLAN_SHA_BEFORE_O2, PLAN_SHA_AFTER_O2)   # faithful rebuild
+    assert before["stages"]["bench"]["accepted"] == after["stages"]["bench"]["accepted"]
+    for st in K.MAIN_STAGES:
+        assert before["stages"][st] == after["stages"][st]          # accepted, excluded, candidates, stage seeds
+        assert all(v["attempt"] == 0 for v in after["stages"][st]["stage_seeds"].values())
+    assert {st: K._sha_bytes(K.canonical(after["stages"][st])) for st in K.MAIN_STAGES} == STAGE_PLAN_SHA
+
+
 # --- linear algebra and the T^2 checks (E-3) --------------------------------------------------------------
 
 def _cols(rng, n, k, rho=0.5):
@@ -264,15 +291,38 @@ def test_far_and_power_targets_are_the_registered_ones():
 
 # --- stage flow, gate and reproducibility -------------------------------------------------------------
 
-def test_main_stages_refuse_a_draft_or_a_wrong_sha(tmp_path, small, capsys):
-    with pytest.raises(SystemExit, match="draft"):
-        _run(tmp_path, "T", tmp_path / "t")
+@pytest.mark.parametrize("stage", K.MAIN_STAGES)
+def test_main_stages_refuse_a_draft(tmp_path, small, monkeypatch, stage):
+    # independent of the module's own status, so it holds before and after the freeze
+    monkeypatch.setattr(K, "PRESPEC", K.PRESPEC | {"status": "draft"})
+    for sha in (None, K.prespec_sha256()):                              # even with the matching SHA
+        with pytest.raises(SystemExit, match="draft"):
+            _run(tmp_path, stage, tmp_path / "t", sha=sha)
     assert not (tmp_path / "t").exists()
 
 
-def test_wrong_prespec_sha_refused(tmp_path, frozen):
-    with pytest.raises(SystemExit, match="prespec-sha"):
-        _run(tmp_path, "T", tmp_path / "t", sha="0" * 64)
+@pytest.mark.parametrize("stage", K.MAIN_STAGES)
+def test_wrong_or_missing_prespec_sha_refused(tmp_path, frozen, stage):
+    for sha in (None, "0" * 64, frozen[:-1] + ("0" if frozen[-1] != "0" else "1")):
+        with pytest.raises(SystemExit, match="prespec-sha"):
+            _run(tmp_path, stage, tmp_path / "t", sha=sha)
+    assert not (tmp_path / "t").exists()
+
+
+def test_frozen_with_the_right_sha_runs(tmp_path, frozen, capsys):
+    assert _run(tmp_path, "T", tmp_path / "t", sha=frozen) == 0
+    man = json.loads((tmp_path / "t" / "manifest.json").read_text(encoding="utf-8"))
+    hdr = json.loads((tmp_path / "t" / "run_header.json").read_text(encoding="utf-8"))
+    assert man["prespec_sha256"] == hdr["prespec_sha256"] == frozen and man["prespec_status"] == "frozen"
+    for nm in ("reference.json", "effects.json"):
+        assert json.loads((tmp_path / "t" / nm).read_text(encoding="utf-8"))["prespec_sha256"] == frozen
+
+
+def test_bench_runs_in_either_status(tmp_path, small, monkeypatch, capsys):
+    for st in ("draft", "frozen"):
+        monkeypatch.setattr(K, "PRESPEC", K.PRESPEC | {"status": st})
+        assert _run(tmp_path, "bench", tmp_path / st) == 0
+    assert _bytes(tmp_path / "draft", ("f3_records.json",)) == _bytes(tmp_path / "frozen", ("f3_records.json",))
 
 
 def test_flow_T_D1_D2_V_and_workers_reproducibility(tmp_path, frozen, capsys):
