@@ -17,7 +17,7 @@ from moneylab.research.v06.f2check import cell_keys
 SMALL = K.F3Config(windows=(300,), blocks=(5.0, 20.0), bootstrap=39, study_reps=50, mvn_draws=300, chunk=4,
                    unc_resamples=8, unc_draws=50, boot_resamples=40, boot_block=10, kappa_grid=(0.9, 0.95),
                    e_deltas=(0.005, 0.015), k3_reps=1, engine_reps=1, vb2_resamples=19, bench_chunk=4,
-                   bench_k3_reps=2, bench_unc_compare=12)
+                   bench_k3_reps=2)
 REPS = {"bench": 8, "T": 12, "D1": 12, "D2": 12, "V": 12}
 RESULT_FILES = ("f3.json", "f3_records.json")
 
@@ -90,7 +90,7 @@ def test_bench_settings_leave_the_main_stages_alone():
     assert K.stage_flags("bench", 21, cfg, {})[2] and not K.stage_flags("bench", 22, cfg, {})[2]
     assert K.stage_flags("T", 4, cfg, {})[2] and not K.stage_flags("T", 5, cfg, {})[2]
     names = K.stage_seed_names("bench", cfg)
-    assert "unc.r399" in names and "unc.r200" not in K.stage_seed_names("V", cfg)
+    assert "unc.r199" in names and "unc.r200" not in names and "unc.r200" not in K.stage_seed_names("V", cfg)
 
 
 def test_d_stages_do_not_compute_held_out_errors():
@@ -206,6 +206,53 @@ def test_rb_rule_adopts_without_refutation_and_rejects_a_clear_excess():
     assert not rb2["adopt_theory"] and rb2["rejected"] == ["c"]
 
 
+def _old_unc_task(seed):
+    """The resample alarm rates exactly as before O1: every candidate evaluated, the selected one read."""
+    D = K._UNC
+    n, k = D["n"], D["k"]
+    rng = random.Random(seed)
+    w = [0] * n
+    for _ in range(n):
+        w[rng.randrange(n)] += 1
+    pim = [sum(wi * pv for wi, pv in zip(w, col)) / n for col in D["pi"]]
+    out = {}
+    for sc, info in D["scenarios"].items():
+        mu = [sum(w[r] for r in info["ones"][c]) / n - pim[c] + info["shift"][c] for c in range(k)]
+        hits = sum(K.crit_flags([a + b for a, b in zip(mu, lz)], D["cal"])[D["crit"]] for lz in D["lz"][info["cov"]])
+        out[sc] = [hits / len(D["lz"][info["cov"]])]
+    return out
+
+
+def test_o1_single_criterion_resampling_is_bit_identical():
+    rng = random.Random(11)
+    n, k = 60, 6
+    a = [[rng.gauss(0, 1) for _ in range(k)] for _ in range(k)]
+    cov = [[sum(a[i][m] * a[j][m] for m in range(k)) / k + (0.5 if i == j else 0.0) for j in range(k)] for i in range(k)]
+    chol = K.cholesky_strict([[c / 40 for c in row] for row in cov])
+    se = [math.sqrt(cov[i][i] / 40) for i in range(k)]
+    masks = [rng.getrandbits(k) for _ in range(n)]
+    pi = [[rng.random() * 0.6 for _ in range(n)] for _ in range(k)]
+    lz = [[rng.gauss(0, 0.15) for _ in range(k)] for _ in range(300)]
+    cal = {"se_study": se, "bonferroni_z": 2.6, "maxz_c": 2.4, "bmz_c": 2.5,
+           "t2": {"eligible": True, "chol_study": chol, "c_T": 12.0}}
+    scen = {"correct": {"ones": [[r for r, m in enumerate(masks) if (m >> c) & 1] for c in range(k)], "cov": "x",
+                        "shift": [0.0] * k},
+            "shifted": {"ones": [[r for r, m in enumerate(masks) if (m >> c) & 1] for c in range(k)], "cov": "x",
+                        "shift": [0.05] * k}}
+    rates = set()
+    for crit in K.CANDIDATES:
+        K._unc_init({"n": n, "k": k, "pi": pi, "empirical": None, "scenarios": scen, "lz": {"x": lz}, "cal": cal,
+                     "crit": crit})
+        for seed in range(5):
+            new = K._unc_task((seed,))
+            assert new == _old_unc_task(seed)
+            rates |= {v[0] for v in new.values()}
+    assert len(rates) > 4                                             # the comparison is not degenerate
+    for v in lz[:50]:
+        for crit in K.CANDIDATES:
+            assert K.crit_hit(v, cal, crit) == K.crit_flags(v, cal)[crit]
+
+
 def test_far_and_power_targets_are_the_registered_ones():
     f = K.far_summary(980, 20000)                                     # 0.049, upper ~0.0515
     assert f["operating_target_met"] and not f["strict_target_met"]
@@ -293,8 +340,8 @@ def test_bench_runs_every_stage_on_its_own_replications(tmp_path, small, capsys)
     assert _run(tmp_path, "bench", tmp_path / "b", "--progress", str(log)) == 0
     res = json.loads((tmp_path / "b" / "f3.json").read_text(encoding="utf-8"))
     man = json.loads((tmp_path / "b" / "manifest.json").read_text(encoding="utf-8"))
-    assert {"bench_D1_s", "bench_D2_s", "bench_V_s", "bench_unc_R8_s", "bench_unc_R12_s"} <= set(man["timing"])
-    assert "never evidence" in res["bench_note"] and set(res["unc_compare"]) >= {"R8", "R12"}
+    assert {"bench_D1_s", "bench_D2_s", "bench_V_s"} <= set(man["timing"]) and not any("unc_R" in k for k in man["timing"])
+    assert "never evidence" in res["bench_note"] and "unc_compare" not in res and "far_resample_q95" in res["V_on_bench"]
     assert man["checkpoint"]["chunk_size"] == 4 and (tmp_path / "b" / "segment_00.json").exists()
     assert not (tmp_path / "b" / "reference.json").exists()
     phases = [json.loads(x)["phase"] for x in log.read_text(encoding="utf-8").splitlines()]

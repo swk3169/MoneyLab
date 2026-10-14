@@ -122,7 +122,6 @@ class F3Config:
     segment_limit_s: int = 14400             # watchdog limit per segment (E-6), recorded only
     bench_chunk: int = 33                    # bench only (P3): three chunks of 33 so a resume can be tested
     bench_k3_reps: int = 22                  # bench only (P3): K3 on 22 replications (2 per worker) to time it
-    bench_unc_compare: int = 400             # bench only (E-5): R = 400 timed and compared with R = 200
 
     def margin(self, a: float) -> float:
         return self.margin_05 if a == 0.05 else self.margin_0125
@@ -248,8 +247,7 @@ def stage_seed_names(stage: str, cfg: F3Config) -> list[str]:
     d2 = ["h4.sign"] + [f"mvn.{s}" for s in mvn_scenarios("D2")]
     v = ["h4.sign", "unc.draws"] + [f"mvn.{s}" for s in mvn_scenarios("V")] + \
         [f"unc.r{r}" for r in range(cfg.unc_resamples)]
-    extra = [f"unc.r{r}" for r in range(cfg.unc_resamples, cfg.bench_unc_compare)]
-    return {"bench": d1 + v + extra, "T": [], "D1": d1, "D2": d2, "V": v}[stage]
+    return {"bench": d1 + v, "T": [], "D1": d1, "D2": d2, "V": v}[stage]
 
 
 def prior_seed_sets(stage1: FsPath, diag_root: FsPath) -> tuple[dict[str, set[int]], str]:
@@ -803,17 +801,33 @@ def analyse_T(recs: Sequence[dict[str, Any]], cfg: F3Config) -> dict[str, Any]:
 
 # --- criteria and the Gaussian study model --------------------------------------------------------------
 
+_MAXZ_THRESHOLD = {"bonferroni": "bonferroni_z", "maxz": "maxz_c", "bmz": "bmz_c"}
+
+
+def _maxz_stat(v: Sequence[float], se: Sequence[float]) -> float:
+    return max(abs(x) / s if s > 0 else 0.0 for x, s in zip(v, se))
+
+
+def _t2_hit(v: Sequence[float], t2: dict[str, Any]) -> bool:
+    if not t2["eligible"]:
+        return False
+    u = forward_sub(t2["chol_study"], v)
+    return sum(x * x for x in u) > t2["c_T"]
+
+
 def crit_flags(v: Sequence[float], cal: dict[str, Any]) -> dict[str, bool]:
-    se = cal["se_study"]
-    mz = max(abs(x) / s if s > 0 else 0.0 for x, s in zip(v, se))
-    out = {"bonferroni": mz > cal["bonferroni_z"], "maxz": mz > cal["maxz_c"], "bmz": mz > cal["bmz_c"]}
-    t2 = cal["t2"]
-    if t2["eligible"]:
-        u = forward_sub(t2["chol_study"], v)
-        out["t2"] = sum(x * x for x in u) > t2["c_T"]
-    else:
-        out["t2"] = False
+    """Alarm of every candidate for one study mean vector."""
+    mz = _maxz_stat(v, cal["se_study"])
+    out = {c: mz > cal[key] for c, key in _MAXZ_THRESHOLD.items()}
+    out["t2"] = _t2_hit(v, cal["t2"])
     return out
+
+
+def crit_hit(v: Sequence[float], cal: dict[str, Any], crit: str) -> bool:
+    """Alarm of one candidate (O1): the same arithmetic as crit_flags(v, cal)[crit] without the other candidates."""
+    if crit == "t2":
+        return _t2_hit(v, cal["t2"])
+    return _maxz_stat(v, cal["se_study"]) > cal[_MAXZ_THRESHOLD[crit]]
 
 
 def mvn_eval_task(args: tuple) -> dict[str, Any]:
@@ -1033,7 +1047,7 @@ def _unc_task(args: tuple) -> dict[str, list[float]]:
         hits = 0
         for lz in D["lz"][info["cov"]]:
             v = [a + b for a, b in zip(mu, lz)]
-            hits += crit_flags(v, D["cal"])[D["crit"]]
+            hits += crit_hit(v, D["cal"], D["crit"])
         out[sc] = [hits / len(D["lz"][info["cov"]])]
     return out
 
@@ -1111,23 +1125,6 @@ def analyse_V(recs: Sequence[dict[str, Any]], cfg: F3Config, ref: dict[str, Any]
             "primary_result": h2["operating_met"] and h3["met"], "secondary_descriptive": secondary,
             "negative_control": neg, "F3-H4_report_only": h4, "F3-H5_descriptive": h5,
             "shift_V_report_only": shifts, "uncertainty_resamples": cfg.unc_resamples}
-
-
-def bench_unc_compare(recs: Sequence[dict[str, Any]], cfg: F3Config, ref: dict[str, Any], cal: dict[str, Any],
-                      crit: str, ss: dict[str, Any], workers: int, timing: dict[str, float]) -> dict[str, Any]:
-    """Bench only (E-5): the resample bounds with R = 200 and R = 400 (the first 200 seeds are shared), timed."""
-    eff = ref["effects"] | ref["E"]
-    items = list(BUGS) + list(VBUGS) + list(ref["E"])
-    primary = [it for it in items if eff[it]["class"] == "primary"]
-    inputs = scenario_inputs(recs, cfg, ref, items, ss)
-    scen = {"correct": "I"} | {it: it for it in primary}
-    out: dict[str, Any] = {}
-    for r in (cfg.unc_resamples, cfg.bench_unc_compare):
-        tb = time.perf_counter()
-        u = uncertainty(recs, cfg, ref, cal, crit, scen, inputs, ss, workers, resamples=r)
-        timing[f"bench_unc_R{r}_s"] = time.perf_counter() - tb
-        out[f"R{r}"] = {"far_q95": _q(u["correct"], 0.95), "power_q05": {it: _q(u[it], 0.05) for it in primary}}
-    return out | {"criterion": crit, "note": "bench replications; timing and agreement of the two R only"}
 
 
 def cross_stage(recs: Sequence[dict[str, Any]], ref: dict[str, Any], cfg: F3Config) -> dict[str, Any]:
@@ -1350,10 +1347,11 @@ def analyse_stage(stage: str, recs: list[dict[str, Any]], cfg: F3Config, files: 
         tb = time.perf_counter()
         v = analyse_V(recs, cfg, ref, cal, d2, ss, workers, crit=d2["selected"] or "maxz")
         timing["bench_V_s"] = time.perf_counter() - tb
-        out["unc_compare"] = bench_unc_compare(recs, cfg, ref, cal, v["criterion"], ss, workers, timing)
         out["bench_note"] = "all stages on the same bench replications: timing and code path only, never evidence"
         out["D2_on_bench"] = {"selected": d2["selected"], "eligible": d2["eligible"]}
-        out["V_on_bench"] = {"criterion": v["criterion"], "primary_result": v["primary_result"]}
+        out["V_on_bench"] = {"criterion": v["criterion"], "primary_result": v["primary_result"],
+                             "far_resample_q95": v["F3-H2"]["far"]["resample_q95"],
+                             "power_resample_q05": {it: x["resample_q05"] for it, x in v["F3-H3"]["items"].items()}}
         return out, sf
     ref, eff = files["reference"], files["effects"]
     ref = ref | {"effects": eff["effects"], "E": eff["E"]}
