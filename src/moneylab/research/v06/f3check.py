@@ -137,7 +137,7 @@ F3_CONFIG = F3Config()
 
 PRESPEC: dict[str, Any] = {
     "version": 1,
-    "status": "draft",                     # "frozen" before the first T run (E-4); T/D1/D2/V refuse a draft
+    "status": "frozen",                    # frozen before the first T run (E-4); T/D1/D2/V refuse a draft
     "document": "docs/research_v06_f3_prereg_draft.md",
     "invariants": ["H-a0 FAIL stays", "F3 never revises Stage 1, D-c, D-a, F1, B2 or F2 verdicts",
                    "F2-H5 stays undetermined", "F2 val seeds stay reserved and unused"],
