@@ -1,6 +1,9 @@
-"""ECON-SCREEN-V06-02: economic screening of the four v0.6 primary rules (BT-5S; first built for ECON-SCREEN-V06-01,
+"""ECON-SCREEN-V06-03: economic screening of the four v0.6 primary rules (BT-5S; first built for ECON-SCREEN-V06-01,
 Work Orders docs/tasks/ECON-SCREEN-V06-01-IMPL..IMPL-03; linked to ECON-SCREEN-V06-02 by
-docs/tasks/ECON-SCREEN-V06-02-IMPL, preregistration docs/research_econ_screen_v06_02_preregistration.md).
+docs/tasks/ECON-SCREEN-V06-02-IMPL and to ECON-SCREEN-V06-03 by docs/tasks/ECON-SCREEN-V06-03-IMPL,
+preregistration docs/research_econ_screen_v06_03_preregistration.md). 03 is a post-hoc design made after the 02
+quality results were known (its preregistration 0.2): Q7 requires exact OHLC aggregation only, the volume
+aggregation check is report-only, and the use of bars with a null last-tick time is counted after the fact.
 
 Evidence level of a real run: L1_SCREENING / NOT_CONFIRMATORY. Fixture and synthetic runs are
 SYNTHETIC / NOT_EVIDENCE. No p-value, no V0 futility test and no verdict is computed here.
@@ -47,6 +50,7 @@ from moneylab.backtest.benchmarks import alignment, compare, leg_cost_logs, ledg
 from moneylab.backtest.code_state import code_state_problems
 from moneylab.backtest.cost_analysis import cost_analysis
 from moneylab.backtest.data import BarSeries, provenance_for
+from moneylab.backtest.execution import SCENARIOS
 from moneylab.backtest.performance import exposure, max_drawdown_log, mean, value
 from moneylab.backtest.portfolio import BacktestResult, RunConfig, simulate
 from moneylab.backtest.round_trips import pair_round_trips, round_trip_report
@@ -55,11 +59,11 @@ from moneylab.backtest.yearly import yearly_report
 from moneylab.domain.bars import NOT_EVIDENCE, Bar, utc_iso
 from moneylab.storage.atomic import atomic_write_bytes, sha256_file
 
-STUDY_ID = "ECON-SCREEN-V06-02"
+STUDY_ID = "ECON-SCREEN-V06-03"
 SCHEMA = "moneylab.econ_screen/1"
-PREREGISTRATION_PATH = "docs/research_econ_screen_v06_02_preregistration.md"
-PREREGISTRATION_SHA256 = "c6bd5e7eb0bcd8d44e668a9289ea67dafc97462063003cc1f9d183c18f092f81"
-REAL_ROOT_NAME = "econ_screen_v06_02"
+PREREGISTRATION_PATH = "docs/research_econ_screen_v06_03_preregistration.md"
+PREREGISTRATION_SHA256 = "bf6abdcd8cf1f46f72399dd75b46927f308f79c0c09aaf0f569a0edd925fa737"
+REAL_ROOT_NAME = "econ_screen_v06_03"
 FIXTURE_SUFFIX = "-fixture"
 EVIDENCE_REAL = "L1_SCREENING / NOT_CONFIRMATORY"
 MODES = ("real", "fixture")
@@ -398,7 +402,7 @@ def bar_quality(daily: BarSeries, hourly: BarSeries, spec: ScreenSpec) -> dict[s
     hours: dict[datetime, list[Bar]] = {}
     for b in hourly.bars:
         hours.setdefault(b.start_utc.replace(hour=0), []).append(b)
-    comparable = mismatched = 0
+    comparable = mismatched = volume_mismatched = 0
     first_mismatch = None
     for d in daily.bars:
         if not (d0 <= d.start_utc <= end - DAY):
@@ -407,20 +411,32 @@ def bar_quality(daily: BarSeries, hourly: BarSeries, spec: ScreenSpec) -> dict[s
         if len(hs) != 24:
             continue
         comparable += 1
-        with localcontext() as ctx:
-            ctx.prec = 100
-            vol = sum((h.volume for h in hs), Decimal(0))
+        # Q7 (required): exact OHLC aggregation only (ECON-SCREEN-V06-03 preregistration 5).
         same = (d.open == hs[0].open and d.close == hs[-1].close and d.high == max(h.high for h in hs)
-                and d.low == min(h.low for h in hs) and d.volume == vol)
+                and d.low == min(h.low for h in hs))
         if not same:
             mismatched += 1
             first_mismatch = first_mismatch or utc_iso(d.start_utc)
+        # Report-only volume aggregation diagnostic on the same comparable days (no tolerance).
+        with localcontext() as ctx:
+            ctx.prec = 100
+            vol = sum((h.volume for h in hs), Decimal(0))
+        if d.volume != vol:
+            volume_mismatched += 1
     if comparable == 0:
         q7 = {"status": NOT_EVALUATED, "reason": "no_comparable_day", "comparable_days": 0}
+        volume_aggregation: dict[str, Any] = {"status": NOT_EVALUATED, "reason": "no_comparable_day",
+                                              "report_only": True}
     else:
         q7 = _ratio_check(mismatched, comparable, spec.q7_max)
         q7.update(comparable_days=comparable, mismatched_days=mismatched, first_mismatch=first_mismatch,
-                  rule="exact Decimal equality (study development rule; real-data tolerance unverified)")
+                  rule="exact Decimal equality of open, high, low and close (study development rule; real-data "
+                       "tolerance unverified); volume is excluded from Q7 by a post-hoc choice made after the "
+                       "02 quality results (preregistration 0.2) and is reported in volume_aggregation only")
+        volume_aggregation = {"status": "REPORTED", "comparable_days": comparable,
+                              "mismatched_days": volume_mismatched, "ratio": f"{volume_mismatched}/{comparable}",
+                              "comparison": "exact Decimal: daily volume vs sum of 24 hourly volumes",
+                              "report_only": True}
     eval_days = (end - g0) // DAY
     period = {"status": PASS if eval_days >= spec.min_eval_days else "SAMPLE_NOT_MET", "eval_days": eval_days,
               "min_eval_days": spec.min_eval_days}
@@ -435,6 +451,9 @@ def bar_quality(daily: BarSeries, hourly: BarSeries, spec: ScreenSpec) -> dict[s
             "report_only_not_evaluated": {k: NOT_EVALUATED for k in REPORT_ONLY_CHECKS},
             "last_tick_missing": {**last_tick_missing, "scope": "[d0, requested_end) quality bars",
                                   "report_only": True},
+            # Report only (ECON-SCREEN-V06-03 preregistration 5): not part of `required`, quality_summary,
+            # the bundle status, any computation or screen_flags.
+            "volume_aggregation": volume_aggregation,
             "evaluation_period": period}
 
 
@@ -588,7 +607,9 @@ def not_computable(spec: ScreenSpec, d0: datetime) -> tuple[list[dict[str, Any]]
     combos = [{"status": "NOT_COMPUTABLE", "reason": NOT_COMPUTABLE_REASON, **info, "rule": rule, "scenario": scenario,
                "fee_bps": fee, "capital_krw": str(capital), "net_mean_log_return": none,
                "annualized_net_log_return": none, "cumulative_net_return": none, "mdd": none, "recovery_days": none,
-               "break_even_fee": none, "b1": {"status": "not_computable", "reason": NOT_COMPUTABLE_REASON}}
+               "break_even_fee": none, "b1": {"status": "not_computable", "reason": NOT_COMPUTABLE_REASON},
+               "null_last_tick_bar_use": {"status": "NOT_COUNTED", "reason": NOT_COMPUTABLE_REASON,
+                                          "report_only": True}}
               for rule in spec.rules for scenario in spec.scenarios for fee in spec.fees_bps
               for capital in spec.capitals_krw]
     flags = {rule: {"flag": FLAG_NOT_EVALUABLE, "reason": NOT_COMPUTABLE_REASON, "data_insufficient": True, **info}
@@ -596,9 +617,67 @@ def not_computable(spec: ScreenSpec, d0: datetime) -> tuple[list[dict[str, Any]]
     return combos, flags
 
 
+NULL_BAR_FILL_NOTE = "engine approximate fills from OHLCV bars, not exchange order fills"
+VALUED_PRICE_SOURCES = ("ref_close", "last_close")
+
+
+def used_bars(ledger: Any, daily: BarSeries, hourly: BarSeries, scenario: str) -> tuple[list[Bar], list[Bar]]:
+    """The bars a finished ledger used, row by row: (fill bars, valuation bars). Repeats are kept.
+
+    Fill bar of a trade row: fill_kind "primary" -> the scenario's fill interval (E0/E1 hour, E2 day) at
+    fill_bar_start; "substituted" and "virtual_fallback" -> the hour bar at fill_bar_start. Valuation bar of a
+    daily row with price_source "ref_close" or "last_close": the latest hour bar that ended at or before
+    ref_time (the engine's valuation rule, BarSeries.last_ended_by); "carried" uses no new bar and is skipped.
+    An unknown kind or source, or a bar that cannot be found, is a calculation error (never counted as 0)."""
+    if scenario not in SCENARIOS:
+        raise ScreenComputationError(f"unknown scenario {scenario!r}")
+    primary_interval = SCENARIOS[scenario].bar_interval
+    fills: list[Bar] = []
+    for t in ledger.trades:
+        if t.fill_kind == "primary":
+            interval = primary_interval
+        elif t.fill_kind in ("substituted", "virtual_fallback"):
+            interval = "hour"
+        else:
+            raise ScreenComputationError(f"unknown fill_kind {t.fill_kind!r}")
+        bar = (daily if interval == "day" else hourly).at_start(t.fill_bar_start)
+        if bar is None:
+            raise ScreenComputationError(f"fill bar {interval} {utc_iso(t.fill_bar_start)} not found")
+        fills.append(bar)
+    valuations: list[Bar] = []
+    for row in ledger.daily:
+        if row.price_source == "carried":
+            continue
+        if row.price_source not in VALUED_PRICE_SOURCES:
+            raise ScreenComputationError(f"unknown price_source {row.price_source!r}")
+        bar = hourly.last_ended_by(row.ref_time)
+        if bar is None:
+            raise ScreenComputationError(f"valuation bar for {utc_iso(row.ref_time)} not found")
+        valuations.append(bar)
+    return fills, valuations
+
+
+def null_last_tick_bar_use(ledger: Any, daily: BarSeries, hourly: BarSeries, scenario: str) -> dict[str, Any]:
+    """Report only (ECON-SCREEN-V06-03 preregistration 8.1): use of bars whose last tick time is None, counted
+    after the run from the finished ledger. Not part of any flag, B1 or quality status."""
+    fills, valuations = used_bars(ledger, daily, hourly, scenario)
+
+    def key(b: Bar) -> tuple[str, datetime]:
+        return (b.interval, b.start_utc)
+
+    null_fills = [key(b) for b in fills if b.last_tick_ms is None]
+    null_vals = [key(b) for b in valuations if b.last_tick_ms is None]
+    return {"status": "COUNTED",
+            "fills": {"uses": len(null_fills), "unique_bars": len(set(null_fills))},
+            "valuations": {"uses": len(null_vals), "unique_bars": len(set(null_vals))},
+            "union_unique_bars": len(set(null_fills) | set(null_vals)),
+            "unique_key": "(interval, start_utc)", "fill_note": NULL_BAR_FILL_NOTE, "report_only": True}
+
+
 def run_matrix(daily: BarSeries, hourly: BarSeries, spec: ScreenSpec, settings_file: Path, *,
                real_permit: EconScreenPermit | None = None) -> list[dict[str, Any]]:
-    """Every rule x scenario x fee x capital combination, in that order, with the existing engine."""
+    """Every rule x scenario x fee x capital combination, in that order, with the existing engine. Each
+    combination also carries the report-only null_last_tick_bar_use, counted after simulate."""
     settings, _ = load_cost_settings(settings_file)
     d0 = daily.first_start
     first, last = spec.first_signal_day(d0), spec.last_signal_day
@@ -611,7 +690,9 @@ def run_matrix(daily: BarSeries, hourly: BarSeries, spec: ScreenSpec, settings_f
                     cfg = RunConfig(rule, first, last, capital, costs, scenario=scenario,
                                     fill_substitution="prereg_6_3", capacity_verified=verified)
                     res = simulate(daily, hourly, cfg, real_permit=real_permit)
-                    combos.append(describe(res, spec, rule, scenario, fee, capital))
+                    row = describe(res, spec, rule, scenario, fee, capital)
+                    row["null_last_tick_bar_use"] = null_last_tick_bar_use(res.ledger, daily, hourly, scenario)
+                    combos.append(row)
     return combos
 
 

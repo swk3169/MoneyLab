@@ -1,4 +1,4 @@
-"""ECON-SCREEN-V06-02 (BT-5S, built for V06-01): study permit, quality order, screening matrix, flags, recovery, output,
+"""ECON-SCREEN-V06-03 (BT-5S, built for V06-01): study permit, quality order, screening matrix, flags, recovery, output,
 measurement.
 
 Offline. Inputs are SYNTHETIC: backtest.econ_screen.synthetic_bars, served as Upbit REST candle pages by an in-test
@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,7 +35,7 @@ from moneylab.backtest.data import BarSeries, DataIntegrityError, LookAheadError
 from moneylab.backtest.portfolio import RunConfig, evaluation_boundary, require_within_boundary, simulate
 from moneylab.backtest.settings import DEFAULT_SETTINGS_FILE, cost_model, load_cost_settings
 from moneylab.cli import build_parser, main
-from moneylab.domain.bars import utc_iso
+from moneylab.domain.bars import Bar, utc_iso
 from moneylab.providers.upbit.bar_export import BarExportError, econ_screen_pull_checks, export_bars
 from moneylab.providers.upbit.candle_store import PULL_FILE, pull_to_store
 from moneylab.providers.upbit.candles import CandlePage
@@ -327,6 +328,16 @@ def _drop(series: BarSeries, starts: set[datetime], kind: str = "fixture") -> Ba
     return BarSeries.build(bars, provenance_for(bars, kind, "t"))
 
 
+def _price_changed(b, field: str):
+    """A consistent bar (low <= open, close <= high) whose `field` differs from the aggregated hourly value."""
+    if field == "high":
+        return replace(b, high=b.high + Decimal(1))
+    if field == "low":
+        return replace(b, low=b.low - Decimal(1))
+    current = getattr(b, field)
+    return replace(b, **{field: b.high if current != b.high else b.low})
+
+
 def test_t4_q2_q3_thresholds_are_exact(e2e_bars):
     d, h = e2e_bars["day"], e2e_bars["hour"]
     n_day = (E2E_SPEC.requested_end - DATA_START) // DAY
@@ -366,7 +377,8 @@ def test_t4_q7_exact_and_not_evaluated(e2e_bars):
     d, h = e2e_bars["day"], e2e_bars["hour"]
     assert es.bar_quality(d, h, E2E_SPEC)["Q7"]["status"] == es.PASS
     bars = list(d.bars)
-    bars[400] = replace(bars[400], volume=bars[400].volume + Decimal("0.00000001"))
+    # ECON-SCREEN-V06-03: the mismatch is made on a price field (Q7 is OHLC-only); volume-only is test_v03_t2.
+    bars[400] = _price_changed(bars[400], "close")
     d2 = BarSeries.build(bars, provenance_for(bars, "fixture", "t"))
     q = es.bar_quality(d2, h, E2E_SPEC)
     assert q["Q7"]["mismatched_days"] == 1 and q["Q7"]["status"] == es.PASS
@@ -1104,20 +1116,214 @@ def test_t7_last_tick_missing_is_report_only_and_scoped_to_quality_bars():
     assert es.quality_summary(stage, with_none) == es.quality_summary(stage, base)
 
 
+V02_PREREG_SHA256 = "c6bd5e7eb0bcd8d44e668a9289ea67dafc97462063003cc1f9d183c18f092f81"
+
+
 def test_t8_permit_takes_only_the_02_identity(tmp_path, pulls, real_pulls):
     assert (es.STUDY_ID, es.PREREGISTRATION_PATH, es.REAL_ROOT_NAME) == (
-        "ECON-SCREEN-V06-02", "docs/research_econ_screen_v06_02_preregistration.md", "econ_screen_v06_02")
-    assert es.PREREGISTRATION_SHA256 == "c6bd5e7eb0bcd8d44e668a9289ea67dafc97462063003cc1f9d183c18f092f81"
+        "ECON-SCREEN-V06-03", "docs/research_econ_screen_v06_03_preregistration.md", "econ_screen_v06_03")
+    assert es.PREREGISTRATION_SHA256 == "bf6abdcd8cf1f46f72399dd75b46927f308f79c0c09aaf0f569a0edd925fa737"
     assert es.lf_normalized_sha256((ROOT / es.PREREGISTRATION_PATH).read_bytes()) == es.PREREGISTRATION_SHA256
     fx = _checks(pulls)
     fx_exp = {iv: fx[iv]["pull_json_sha256"] for iv in fx}
     permit = _issue("fixture", E2E_SPEC, fx, fx_exp, tmp_path / "root-fixture")
-    assert permit.study_id == "ECON-SCREEN-V06-02" and permit.prereg_sha256 == es.PREREGISTRATION_SHA256
+    assert permit.study_id == "ECON-SCREEN-V06-03" and permit.prereg_sha256 == es.PREREGISTRATION_SHA256
     with pytest.raises(es.PermitError, match="preregistration file does not hash"):
-        _issue("fixture", E2E_SPEC, fx, fx_exp, tmp_path / "root-fixture", file_sha=V01_PREREG_SHA256)
+        _issue("fixture", E2E_SPEC, fx, fx_exp, tmp_path / "root-fixture", file_sha=V02_PREREG_SHA256)
     with pytest.raises(es.PermitError, match="HEAD blob"):
-        _issue("fixture", E2E_SPEC, fx, fx_exp, tmp_path / "root-fixture", blob_sha=V01_PREREG_SHA256)
+        _issue("fixture", E2E_SPEC, fx, fx_exp, tmp_path / "root-fixture", blob_sha=V02_PREREG_SHA256)
     rl = _checks(real_pulls)
     rl_exp = {iv: rl[iv]["pull_json_sha256"] for iv in rl}
-    with pytest.raises(es.PermitError, match="must be named econ_screen_v06_02, not econ_screen_v06_01"):
-        _issue("real", es.LOCKED_SPEC, rl, rl_exp, tmp_path / "econ_screen_v06_01")
+    with pytest.raises(es.PermitError, match="must be named econ_screen_v06_03, not econ_screen_v06_02"):
+        _issue("real", es.LOCKED_SPEC, rl, rl_exp, tmp_path / "econ_screen_v06_02")
+
+
+# --- ECON-SCREEN-V06-03-IMPL: Q7 OHLC split, volume_aggregation, null_last_tick_bar_use, GOLDEN ----------------
+
+V03_STAGE = {"Q1": {"day": es.PASS, "hour": es.PASS}, "Q6": {"day": {"status": es.PASS}, "hour": {"status": es.PASS}},
+             "collection": {"status": es.PASS}}
+V03_VOLUME_COMPARISON = "exact Decimal: daily volume vs sum of 24 hourly volumes"
+
+
+def test_v03_t1_q7_counts_price_fields_and_keeps_the_threshold_boundary(e2e_bars):
+    d, h = e2e_bars["day"], e2e_bars["hour"]
+    base = es.bar_quality(d, h, E2E_SPEC)
+    c = base["Q7"]["comparable_days"]
+    assert base["Q7"]["mismatched_days"] == 0 and c > 300
+    for field in ("open", "high", "low", "close"):  # every price field alone is a mismatch day
+        bars = list(d.bars)
+        bars[150] = _price_changed(bars[150], field)
+        q = es.bar_quality(BarSeries.build(bars, provenance_for(bars, "fixture", "t1")), h, E2E_SPEC)
+        assert q["Q7"]["mismatched_days"] == 1 and q["Q7"]["first_mismatch"] == utc_iso(bars[150].start_utc)
+    spec = replace(E2E_SPEC, q7_max=Fraction(2, c))
+    cases = {1: ([(100, "close")], es.PASS), 2: ([(100, "open"), (200, "high")], es.PASS),
+             3: ([(100, "open"), (200, "high"), (300, "low")], es.INVALID)}  # below, equal, above the threshold
+    for k, (changes, status) in cases.items():
+        bars = list(d.bars)
+        for i, field in changes:
+            bars[i] = _price_changed(bars[i], field)
+        q = es.bar_quality(BarSeries.build(bars, provenance_for(bars, "fixture", "t1")), h, spec)
+        assert q["Q7"]["mismatched_days"] == k and q["Q7"]["status"] == status and q["Q7"]["ratio"] == str(Fraction(k, c))
+        assert q["Q7"]["threshold"] == str(Fraction(2, c)) and q["required"]["Q7"] == status
+        assert q["volume_aggregation"]["mismatched_days"] == 0
+
+
+def test_v03_t2_volume_only_mismatch_changes_only_the_report(e2e_bars):
+    d, h = e2e_bars["day"], e2e_bars["hour"]
+    base = es.bar_quality(d, h, E2E_SPEC)
+    c = base["Q7"]["comparable_days"]
+    bars = list(d.bars)
+    bars[400] = replace(bars[400], volume=bars[400].volume + Decimal("0.00000001"))
+    q = es.bar_quality(BarSeries.build(bars, provenance_for(bars, "fixture", "t2")), h, E2E_SPEC)
+    assert q["Q7"] == base["Q7"] and q["Q7"]["mismatched_days"] == 0 and q["Q7"]["first_mismatch"] is None
+    assert q["required"] == base["required"]
+    assert es.quality_summary(V03_STAGE, q) == es.quality_summary(V03_STAGE, base)
+    assert base["volume_aggregation"] == {"status": "REPORTED", "comparable_days": c, "mismatched_days": 0,
+                                          "ratio": f"0/{c}", "comparison": V03_VOLUME_COMPARISON, "report_only": True}
+    assert q["volume_aggregation"] == {"status": "REPORTED", "comparable_days": c, "mismatched_days": 1,
+                                       "ratio": f"1/{c}", "comparison": V03_VOLUME_COMPARISON, "report_only": True}
+    assert {k: v for k, v in q.items() if k != "volume_aggregation"} == \
+        {k: v for k, v in base.items() if k != "volume_aggregation"}
+    assert "volume_aggregation" not in q["required"]
+
+
+def test_v03_t3_no_comparable_day_is_not_evaluated_for_both(e2e_bars):
+    d, h = e2e_bars["day"], e2e_bars["hour"]
+    only_one = _drop(h, {b.start_utc for b in h.bars if b.start_utc.hour == 5})
+    q = es.bar_quality(d, only_one, E2E_SPEC)
+    assert q["Q7"]["status"] == es.NOT_EVALUATED and q["Q7"]["comparable_days"] == 0
+    assert q["volume_aggregation"] == {"status": es.NOT_EVALUATED, "reason": "no_comparable_day", "report_only": True}
+
+
+# Hand-built series for T4/T6: hours 00, 01, 02, 04, 05, 06 of 2020-01-02 (03 missing), last tick None at 01 and 02;
+# days 2020-01-01 (last tick None) and 2020-01-02.
+H_T0 = datetime(2020, 1, 2, tzinfo=UTC)
+
+
+def _hand_bar(interval: str, start: datetime, last_tick: int | None) -> Bar:
+    p = Decimal(100)
+    return Bar("KRW-BTC", interval, start, p, p, p, p, Decimal(0), Decimal(0), last_tick)
+
+
+def _hand_series() -> tuple[BarSeries, BarSeries]:
+    hours = [_hand_bar("hour", H_T0 + i * HOUR, None if i in (1, 2) else 1) for i in (0, 1, 2, 4, 5, 6)]
+    days = [_hand_bar("day", H_T0 - DAY, None), _hand_bar("day", H_T0, 1)]
+    return (BarSeries.build(days, provenance_for(days, "fixture", "hand")),
+            BarSeries.build(hours, provenance_for(hours, "fixture", "hand")))
+
+
+def _trade(kind: str, start: datetime):
+    return SimpleNamespace(fill_kind=kind, fill_bar_start=start)
+
+
+def _valuation(source: str, ref: datetime):
+    return SimpleNamespace(price_source=source, ref_time=ref)
+
+
+def _keys(bars) -> list[tuple[str, datetime]]:
+    return [(b.interval, b.start_utc) for b in bars]
+
+
+def test_v03_t4_used_bars_are_the_engine_fill_and_valuation_bars():
+    daily, hourly = _hand_series()
+    led = SimpleNamespace(
+        trades=[_trade("primary", H_T0 + HOUR), _trade("substituted", H_T0 + 2 * HOUR),
+                _trade("virtual_fallback", H_T0 + 4 * HOUR)],
+        daily=[_valuation("ref_close", H_T0 + 2 * HOUR), _valuation("last_close", H_T0 + 4 * HOUR),
+               _valuation("ref_close", H_T0 + 5 * HOUR), _valuation("carried", H_T0 + 7 * HOUR)])
+    fills, vals = es.used_bars(led, daily, hourly, "E0")
+    assert _keys(fills) == [("hour", datetime(2020, 1, 2, 1, tzinfo=UTC)), ("hour", datetime(2020, 1, 2, 2, tzinfo=UTC)),
+                            ("hour", datetime(2020, 1, 2, 4, tzinfo=UTC))]
+    # ref 02:00 -> bar 01:00-02:00; ref 04:00 with 03:00 missing -> bar 02:00-03:00 (last_close); ref 05:00 -> 04:00
+    assert _keys(vals) == [("hour", datetime(2020, 1, 2, 1, tzinfo=UTC)), ("hour", datetime(2020, 1, 2, 2, tzinfo=UTC)),
+                           ("hour", datetime(2020, 1, 2, 4, tzinfo=UTC))]
+    led_e2 = SimpleNamespace(trades=[_trade("primary", H_T0 - DAY), _trade("substituted", H_T0 + 2 * HOUR)], daily=[])
+    fills, vals = es.used_bars(led_e2, daily, hourly, "E2")
+    assert _keys(fills) == [("day", datetime(2020, 1, 1, tzinfo=UTC)), ("hour", datetime(2020, 1, 2, 2, tzinfo=UTC))]
+    assert vals == []
+    assert es.null_last_tick_bar_use(led_e2, daily, hourly, "E2")["fills"] == {"uses": 2, "unique_bars": 2}
+
+
+def test_v03_t5_null_bar_use_on_a_matrix_with_a_missing_hour_and_a_null_last_tick():
+    spec = replace(es.LOCKED_SPEC, requested_start=datetime(2020, 1, 1, tzinfo=UTC),
+                   requested_end=datetime(2020, 9, 1, tzinfo=UTC), rules=("M20",), fees_bps=(25,),
+                   capitals_krw=(Decimal(10_000_000),), b1_draws=3)
+    d, h = es.synthetic_bars(spec.requested_start, spec.requested_end, seed=11, label="T5", kind="fixture")
+    x = datetime(2020, 6, 15, tzinfo=UTC)
+    hours = [replace(b, last_tick_ms=None) if b.start_utc == x - HOUR else b for b in h.bars if b.start_utc != x]
+    hourly = BarSeries.build(hours, provenance_for(hours, "fixture", "t5"))
+    combos = es.run_matrix(d, hourly, spec, DEFAULT_SETTINGS_FILE)
+    use = {c["scenario"]: c["null_last_tick_bar_use"] for c in combos}
+    one = {"status": "COUNTED", "fills": {"uses": 0, "unique_bars": 0}, "valuations": {"uses": 1, "unique_bars": 1},
+           "union_unique_bars": 1, "unique_key": "(interval, start_utc)", "fill_note": es.NULL_BAR_FILL_NOTE,
+           "report_only": True}
+    none = {**one, "valuations": {"uses": 0, "unique_bars": 0}, "union_unique_bars": 0}
+    # E0 values at D+1 01:00: the 00:00-01:00 bar of x is missing, so x 01:00 uses the 23:00 bar (last_close).
+    # E1 values at D+1 02:00 (bar 01:00-02:00 present). E2 values at D+2 00:00: x 00:00 uses the 23:00 bar.
+    assert use == {"E0": one, "E1": none, "E2": one}
+    settings = load_cost_settings(DEFAULT_SETTINGS_FILE)[0]
+    costs, verified = cost_model(settings, 25, "E0", Decimal(10_000_000), fee_basis="inclusive")
+    cfg = RunConfig("M20", spec.first_signal_day(d.first_start), spec.last_signal_day, Decimal(10_000_000), costs,
+                    scenario="E0", fill_substitution="prereg_6_3", capacity_verified=verified)
+    led = simulate(d, hourly, cfg).ledger
+    row = next(r for r in led.daily if r.ref_time == x + HOUR)
+    assert row.price_source == "last_close"
+    _, vals = es.used_bars(SimpleNamespace(trades=[], daily=[row]), d, hourly, "E0")
+    assert _keys(vals) == [("hour", datetime(2020, 6, 14, 23, tzinfo=UTC))]
+
+
+def test_v03_t6_repeats_unique_union_carried_and_errors():
+    daily, hourly = _hand_series()
+    led = SimpleNamespace(
+        trades=[_trade("primary", H_T0 + HOUR), _trade("primary", H_T0 + HOUR), _trade("substituted", H_T0 + 2 * HOUR),
+                _trade("virtual_fallback", H_T0 + 4 * HOUR)],
+        daily=[_valuation("ref_close", H_T0 + 2 * HOUR), _valuation("ref_close", H_T0 + 2 * HOUR),
+               _valuation("last_close", H_T0 + 4 * HOUR), _valuation("carried", H_T0 + 4 * HOUR),
+               _valuation("ref_close", H_T0 + 5 * HOUR)])
+    assert es.null_last_tick_bar_use(led, daily, hourly, "E0") == {
+        "status": "COUNTED", "fills": {"uses": 3, "unique_bars": 2}, "valuations": {"uses": 3, "unique_bars": 2},
+        "union_unique_bars": 2, "unique_key": "(interval, start_utc)", "fill_note": es.NULL_BAR_FILL_NOTE,
+        "report_only": True}
+    only_carried = SimpleNamespace(trades=[], daily=[_valuation("carried", H_T0 + 2 * HOUR)])
+    assert es.null_last_tick_bar_use(only_carried, daily, hourly, "E0")["valuations"] == {"uses": 0, "unique_bars": 0}
+    bad = [(SimpleNamespace(trades=[_trade("other", H_T0)], daily=[]), "E0", "unknown fill_kind"),
+           (SimpleNamespace(trades=[], daily=[_valuation("fill_bar", H_T0 + HOUR)]), "E0", "unknown price_source"),
+           (SimpleNamespace(trades=[_trade("primary", H_T0 + 3 * HOUR)], daily=[]), "E0", "fill bar hour .* not found"),
+           (SimpleNamespace(trades=[_trade("primary", H_T0 + HOUR)], daily=[]), "E2", "fill bar day .* not found"),
+           (SimpleNamespace(trades=[], daily=[_valuation("ref_close", H_T0)]), "E0", "valuation bar .* not found"),
+           (SimpleNamespace(trades=[], daily=[]), "E9", "unknown scenario")]
+    for led_bad, scenario, message in bad:
+        with pytest.raises(es.ScreenComputationError, match=message):
+            es.null_last_tick_bar_use(led_bad, daily, hourly, scenario)
+
+
+V03_GOLDEN_COMBOS = 24
+V03_GOLDEN_SHA256 = "2ad46540d49e5709e4fc9a0a0b9e2ca780184e6e9c2f0dcb730059e88b82f60c"  # GOLDEN_COMMAND, pre-change
+
+
+def test_v03_t7_economic_results_equal_the_pre_change_golden():
+    spec = replace(es.LOCKED_SPEC, requested_start=datetime(2018, 12, 1, tzinfo=UTC),
+                   requested_end=datetime(2021, 1, 1, tzinfo=UTC), rules=("M20", "R5"), fees_bps=(0, 25),
+                   capitals_krw=(Decimal(1_000_000), Decimal(10_000_000)), b1_draws=5, min_eval_days=365,
+                   min_round_trips=2)
+    daily, hourly = es.synthetic_bars(datetime(2019, 1, 1, tzinfo=UTC), spec.requested_end, seed=7, label="E2E",
+                                      kind="fixture")
+    combos = es.run_matrix(daily, hourly, spec, DEFAULT_SETTINGS_FILE)
+    flags = es.screen_flags(combos, spec, True)
+    excluded = ("null_last_tick_bar_use",)
+    doc = {"combos": [{k: v for k, v in c.items() if k not in excluded} for c in combos], "flags": flags}
+    data = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    assert len(combos) == V03_GOLDEN_COMBOS
+    assert hashlib.sha256(data).hexdigest() == V03_GOLDEN_SHA256
+    zero = {"status": "COUNTED", "fills": {"uses": 0, "unique_bars": 0}, "valuations": {"uses": 0, "unique_bars": 0},
+            "union_unique_bars": 0, "unique_key": "(interval, start_utc)", "fill_note": es.NULL_BAR_FILL_NOTE,
+            "report_only": True}
+    assert all(c["null_last_tick_bar_use"] == zero for c in combos)
+
+
+def test_v03_t8_not_computable_combinations_are_not_counted():
+    combos, _ = es.not_computable(MATRIX_SPEC, datetime(2020, 1, 1, tzinfo=UTC))
+    assert len(combos) == 144
+    for c in combos:
+        assert c["null_last_tick_bar_use"] == {"status": "NOT_COUNTED", "reason": es.NOT_COMPUTABLE_REASON,
+                                               "report_only": True}
