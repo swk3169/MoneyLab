@@ -26,6 +26,7 @@ This directory contains historical research notes and proposals, not operating i
 - ML-CTX-008: GitHub AI development tools as unverified research candidates.
 - ML-CTX-009: Long-term Agentic AI Trading System vision; future design, not current capability.
 - ML-CTX-010: Strategy and public on-chain research candidates; unverified hypotheses.
+- [ML-CTX-015](ML-CTX-015.md): Mission-centred AI agent operating design for MoneyLab, a virtual research company and Slack operating idea, and a Git context-check procedure; design proposal, not implemented or approved.
 
 ## Source reviews and diagrams
 
