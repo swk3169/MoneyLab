@@ -394,6 +394,7 @@ CONTROLLED_READ_FORMS = (
 CONTROLLED_READ_PRECHECK_FORM = re.compile(_CR_EXE + r"precheck --task " + _CR_TASK + r" --project-key [A-Za-z0-9-]{1,200} --session " + _CR_SESSION + r" --profile (?:ECON-FWD-M20-WO/1|ECON-FWD-M20-PREREG/1|ECON-FWD-M20-WO/2)", re.ASCII)
 CONTROLLED_READ_DIAGNOSE_FORM = re.compile(_CR_EXE + r"diagnose --task " + _CR_TASK + r" --project-key [A-Za-z0-9-]{1,200} --session " + _CR_SESSION + r" --profile (?:ECON-FWD-M20-WO/1|ECON-FWD-M20-PREREG/1|ECON-FWD-M20-WO/2) --expect-prefix-bytes (?P<bytes>[1-9][0-9]{0,7}) --expect-prefix-sha256 [0-9a-f]{64}", re.ASCII)
 CONTROLLED_READ_CANDIDATES_FORM = re.compile(_CR_EXE + r"candidates --task " + _CR_TASK + r" --project-key [A-Za-z0-9-]{1,200} --session " + _CR_SESSION + r" --profile (?:ECON-FWD-M20-WO/1|ECON-FWD-M20-PREREG/1|ECON-FWD-M20-WO/2) --expect-prefix-bytes (?P<bytes>[1-9][0-9]{0,7}) --expect-prefix-sha256 [0-9a-f]{64}", re.ASCII)
+CONTROLLED_READ_EXPORT_FORM = re.compile(_CR_EXE + r"export --task " + _CR_TASK + r" --project-key [A-Za-z0-9-]{1,200} --session " + _CR_SESSION + r" --selector (?:assistant:" + _CR_SESSION + r"|tool_result:[A-Za-z0-9_]{1,128}):text:[1-9][0-9]? --profile (?:ECON-FWD-M20-WO/1|ECON-FWD-M20-PREREG/1|ECON-FWD-M20-WO/2) --expect-prefix-bytes (?P<bytes>[1-9][0-9]{0,7}) --expect-prefix-sha256 [0-9a-f]{64} --expect-body-sha256 [0-9a-f]{64} --expect-body-bytes (?P<body>[1-9][0-9]{0,6}) --expect-body-lf (?P<lf>[1-9][0-9]{0,6}) --attempt " + _CR_ATTEMPT, re.ASCII)
 # ERRATA-001 E5 (a): a module execution spelling on the normalized text: -m, -mmoneylab..., -bm, .__main__.
 # A string rule for known spellings only; it is not isolation against every way to run or import Python.
 _CR_MODULE = r"(?<![\w./-])-[a-z]*m\s*moneylab\.controlled_read(?!\w)"
@@ -421,6 +422,11 @@ def _controlled_read(raw: str, c: str, bash: bool) -> Decision | None:
         if m is not None and len(m.group("task")) <= 64 and int(m.group("bytes")) <= 67108864:
             return Decision(ASK, "controlled-read",
                             "controlled read candidates; confirm the CONTROLLED_READ_CANDIDATES_AUTHORIZATION message first")
+        m = CONTROLLED_READ_EXPORT_FORM.fullmatch(raw)
+        if (m is not None and len(m.group("task")) <= 64 and int(m.group("bytes")) <= 67108864
+                and int(m.group("body")) <= 1048576 and int(m.group("lf")) <= int(m.group("body"))):
+            return Decision(ASK, "controlled-read",
+                            "controlled read export; confirm the CONTROLLED_READ_EXPORT_AUTHORIZATION message first")
     return Decision(DENY, "controlled-read-form",
                     "moneylab.controlled_read runs only in the exact documented form from the Bash tool")
 

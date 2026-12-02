@@ -350,6 +350,17 @@ def _candidates(argv: list[str], root: Path | None, home: Path | None) -> dict[s
     return diagnose.candidates_document(outcome, **known)
 
 
+def _export(argv: list[str], root: Path | None, home: Path | None) -> dict[str, Any]:
+    """AUTO-18 N3 and N4: the export steps E0-W7 run in diagnose.export_run. Any undefined exception ends in an
+    EXPORT_INTERNAL_ERROR document built from the call state only: no exception object, message, traceback,
+    path or body text reaches the document, stdout or stderr. Nothing is recorded."""
+    state = diagnose.ExportState()
+    try:
+        return diagnose.export_run(argv, state, lambda: confirmed_root(root), lambda: confirmed_home(home))
+    except Exception:
+        return diagnose.export_internal_document(state)
+
+
 def run(argv: list[str], *, root: Path | None = None, home: Path | None = None) -> dict[str, Any]:
     """The one output document of a call. `root` and `home` are test seams."""
     if argv[:1] == ["status"]:
@@ -360,6 +371,8 @@ def run(argv: list[str], *, root: Path | None = None, home: Path | None = None) 
         return _diagnose(argv, root, home)
     if argv[:1] == ["candidates"]:
         return _candidates(argv, root, home)
+    if argv[:1] == ["export"]:
+        return _export(argv, root, home)
     return _run(argv, root, home)
 
 

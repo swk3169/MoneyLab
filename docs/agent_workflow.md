@@ -89,7 +89,7 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
   `-mmoneylab.controlled_read`, 결합 옵션 `-Bm`, 하위 모듈 `moneylab.controlled_read.__main__`)가 있거나, 인라인 코드
   (`python -c`, `python -`)이면서 `moneylab.controlled_read`를 포함하는 명령. `DENY_RULES` 다음, `protected-path` 검사 앞에서
   판정한다.
-- Bash 도구 호출이고 정규화 전 원문 명령 전체가 아래 다섯 형태 중 하나와 정확히(fullmatch) 같으면 `controlled-read` ask다.
+- Bash 도구 호출이고 정규화 전 원문 명령 전체가 아래 여섯 형태 중 하나와 정확히(fullmatch) 같으면 `controlled-read` ask다.
   토큰 구분자는 ASCII 공백 1개다. 따옴표, 탭, `=` 형태, 축약, 순서 변경, 중복, 추가 토큰, `;`·`&&`·`|`·redirect, 다른 실행 파일
   경로, 등록되지 않은 PROFILE은 모두 `controlled-read-form` deny다. PowerShell 도구 호출은 형태와 관계없이 deny다.
   - `.venv/Scripts/python.exe -B -m moneylab.controlled_read run --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --selector <SELECTOR> --profile <PROFILE> --attempt <ATTEMPT>`
@@ -100,6 +100,9 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
     (AUTO-10-CONTROLLED-READ-DIAGNOSE D1, D11)
   - `.venv/Scripts/python.exe -B -m moneylab.controlled_read candidates --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --profile <PROFILE> --expect-prefix-bytes <N> --expect-prefix-sha256 <SHA>`
     (AUTO-15-CONTROLLED-READ-CANDIDATES)
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read export --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --selector <SELECTOR> --profile <PROFILE> --expect-prefix-bytes <N> --expect-prefix-sha256 <SHA> --expect-body-sha256 <BSHA> --expect-body-bytes <B> --expect-body-lf <L> --attempt <NNN>`
+    (AUTO-18-CONTROLLED-READ-EXPORT; SELECTOR는 `:text:<1-99>` 필수, BSHA는 소문자 hex 64자, B는 `[1-9][0-9]{0,6}`(정수
+    1048576 이하), L은 `[1-9][0-9]{0,6}`(정수 B 이하))
   - 값 문법(ASCII fullmatch): TASK_ID `[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*`(64자 이하), PROJECT_KEY `[A-Za-z0-9-]{1,200}`,
     SESSION 소문자 UUID, SELECTOR `assistant:<SESSION>` 또는 `tool_result:[A-Za-z0-9_]{1,128}`에 선택적 `:text:<1-99>`,
     PROFILE `ECON-FWD-M20-WO/1`, `ECON-FWD-M20-PREREG/1` 또는 `ECON-FWD-M20-WO/2`, ATTEMPT `001`-`999`, N `[1-9][0-9]{0,7}`(정수 67108864 이하),
@@ -167,6 +170,26 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
     에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 6개(TASK, PROJECT_KEY, SESSION, PROFILE,
     EXPECT_PREFIX_BYTES, EXPECT_PREFIX_SHA256)가 candidates 인자와 문자열로 완전히 같은지, 만료되지 않았는지 확인하고, 하나라도
     확인하지 못하면 멈춘다. 이 승인은 다른 controlled_read 승인을 대신하지 않는다.
+- `export` (AUTO-18-CONTROLLED-READ-EXPORT N1–N8): 승인 입력으로 고정한 prefix `[0, N)`의 길이·SHA-256·LF 정렬을 diagnose와
+  같은 방법으로 확인하고, run의 선택·추출 경로로 SELECTOR의 본문을 얻은 뒤 prefix를 재해시하고, 본문의 SHA-256·바이트 수·LF
+  수가 기대값(BSHA, B, L)과 모두 같을 때만 `data/processed/controlled_read_export/<TASK_ID>/<NNN>/body.txt`를 새 파일로 한 번
+  만들고 생성 후 다시 검증한다. 출력 문서(`export/1`)에는 본문, 주변 문맥, 예외 메시지, 절대 경로를 넣지 않는다.
+  - 경로 분리: export 경로는 run 기록(`data/processed/controlled_read/`)과 분리되어 있고 `status` 대상이 아니다. 기록을 만들지
+    않는다.
+  - 기대값 검증: 기대 본문 값은 프로그램이 직접 대조한다. 다르면 `BODY_VALUES_MISMATCH`이고 파일을 만들지 않는다.
+  - 실패 구분: 쓰기 전 실패(`write: null`, 디렉터리·파일 생성 없음), 쓰기 중 실패(`EXPORT_FAILED` 등, `write`에 실제로 만든
+    디렉터리·생성 시도·임시 파일 여부), 쓰기 후 실패(`EXPORT_VERIFY_FAILED`, 쓰기 뒤 마감 초과, 파일이 남을 수 있음)를
+    구분해 보고한다. 확정할 수 없는 부작용은 `false`가 아니라 `null`이다. 어느 실패도 성공이 아니다.
+  - 보존: `body.txt`와 생성된 디렉터리는 ignored 로컬 산출물이다. Git, PR, 공개 백업 대상이 아니고 비공개로 둔다. 자동 삭제,
+    복원, 재시도는 없으며 같은 ATTEMPT로 다시 부르면 `EXPORT_EXISTS`다.
+  - 열람: 내보낸 파일을 읽는 일은 이 명령의 범위가 아니며 별도 계약과 승인으로 한다.
+  - 의미 한계: `EXPORTED`는 고정 prefix 안에서 그 SELECTOR의 선택·추출 본문이 기대값과 같았고 새 파일로 생성·검증됐다는
+    뜻일 뿐이다. 내보냄은 지시 수락, 실행 승인, 정본 확정, 후보 선택이 아니다. 경로 검사는 원자적이지 않다(TOCTOU).
+  - 승인은 채팅 메시지 한 줄이고, 메시지 1건이 호출 1회를 승인한다:
+    `CONTROLLED_READ_EXPORT_AUTHORIZATION: AUTO-18-CONTROLLED-READ-EXPORT TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> SELECTOR=<SELECTOR> PROFILE=<PROFILE> EXPECT_PREFIX_BYTES=<N> EXPECT_PREFIX_SHA256=<SHA> EXPECT_BODY_SHA256=<BSHA> EXPECT_BODY_BYTES=<B> EXPECT_BODY_LF=<L> ATTEMPT=<NNN> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+    에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 11개(TASK부터 ATTEMPT까지)가 export 인자와 문자열로 완전히
+    같은지, 실행 직전 UTC가 EXPIRES_UTC보다 엄격히 이른지 확인하고, 하나라도 확인하지 못하면 멈춘다. 이 승인은 다른
+    controlled_read 승인을 대신하지 않는다.
 - PROFILE `ECON-FWD-M20-WO/2` (AUTO-12-CONTROLLED-READ-NONTEXT, version 2): tool_result content 배열에서 type이 `text`가
   아닌 문자열인 객체 항목(비텍스트 항목)은 S4d 대신 제한된 탐색을 거친다. 그 아래 객체 키나 문자열 값에 BEGIN 또는 END 표식
   문자열 전체가 들어 있으면 S4e, 탐색 한도(깊이 64, 항목당 노드 100000, 호출당 노드 합 2000000)를 넘으면 S4f(run·precheck에서는
