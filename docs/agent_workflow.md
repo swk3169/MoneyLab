@@ -55,7 +55,8 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 - 명령 ask 규칙 (`ASK_RULES`): `git-commit`, `git-push`, `git-history`, `git-config`, `github`, `deps`, `schedule`,
   `recursive-delete`
 - 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script` (ask)
-- MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외)
+- MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
+  `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)
 - 파일 도구: `locked`, `env`, `frozen`, `raw-or-git`, `claude-settings` (deny), `protected-edit` (ask),
   `task-contract`, `prereg-protected`, `worktree-detect` (deny 또는 ask)
 - 입력 오류: `malformed` (deny)
@@ -81,6 +82,126 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
   deny다. `cat`, `grep`, `sha256sum`, `git show`, `git diff`, `git add -- <경로>`, pytest 실행은 pass다.
 - `git commit --amend`는 `git` deny다. `git checkout <ref> -- <경로>`, `git worktree remove|move|prune`, `git branch -f`,
   `git update-ref`, `git symbolic-ref`는 `git-history` ask다. ask 승인은 Work Order의 금지를 해제하지 않는다.
+
+제한 읽기 CLI `moneylab.controlled_read` (AUTO-08-CONTROLLED-READ D3, D13, ERRATA-001 E3·E5·E6):
+
+- 검사 대상: 정규화된 명령에 모듈 실행 표기(`(?<![\w./-])-[a-z]*m\s*moneylab\.controlled_read(?!\w)`: 분리형 `-m`, 붙임형
+  `-mmoneylab.controlled_read`, 결합 옵션 `-Bm`, 하위 모듈 `moneylab.controlled_read.__main__`)가 있거나, 인라인 코드
+  (`python -c`, `python -`)이면서 `moneylab.controlled_read`를 포함하는 명령. `DENY_RULES` 다음, `protected-path` 검사 앞에서
+  판정한다.
+- Bash 도구 호출이고 정규화 전 원문 명령 전체가 아래 여섯 형태 중 하나와 정확히(fullmatch) 같으면 `controlled-read` ask다.
+  토큰 구분자는 ASCII 공백 1개다. 따옴표, 탭, `=` 형태, 축약, 순서 변경, 중복, 추가 토큰, `;`·`&&`·`|`·redirect, 다른 실행 파일
+  경로, 등록되지 않은 PROFILE은 모두 `controlled-read-form` deny다. PowerShell 도구 호출은 형태와 관계없이 deny다.
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read run --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --selector <SELECTOR> --profile <PROFILE> --attempt <ATTEMPT>`
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read status --task <TASK_ID> --attempt <ATTEMPT>`
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read precheck --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --profile <PROFILE>`
+    (AUTO-09-CONTROLLED-READ-PRECHECK D1, D11)
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read diagnose --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --profile <PROFILE> --expect-prefix-bytes <N> --expect-prefix-sha256 <SHA>`
+    (AUTO-10-CONTROLLED-READ-DIAGNOSE D1, D11)
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read candidates --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --profile <PROFILE> --expect-prefix-bytes <N> --expect-prefix-sha256 <SHA>`
+    (AUTO-15-CONTROLLED-READ-CANDIDATES)
+  - `.venv/Scripts/python.exe -B -m moneylab.controlled_read export --task <TASK_ID> --project-key <PROJECT_KEY> --session <SESSION> --selector <SELECTOR> --profile <PROFILE> --expect-prefix-bytes <N> --expect-prefix-sha256 <SHA> --expect-body-sha256 <BSHA> --expect-body-bytes <B> --expect-body-lf <L> --attempt <NNN>`
+    (AUTO-18-CONTROLLED-READ-EXPORT; SELECTOR는 `:text:<1-99>` 필수, BSHA는 소문자 hex 64자, B는 `[1-9][0-9]{0,6}`(정수
+    1048576 이하), L은 `[1-9][0-9]{0,6}`(정수 B 이하))
+  - 값 문법(ASCII fullmatch): TASK_ID `[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*`(64자 이하), PROJECT_KEY `[A-Za-z0-9-]{1,200}`,
+    SESSION 소문자 UUID, SELECTOR `assistant:<SESSION>` 또는 `tool_result:[A-Za-z0-9_]{1,128}`에 선택적 `:text:<1-99>`,
+    PROFILE `ECON-FWD-M20-WO/1`, `ECON-FWD-M20-PREREG/1` 또는 `ECON-FWD-M20-WO/2`, ATTEMPT `001`-`999`, N `[1-9][0-9]{0,7}`(정수 67108864 이하),
+    SHA 소문자 hex 64자.
+- 검사 대상이 아닌 명령은 기존 판정 그대로다(`git diff -- src/moneylab/controlled_read/`, 파일 경로를 언급하는 grep, pytest 등).
+- 붙임형 `-m`, 결합 옵션, 하위 모듈, 다른 인터프리터와 실행 파일 경로, 옵션 추가·누락은 `controlled-read-form` deny다.
+- 한계: 이 규칙은 알려진 실행 표기를 식별하는 문자열 규칙이다. 모든 Python 실행, 동적 import, 간접 호출(변수, 스크립트 파일,
+  다른 모듈 경유)을 막는 보안 격리를 보장하지 않는다. 이를 보완하려고 범용 Python 허용이나 광범위한 명령 차단을 추가하지 않는다.
+- 알려진 오탐(안전 쪽): 실행 프로그램과 관계없이 `-<영문자들>m moneylab.controlled_read` 토큰 열이 있으면 deny다.
+- guard는 호출 형태만 판정한다. 승인 존재, 대상 실재, 경로 안전, 형식 유효성은 도구 내부 검증이 맡는다. guard도 도구도 채팅
+  승인을 인증하지 않는다.
+- 승인은 채팅 메시지 한 줄이고, 메시지 1건이 시도 1회를 승인한다:
+  `CONTROLLED_READ_AUTHORIZATION: AUTO-08-CONTROLLED-READ TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> SELECTOR=<SELECTOR> PROFILE=<PROFILE> ATTEMPT=<ATTEMPT> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+  - 호출 전에 에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지 확인한다. 고정 토큰 `AUTO-08-CONTROLLED-READ`를 확인하고,
+    승인 필드 6개를 run 인자와 1:1 문자열 완전 일치로 대조한다(TASK와 `--task`, PROJECT_KEY와 `--project-key`, SESSION과
+    `--session`, SELECTOR와 `--selector`, PROFILE과 `--profile`, ATTEMPT와 `--attempt`). EXPIRES_UTC는 호출 직전 UTC와 비교한다.
+    원문을 확인할 수 없으면 멈춘다.
+  - `status`는 이 승인을 소비하지 않는다. 사용자의 명시적 요청이 있고 guard ask 승인 창을 거친 경우에만 실행한다.
+  - 한계: 프로그램은 승인을 보지 못하고 인증하지도 못한다. 정규식에 맞는 입력은 승인 증거가 아니다. 그래서 기록에는
+    `approval: "NOT_VERIFIED_BY_PROGRAM"`이 고정 값으로 들어간다. 실패하거나 결과 불명이면 다음 ATTEMPT 번호로 새 승인을 받는다.
+  - 감사 기록(`data/processed/controlled_read/<TASK_ID>/<NNN>/`)은 비권위 기록이다. 실행 진위, 작성자, 승인, 재실행 권한을
+    증명하지 않는다. `status`의 `OUTCOME_UNKNOWN`을 성공이나 미실행으로, `NOT_FOUND`를 미실행으로 바꾸지 않는다.
+  - `RESULT_FOUND`는 두 기록 파일이 형식과 식별값 면에서 유효하다는 뜻일 뿐이다. 그 호출의 stdout, 호출 전체의 성공, 임시 파일
+    정리를 증명하지 않는다. result.json 생성 시도가 파일을 완성한 뒤 실패하면 stdout은 `STORE_FAILED`이고 result.json에는 처리
+    결과 문서가 남는다. 저장 실패는 `final_created`와 관계없이 성공이 아니며, 프로그램은 남은 파일을 지우거나 고치지 않는다.
+  - 최초 실사용 전에 실제 세션 형식과의 호환성 확인, 실제 세션의 활성 hook 경로와 적용 guard 코드 확인, 별도 승인이 필요하다.
+- `precheck` (AUTO-09-CONTROLLED-READ-PRECHECK D1–D12): 지정 세션 하나의 prefix 전체에서 PROFILE의 BEGIN 또는 END 표식 줄을
+  가진 text block을 후보로 찾고, 후보가 정확히 하나이고 run의 선택 경로를 통과할 때만 그 후보를 run SELECTOR 문법으로
+  돌려준다. 본문·텍스트는 출력하거나 저장하지 않는다.
+  - `precheck`는 기록을 만들지 않으며(`data/processed/controlled_read/`에 쓰지 않는다) `status` 대상이 아니다.
+  - 의미 한계: `checks.scan`은 run이 요구하지 않는 추가 탐색 검사를 포함한다. `PRECHECK_OK`는 이후 RUN의 성공, prefix 동일성,
+    정본 여부를 보장하지 않는다. `prefix_sha256`은 관측값이고 run 인자가 아니다. precheck 결과는 정본 수락이나 RUN 승인을
+    대신하지 않는다.
+  - 승인은 채팅 메시지 한 줄이고, 메시지 1건이 호출 1회를 승인한다:
+    `CONTROLLED_READ_PRECHECK_AUTHORIZATION: AUTO-09-CONTROLLED-READ-PRECHECK TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> PROFILE=<PROFILE> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+    에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 4개(TASK, PROJECT_KEY, SESSION, PROFILE)가 precheck 인자와
+    문자열로 완전히 같은지, 만료되지 않았는지 확인하고, 하나라도 확인하지 못하면 멈춘다. 이 승인은
+    `CONTROLLED_READ_AUTHORIZATION`을 대신하지 않는다.
+- `diagnose` (AUTO-10-CONTROLLED-READ-DIAGNOSE D1–D12): 승인 입력으로 고정한 prefix `[0, N)`의 길이·SHA-256·LF 정렬을
+  확인한 뒤 precheck scan과 같은 검사를 같은 순서로 적용하고, 최초 FORMAT_UNSUPPORTED 위반의 줄·검사 ID·적용 등급·고정 필드
+  경로·기대 타입·실제 JSON 타입·block/item 위치만 보고한다. 문자열 값, 키 이름, uuid·tool_use_id, 본문은 출력하지 않는다.
+  - `diagnose`는 기록을 만들지 않으며(`data/processed/controlled_read/`에 쓰지 않는다) `status` 대상이 아니다.
+  - 의미 한계: `DIAGNOSE_NO_VIOLATION`은 고정 prefix에서 scan 검사가 위반을 찾지 못했다는 뜻일 뿐이며, `PRECHECK_OK`,
+    selector 존재, RUN 성공을 뜻하지 않는다. 재해시 결과가 처리 결과를 대체하면 violation은 버린다.
+  - 승인은 채팅 메시지 한 줄이고, 메시지 1건이 호출 1회를 승인한다:
+    `CONTROLLED_READ_DIAGNOSE_AUTHORIZATION: AUTO-10-CONTROLLED-READ-DIAGNOSE TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> PROFILE=<PROFILE> EXPECT_PREFIX_BYTES=<N> EXPECT_PREFIX_SHA256=<SHA> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+    에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 6개(TASK, PROJECT_KEY, SESSION, PROFILE,
+    EXPECT_PREFIX_BYTES, EXPECT_PREFIX_SHA256)가 diagnose 인자와 문자열로 완전히 같은지, 만료되지 않았는지 확인하고, 하나라도
+    확인하지 못하면 멈춘다. 이 승인은 다른 controlled_read 승인(`CONTROLLED_READ_AUTHORIZATION`,
+    `CONTROLLED_READ_PRECHECK_AUTHORIZATION`)을 대신하지 않는다.
+- `candidates` (AUTO-15-CONTROLLED-READ-CANDIDATES N1–N7): 승인 입력으로 고정한 prefix `[0, N)`의 길이·SHA-256·LF 정렬을
+  diagnose와 같은 방법으로 확인한 뒤, PROFILE의 후보 text 문자열을 prefix 순서로 최대 8개까지 열거한다. 후보마다 위치(줄,
+  block 위치, text 순번), run selector 표현 가능 여부, 기존 run 선택·추출 경로의 판정, 본문의 SHA-256·바이트 수·LF 수만
+  출력한다. 본문, 주변 문맥, 표식 줄, 키 이름, type 이름, 표현할 수 없는 식별자는 출력하지 않는다.
+  - `candidates`는 기록을 만들지 않으며(`data/processed/controlled_read/`에 쓰지 않는다) `status` 대상이 아니다.
+  - 상한: 아홉 번째 후보를 적재하기 전에 탐색을 멈추고 `CANDIDATES_LIMIT_EXCEEDED`와 하한 `candidate_count_at_least: 9`를
+    보고한다. 이 값은 관측한 하한이며 정확한 전체 수가 아니다. 부분 목록은 출력하지 않는다.
+  - 전체 실패나 재해시 불일치가 나면 후보 목록과 계산값을 모두 버린다(`candidates`, `candidate_count`,
+    `candidate_count_at_least`가 null).
+  - 의미 한계: 표식이 있다는 것이나 `OK` 판정은 유효한 지시문이라는 판단이 아니다. 프로그램은 후보를 자동으로 고르지 않고
+    추천·최신·정본 표시를 하지 않는다. values가 같아도 정본 확정이 아니며, 내용 digest 일치는 위치 동일성의 증거가 아니다.
+    유일성은 지원되는 개별 text 문자열 범위로 한정된다. 후보 0개의 `CANDIDATES_LISTED`는 후보 발견이나 추출 성공이 아니다.
+  - 승인은 채팅 메시지 한 줄이고, 메시지 1건이 호출 1회를 승인한다:
+    `CONTROLLED_READ_CANDIDATES_AUTHORIZATION: AUTO-15-CONTROLLED-READ-CANDIDATES TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> PROFILE=<PROFILE> EXPECT_PREFIX_BYTES=<N> EXPECT_PREFIX_SHA256=<SHA> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+    에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 6개(TASK, PROJECT_KEY, SESSION, PROFILE,
+    EXPECT_PREFIX_BYTES, EXPECT_PREFIX_SHA256)가 candidates 인자와 문자열로 완전히 같은지, 만료되지 않았는지 확인하고, 하나라도
+    확인하지 못하면 멈춘다. 이 승인은 다른 controlled_read 승인을 대신하지 않는다.
+- `export` (AUTO-18-CONTROLLED-READ-EXPORT N1–N8): 승인 입력으로 고정한 prefix `[0, N)`의 길이·SHA-256·LF 정렬을 diagnose와
+  같은 방법으로 확인하고, run의 선택·추출 경로로 SELECTOR의 본문을 얻은 뒤 prefix를 재해시하고, 본문의 SHA-256·바이트 수·LF
+  수가 기대값(BSHA, B, L)과 모두 같을 때만 `data/processed/controlled_read_export/<TASK_ID>/<NNN>/body.txt`를 새 파일로 한 번
+  만들고 생성 후 다시 검증한다. 출력 문서(`export/1`)에는 본문, 주변 문맥, 예외 메시지, 절대 경로를 넣지 않는다.
+  - 경로 분리: export 경로는 run 기록(`data/processed/controlled_read/`)과 분리되어 있고 `status` 대상이 아니다. 기록을 만들지
+    않는다.
+  - 기대값 검증: 기대 본문 값은 프로그램이 직접 대조한다. 다르면 `BODY_VALUES_MISMATCH`이고 파일을 만들지 않는다.
+  - 실패 구분: 쓰기 전 실패(`write: null`, 디렉터리·파일 생성 없음), 쓰기 중 실패(`EXPORT_FAILED` 등, `write`에 실제로 만든
+    디렉터리·생성 시도·임시 파일 여부), 쓰기 후 실패(`EXPORT_VERIFY_FAILED`, 쓰기 뒤 마감 초과, 파일이 남을 수 있음)를
+    구분해 보고한다. 확정할 수 없는 부작용은 `false`가 아니라 `null`이다. 어느 실패도 성공이 아니다.
+  - 보존: `body.txt`와 생성된 디렉터리는 ignored 로컬 산출물이다. Git, PR, 공개 백업 대상이 아니고 비공개로 둔다. 자동 삭제,
+    복원, 재시도는 없으며 같은 ATTEMPT로 다시 부르면 `EXPORT_EXISTS`다.
+  - 열람: 내보낸 파일을 읽는 일은 이 명령의 범위가 아니며 별도 계약과 승인으로 한다.
+  - 의미 한계: `EXPORTED`는 고정 prefix 안에서 그 SELECTOR의 선택·추출 본문이 기대값과 같았고 새 파일로 생성·검증됐다는
+    뜻일 뿐이다. 내보냄은 지시 수락, 실행 승인, 정본 확정, 후보 선택이 아니다. 경로 검사는 원자적이지 않다(TOCTOU).
+  - 승인은 채팅 메시지 한 줄이고, 메시지 1건이 호출 1회를 승인한다:
+    `CONTROLLED_READ_EXPORT_AUTHORIZATION: AUTO-18-CONTROLLED-READ-EXPORT TASK=<TASK_ID> PROJECT_KEY=<PROJECT_KEY> SESSION=<SESSION> SELECTOR=<SELECTOR> PROFILE=<PROFILE> EXPECT_PREFIX_BYTES=<N> EXPECT_PREFIX_SHA256=<SHA> EXPECT_BODY_SHA256=<BSHA> EXPECT_BODY_BYTES=<B> EXPECT_BODY_LF=<L> ATTEMPT=<NNN> EXPIRES_UTC=<YYYY-MM-DDTHH:MM:SSZ>`
+    에이전트는 현재 세션에 사용자가 보낸 그 원문이 있는지, 필드 11개(TASK부터 ATTEMPT까지)가 export 인자와 문자열로 완전히
+    같은지, 실행 직전 UTC가 EXPIRES_UTC보다 엄격히 이른지 확인하고, 하나라도 확인하지 못하면 멈춘다. 이 승인은 다른
+    controlled_read 승인을 대신하지 않는다.
+- PROFILE `ECON-FWD-M20-WO/2` (AUTO-12-CONTROLLED-READ-NONTEXT, version 2): tool_result content 배열에서 type이 `text`가
+  아닌 문자열인 객체 항목(비텍스트 항목)은 S4d 대신 제한된 탐색을 거친다. 그 아래 객체 키나 문자열 값에 BEGIN 또는 END 표식
+  문자열 전체가 들어 있으면 S4e, 탐색 한도(깊이 64, 항목당 노드 100000, 호출당 노드 합 2000000)를 넘으면 S4f(run·precheck에서는
+  `FORMAT_UNSUPPORTED`), 그 밖에는 텍스트 목록에서 뺀다. `ECON-FWD-M20-WO/1`과 `ECON-FWD-M20-PREREG/1`의 동작은 바뀌지 않는다.
+  - (가) 후보는 지원되는 개별 text 문자열(assistant text block, tool_result 문자열 content, content 배열의 `type == "text"`
+    항목)에 기존 규칙(줄 단위 완전 일치)으로 BEGIN 또는 END 표식 줄이 있는 것뿐이다.
+  - (나) 항목 결합, 첨부 해석, 추가 디코딩은 없다.
+  - (다) /2의 유일성은 (가)의 범위 안에서만 의미가 있으며 비텍스트 내용 전체의 유일성을 뜻하지 않는다.
+  - (라) 비텍스트 검사는 건너뛰기를 거부할 조건의 확인이며, 비텍스트의 지원이나 검증이 아니다.
+  - 한계: 문자열은 JSON 파싱 뒤의 값으로만 검사한다. 추가 인코딩(base64, 퍼센트 인코딩, 이중 이스케이프 등), 외부 참조, 여러
+    문자열로 나뉜 표식은 감지하지 못한다.
+  - /2의 PRECHECK_OK는 /1과 의미가 다르다. 표식 없는 비텍스트 항목을 건너뛴 결과이며, 그 항목의 내용을 확인했다는 뜻이 아니다.
 
 GitHub CLI:
 
