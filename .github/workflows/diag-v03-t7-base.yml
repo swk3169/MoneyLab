@@ -1,0 +1,228 @@
+# SYNTHETIC / NOT_EVIDENCE Linux before/after diagnostic for the PR #63 GOLDEN investigation:
+# the same unchanged diagnostic script on the GOLDEN base commit (BASE_SHA, before the 03-IMPL source change) and on
+# the current research commit (CURRENT_SHA), in one Ubuntu job, one after the other. Runs only on pushes to
+# codex/diag-v03-t7-base; this branch is never merged. No pytest, no secrets, no market data.
+# Each version has its own checkout, venv, work and output paths. The script is taken from this branch's Git blob and
+# its SHA-256 is checked before use. The fixed "source_head_expected" label inside the result JSON is not evidence of
+# the code that ran; research_commit in each record (git rev-parse of that version's checkout) is.
+# Two outcomes are kept apart: "diagnostic completed and outputs verified" and "Windows GOLDEN MATCH/MISMATCH".
+# A MISMATCH is recorded and keeps the job red; it is never turned into a success.
+name: diag-v03-t7-base
+
+on:
+  push:
+    branches:
+      - codex/diag-v03-t7-base
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 10eb664512864aa1dfb5a144449cd362b438d678
+  CURRENT_SHA: bf8f793072b1f6fc666810e45ef26a03f00eb782
+  SCRIPT_PATH: tools/diag/diag_v03_t7.py
+  SCRIPT_SHA256: e2a19aeaace859c4794bb02c43002a0df24fbddfaefa058b9fbf077e2692b250
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  linux-base-current:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the diagnostic branch (script and this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Check out the research source at BASE_SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: research-base
+          persist-credentials: false
+
+      - name: Check out the research source at CURRENT_SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CURRENT_SHA }}
+          path: research-current
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14.8"
+
+      # Work, output, venv and pycache paths live outside every checkout, one set per version.
+      - name: Prepare paths and verify both research commits and the script blob
+        run: |
+          T="$RUNNER_TEMP"
+          echo "T=$T" >> "$GITHUB_ENV"
+          test "$(git -C research-base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C research-current rev-parse HEAD)" = "$CURRENT_SHA"
+          for v in base current; do
+            mkdir "$T/out-$v" "$T/work-$v"
+            git -C diag cat-file blob "HEAD:$SCRIPT_PATH" > "$T/work-$v/diag_v03_t7.py"
+            test "$(sha256sum < "$T/work-$v/diag_v03_t7.py" | cut -d ' ' -f 1)" = "$SCRIPT_SHA256"
+          done
+
+      - name: base - create its own venv, install the pinned dependencies and the research source
+        id: setup_base
+        continue-on-error: true
+        run: |
+          python -m venv "$T/venv-base"
+          "$T/venv-base/bin/python" -m pip install -r research-base/requirements-dev.txt
+          "$T/venv-base/bin/python" -m pip install -e research-base --no-deps
+
+      - name: base - diagnostic, once (SYNTHETIC / NOT_EVIDENCE)
+        id: diag_base
+        if: steps.setup_base.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache-base
+        run: |
+          set +e
+          cd "$T/work-base"
+          "$T/venv-base/bin/python" -B -P "$T/work-base/diag_v03_t7.py" "$T/out-base/result-base.json" > "$T/out-base/diag-stdout-base.txt" 2>&1
+          rc=$?
+          echo "diag_exit=$rc" >> "$T/out-base/record-base.txt"
+          cat "$T/out-base/diag-stdout-base.txt"
+          exit $rc
+
+      - name: current - create its own venv, install the pinned dependencies and the research source
+        id: setup_current
+        continue-on-error: true
+        run: |
+          python -m venv "$T/venv-current"
+          "$T/venv-current/bin/python" -m pip install -r research-current/requirements-dev.txt
+          "$T/venv-current/bin/python" -m pip install -e research-current --no-deps
+
+      - name: current - diagnostic, once (SYNTHETIC / NOT_EVIDENCE)
+        id: diag_current
+        if: steps.setup_current.outcome == 'success'
+        continue-on-error: true
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache-current
+        run: |
+          set +e
+          cd "$T/work-current"
+          "$T/venv-current/bin/python" -B -P "$T/work-current/diag_v03_t7.py" "$T/out-current/result-current.json" > "$T/out-current/diag-stdout-current.txt" 2>&1
+          rc=$?
+          echo "diag_exit=$rc" >> "$T/out-current/record-current.txt"
+          cat "$T/out-current/diag-stdout-current.txt"
+          exit $rc
+
+      - name: Record identities, environment and outcomes per version
+        if: always()
+        run: |
+          set +e
+          for v in base current; do
+            if [ "$v" = base ]; then
+              want="$BASE_SHA"; setup_outcome="${{ steps.setup_base.outcome }}"; diag_outcome="${{ steps.diag_base.outcome }}"
+            else
+              want="$CURRENT_SHA"; setup_outcome="${{ steps.setup_current.outcome }}"; diag_outcome="${{ steps.diag_current.outcome }}"
+            fi
+            PY="$T/venv-$v/bin/python"
+            O="$T/out-$v"
+            {
+              echo "label=SYNTHETIC / NOT_EVIDENCE"
+              echo "version=$v"
+              echo "research_commit_expected=$want"
+              echo "research_commit=$(git -C "$GITHUB_WORKSPACE/research-$v" rev-parse HEAD)"
+              echo "research_tree=$(git -C "$GITHUB_WORKSPACE/research-$v" rev-parse 'HEAD^{tree}')"
+              echo "source_head_expected_note=the result JSON field source_head_expected is a fixed script label, not evidence"
+              echo "diag_commit=$GITHUB_SHA"
+              echo "run_id=$GITHUB_RUN_ID"
+              echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+              echo "runner_image_os=${ImageOS:-unset}"
+              echo "runner_image_version=${ImageVersion:-unset}"
+              echo "os_release=$(. /etc/os-release && echo "$PRETTY_NAME")"
+              echo "kernel=$(uname -r)"
+              echo "script_blob=$(git -C "$GITHUB_WORKSPACE/diag" rev-parse "HEAD:$SCRIPT_PATH")"
+              echo "script_sha256_used=$(sha256sum < "$T/work-$v/diag_v03_t7.py" | cut -d ' ' -f 1)"
+              echo "python=$("$PY" -B -c 'import sys; print(sys.version)')"
+              echo "python_executable=$("$PY" -B -c 'import sys; print(sys.executable)')"
+              echo "econ_screen_import=$(cd "$T/work-$v" && "$PY" -B -P -c 'import moneylab.backtest.econ_screen as m; print(m.__file__)')"
+              echo "setup_outcome=$setup_outcome"
+              echo "diag_outcome=$diag_outcome"
+              if [ -s "$O/result-$v.json" ]; then
+                echo "result_file_sha256_actual=$(sha256sum < "$O/result-$v.json" | cut -d ' ' -f 1)"
+              else
+                echo "result_file_sha256_actual=missing"
+              fi
+              echo "result_file_sha256_stdout=$(grep '^RESULT_FILE_SHA256 ' "$O/diag-stdout-$v.txt" | cut -d ' ' -f 2)"
+              echo "L4_line=$(grep '^L4_T7 ' "$O/diag-stdout-$v.txt" || echo missing)"
+              echo "pip_freeze_begin"
+              "$PY" -m pip freeze --all
+              echo "pip_freeze_end"
+            } >> "$O/record-$v.txt" 2>&1
+            cat "$O/record-$v.txt"
+          done
+
+      - name: Upload base outputs (result JSON, stdout, record only)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diag-v03-t7-linux-base
+          path: |
+            ${{ env.T }}/out-base/result-base.json
+            ${{ env.T }}/out-base/diag-stdout-base.txt
+            ${{ env.T }}/out-base/record-base.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload current outputs (result JSON, stdout, record only)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diag-v03-t7-linux-current
+          path: |
+            ${{ env.T }}/out-current/result-current.json
+            ${{ env.T }}/out-current/diag-stdout-current.txt
+            ${{ env.T }}/out-current/record-current.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      # Outcome 1: the diagnostic ran to completion for both versions and its outputs check out. Says nothing about GOLDEN.
+      - name: Diagnostic completed and outputs verified (separate from GOLDEN)
+        if: always()
+        run: |
+          fail=0
+          for v in base current; do
+            if [ "$v" = base ]; then
+              want="$BASE_SHA"; setup_outcome="${{ steps.setup_base.outcome }}"; diag_outcome="${{ steps.diag_base.outcome }}"
+            else
+              want="$CURRENT_SHA"; setup_outcome="${{ steps.setup_current.outcome }}"; diag_outcome="${{ steps.diag_current.outcome }}"
+            fi
+            O="$T/out-$v"
+            for f in "result-$v.json" "diag-stdout-$v.txt" "record-$v.txt"; do
+              if [ ! -s "$O/$f" ]; then echo "$v missing: $f"; fail=1; fi
+            done
+            if [ "$setup_outcome" != "success" ]; then echo "$v setup outcome: $setup_outcome"; fail=1; fi
+            if [ "$diag_outcome" != "success" ]; then echo "$v diag outcome: $diag_outcome"; fail=1; fi
+            if ! grep -qx "research_commit=$want" "$O/record-$v.txt"; then echo "$v research commit not $want"; fail=1; fi
+            if ! grep -qx "script_sha256_used=$SCRIPT_SHA256" "$O/record-$v.txt"; then echo "$v script hash"; fail=1; fi
+            actual="$(sha256sum < "$O/result-$v.json" | cut -d ' ' -f 1)"
+            printed="$(grep '^RESULT_FILE_SHA256 ' "$O/diag-stdout-$v.txt" | cut -d ' ' -f 2)"
+            if [ -z "$printed" ] || [ "$actual" != "$printed" ]; then echo "$v result hash $actual vs stdout $printed"; fail=1; fi
+            if ! grep -q '^L4_T7 [0-9a-f]\{64\} \(MATCH\|MISMATCH\) ' "$O/diag-stdout-$v.txt"; then echo "$v no L4_T7 line"; fail=1; fi
+          done
+          exit $fail
+
+      # Outcome 2: comparison with the Windows GOLDEN only. A MISMATCH keeps the job red and is never a success.
+      - name: Windows GOLDEN MATCH/MISMATCH per version (recorded separately)
+        if: always()
+        run: |
+          fail=0
+          for v in base current; do
+            line="$(grep '^L4_T7 ' "$T/out-$v/diag-stdout-$v.txt" || echo 'L4_T7 missing')"
+            echo "$v: $line"
+            case "$line" in
+              *" MATCH "*) ;;
+              *) fail=1 ;;
+            esac
+          done
+          exit $fail
