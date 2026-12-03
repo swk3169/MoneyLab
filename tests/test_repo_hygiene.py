@@ -59,6 +59,15 @@ SECRET_PATTERNS = [
     ("user home path", r"(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s'\"]+"),
 ]
 SCAN_EXCLUDE = {"tests/test_repo_hygiene.py"}  # holds the patterns themselves
+# ECON-FWD-M20-IMPL ERRATA-001 E5: approved single-line exceptions (path, line prefix, SHA-256 of the line
+# bytes without the newline, the one detector the line is excused from). Fixed by the ERRATA; never extend.
+APPROVED_LINE_EXCEPTIONS = (
+    ("docs/tasks/ECON-FWD-M20-IMPL/WORK_ORDER.md", "TASK_TEMP_ROOT: ",
+     "48ef8eadec1559807e2de9632233c6605a9a107e59e97e50fdd0bcbeac5e428e", "user home path"),
+    ("docs/tasks/ECON-FWD-M20/WORK_ORDER.md", "PREREGISTRATION_SOURCE_FILE: ",
+     "a8d381d00829133392b6e2f1c3e589962e938bcf9301f337ba74e245d3cc4b76", "user home path"),
+)
+LINE_EXCEPTION_MISMATCH = "approved line exception not matched exactly once"
 
 
 # ------------------------------------------------------------------------------------------ helpers
@@ -99,6 +108,36 @@ def forbidden_reason(path: str) -> str | None:
 
 def secret_hits(text: str) -> list[str]:
     return [label for label, pattern in SECRET_PATTERNS if re.search(pattern, text)]
+
+
+def secret_hits_with_line_exceptions(path: str, data: bytes, exceptions) -> list[str]:
+    """secret_hits on a file's bytes, with the given approved line exceptions (ERRATA-001 E5).
+
+    Only for a file named in `exceptions`, and only on a line that starts with the entry's prefix and whose
+    bytes (split on b"\\n", without the newline) hash to the entry's SHA-256, the entry's one detector is not
+    counted; every other detector still sees the whole file, that line included. A listed file without exactly
+    one such line fails. Every other file gets plain secret_hits."""
+    text = data.decode("utf-8", errors="ignore")
+    entries = [e for e in exceptions if e[0] == path]
+    if not entries:
+        return secret_hits(text)
+    lines = data.split(b"\n")
+    excused: dict[str, set[int]] = {}
+    mismatch = False
+    for _path, prefix, line_sha, label in entries:
+        idx = [i for i, ln in enumerate(lines)
+               if ln.startswith(prefix.encode("utf-8")) and sha256_bytes(ln) == line_sha]
+        if len(idx) != 1:
+            mismatch = True
+        excused.setdefault(label, set()).update(idx)
+    found = []
+    for label in secret_hits(text):
+        if label in excused:
+            rest = b"\n".join(b"" if i in excused[label] else ln for i, ln in enumerate(lines))
+            if label not in secret_hits(rest.decode("utf-8", errors="ignore")):
+                continue
+        found.append(label)
+    return found + ([LINE_EXCEPTION_MISMATCH] if mismatch else [])
 
 
 def hidden_change_flags(repo: Path, paths) -> dict[str, str]:
@@ -319,7 +358,82 @@ def test_no_secrets_or_personal_data_in_addable_files():
         data = f.read_bytes()
         if b"\0" in data:
             continue
-        found = secret_hits(data.decode("utf-8", errors="ignore"))
+        found = secret_hits_with_line_exceptions(p, data, APPROVED_LINE_EXCEPTIONS)
         if found:
             hits[p] = found
     assert not hits, f"possible secrets or personal data: {hits}"
+
+
+# ---------------------------------------------- ERRATA-001 E5: approved line exceptions (synthetic lines)
+
+
+def _synthetic_line(prefix: str = "FIELD_X: ", extra: str = "") -> bytes:
+    """A home-path-shaped line built at run time from a fake drive and a fake user name."""
+    return (prefix + "Q" + ":" + "/" + "Users" + "/" + "synthetic-nobody" + "/work" + extra).encode("utf-8")
+
+
+def _exceptions_for(line: bytes, prefix: str = "FIELD_X: ", path: str = "docs/synthetic.md"):
+    return ((path, prefix, sha256_bytes(line), "user home path"),)
+
+
+def test_line_exception_matching_line_passes():
+    line = _synthetic_line()
+    data = b"head\n" + line + b"\ntail\n"
+    assert secret_hits(data.decode("utf-8")) == ["user home path"]  # the detector fires without the exception
+    assert secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line)) == []
+
+
+def test_line_exception_one_byte_change_fails():
+    line = _synthetic_line()
+    changed = line[:-1] + b"X"
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"head\n" + changed + b"\n",
+                                             _exceptions_for(line))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_other_prefix_fails():
+    line = _synthetic_line()
+    other = _synthetic_line(prefix="OTHER_FIELD: ")
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", other + b"\n", _exceptions_for(line))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+    # the same bytes under a listed prefix but a hash taken for another prefix also fail
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", other + b"\n",
+                                             _exceptions_for(other, prefix="FIELD_X: "))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_duplicate_line_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", line + b"\n" + line + b"\n",
+                                             _exceptions_for(line))
+    assert LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_other_detector_on_the_line_still_applies():
+    aws = "AKIA" + "Q" * 16  # synthetic aws-key shape
+    line = _synthetic_line(extra=" " + aws)
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", line + b"\n", _exceptions_for(line))
+    assert found == ["aws access key"]
+
+
+def test_line_exception_unlisted_file_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/elsewhere.md", line + b"\n", _exceptions_for(line))
+    assert found == ["user home path"]
+
+
+def test_line_exception_missing_line_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"nothing here\n", _exceptions_for(line))
+    assert found == [LINE_EXCEPTION_MISMATCH]
+
+
+def test_approved_line_exceptions_are_exactly_the_errata_entries():
+    assert APPROVED_LINE_EXCEPTIONS == (
+        ("docs/tasks/ECON-FWD-M20-IMPL/WORK_ORDER.md", "TASK_TEMP_ROOT: ",
+         "48ef8eadec1559807e2de9632233c6605a9a107e59e97e50fdd0bcbeac5e428e", "user home path"),
+        ("docs/tasks/ECON-FWD-M20/WORK_ORDER.md", "PREREGISTRATION_SOURCE_FILE: ",
+         "a8d381d00829133392b6e2f1c3e589962e938bcf9301f337ba74e245d3cc4b76", "user home path"),
+    )
+    assert len(APPROVED_LINE_EXCEPTIONS) == 2
+    assert {e[3] for e in APPROVED_LINE_EXCEPTIONS} <= {label for label, _ in SECRET_PATTERNS}

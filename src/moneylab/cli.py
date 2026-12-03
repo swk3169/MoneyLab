@@ -142,6 +142,9 @@ from moneylab.backtest.bars_io import load_bars
 from moneylab.storage.atomic import sha256_file
 from moneylab.backtest.code_state import classify_worktree, parse_porcelain_z
 from moneylab.research.config import ROOT as REPO_ROOT
+from moneylab.backtest import econ_fwd
+from moneylab.backtest.code_state import code_state_problems
+from moneylab.providers.upbit import fwd_pulls
 
 log = logging.getLogger("moneylab")
 
@@ -1096,6 +1099,345 @@ def cmd_econ_screen_measure(args: argparse.Namespace, settings: Settings) -> int
     return EXIT_OK
 
 
+# --- ECON-FWD-M20: forward study records, prepare, run and integrity (all offline; no candle request) -------
+
+_FWD_ERRORS = (econ_fwd.EconFwdError, econ_screen.EconScreenError, BarExportError, DataIntegrityError, OSError,
+               ValueError, KeyError, TypeError)
+
+
+def _fwd_mode(args: argparse.Namespace) -> str:
+    return "fixture" if args.source == "fixture" else "real"
+
+
+def _fwd_now(args: argparse.Namespace, mode: str) -> datetime:
+    """--now is fixture-only (tests and drills); real mode uses the local clock."""
+    if args.now is None:
+        return datetime.now(UTC)
+    if mode != "fixture":
+        raise econ_fwd.EconFwdError("--now is fixture-only")
+    t = econ_fwd.parse_utc(args.now)
+    if t is None:
+        raise econ_fwd.EconFwdError("--now must be an ISO time with a UTC offset")
+    return t
+
+
+def _fwd_root(args: argparse.Namespace, settings: Settings, mode: str) -> Path:
+    """Real: the one root settings.processed_dir/econ_fwd_m20 (any other --out is refused). Fixture: --out is
+    required and its name must end with -fixture."""
+    if mode == "real":
+        fixed = (settings.processed_dir / econ_fwd.REAL_ROOT_NAME).resolve()
+        if args.out is not None and Path(args.out).resolve() != fixed:
+            raise econ_fwd.EconFwdError(f"real output root must be {fixed}, not {Path(args.out).resolve()}")
+        return fixed
+    if args.out is None:
+        raise econ_fwd.EconFwdError(f"fixture mode needs --out (a root whose name ends with {econ_fwd.FIXTURE_SUFFIX})")
+    root = Path(args.out)
+    econ_fwd.check_root_name("fixture", root)
+    return root
+
+
+def _fwd_raw_root(args: argparse.Namespace, settings: Settings, mode: str) -> Path:
+    raw = getattr(args, "raw_root", None)
+    if raw is not None:
+        return Path(raw)
+    if mode == "real":
+        return settings.raw_dir / "upbit" / "candles_v06"
+    raise econ_fwd.EconFwdError("fixture mode needs --raw-root")
+
+
+def _fwd_prereg_hashes(root: Path = REPO_ROOT) -> tuple[str, str | None]:
+    """(LF-normalized SHA-256 of the working ECON-FWD-M20 preregistration, SHA-256 of its HEAD blob or None)."""
+    file_sha = econ_fwd.lf_sha256((root / econ_fwd.PREREGISTRATION_PATH).read_bytes())
+    try:
+        out = subprocess.run(["git", "cat-file", "blob", f"HEAD:{econ_fwd.PREREGISTRATION_PATH}"], cwd=root,
+                             capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return file_sha, None
+    return file_sha, (hashlib.sha256(out.stdout).hexdigest() if out.returncode == 0 else None)
+
+
+def _fwd_git_head(root: Path = REPO_ROOT) -> tuple[str | None, str | None]:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=root, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    lines = out.stdout.decode("ascii", "replace").split() if out.returncode == 0 else []
+    return (lines[0], lines[1]) if len(lines) == 2 else (None, None)
+
+
+def _fwd_refused(command: str, mode: str | None, exc: BaseException) -> int:
+    label = econ_fwd.evidence_label(mode) + " | " if mode in econ_fwd.MODES else ""
+    console.print(f"{label}{command} refused: {type(exc).__name__}: {exc}", markup=False)
+    return EXIT_ERROR
+
+
+def cmd_econ_fwd_start(args: argparse.Namespace, settings: Settings) -> int:
+    """start.json (create-new): T_go, F, L, both request ranges, approved commit and tree, code state."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        t_go = econ_fwd.parse_utc(args.t_go)
+        if t_go is None:
+            raise econ_fwd.EconFwdError("--t-go must be an ISO time with a UTC offset")
+        code_state = backtest_code_state(REPO_ROOT)
+        file_sha, blob_sha = _fwd_prereg_hashes(REPO_ROOT)
+        if file_sha != econ_fwd.PREREGISTRATION_SHA256 or blob_sha != econ_fwd.PREREGISTRATION_SHA256:
+            raise econ_fwd.EconFwdError("the preregistration (working file or HEAD blob) does not hash to the fixed "
+                                        "SHA-256")
+        if mode == "real":
+            problems = code_state_problems(code_state)
+            if problems:
+                raise econ_fwd.EconFwdError(f"real start needs committed, clean code: {problems}")
+            head, tree = _fwd_git_head(REPO_ROOT)
+            if head != args.approved_commit or tree != args.approved_tree:
+                raise econ_fwd.EconFwdError("HEAD or HEAD^{tree} differs from --approved-commit / --approved-tree")
+        doc = econ_fwd.build_start(mode, t_go, args.approved_commit, args.approved_tree, code_state, blob_sha or "",
+                                   now)
+        root.mkdir(parents=True, exist_ok=True)
+        sha = econ_fwd.create_record(root / econ_fwd.START_FILE, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-start", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-start {root / econ_fwd.START_FILE}", markup=False)
+    console.print(f"  F {doc['f']}, L {doc['l']}, start.json {sha}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_reserve(args: argparse.Namespace, settings: Settings) -> int:
+    """Reservation record (create-new). Prints the candles-pull command; it does not run it."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        records = econ_fwd.load_records(root)
+        path, doc = econ_fwd.build_reservation(
+            root, args.interval, mode=mode, dates=dates, start_sha256=start_sha, now=now, max_pages=args.max_pages,
+            approval_ref=args.approval_ref, raw_root=raw_root,
+            mismatch_dirs=fwd_pulls.mismatch_dirs(raw_root, records, dates))
+        sha = econ_fwd.create_record(path, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-reserve", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-reserve {path} ({sha})", markup=False)
+    console.print(f"  run within {econ_fwd.RESERVATION_WINDOW_SECONDS} s, once, with its own approval:", markup=False)
+    console.print(f"  {doc['command']}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_result(args: argparse.Namespace, settings: Settings) -> int:
+    """Result record of a reservation (first one only); fixed.json when the attempt is the first executed one."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        pull = fwd_pulls.pull_record(args.pull_dir, dates) if args.pull_dir is not None else None
+        path, doc = econ_fwd.build_result(root, args.reservation, mode=mode, dates=dates, start_sha256=start_sha,
+                                          now=now, pull=pull, exit_code=args.exit_code, outcome=args.outcome)
+        sha = econ_fwd.create_record(path, doc)
+        fixed = econ_fwd.fixed_doc_if_allowed(root, doc["interval"], doc["attempt_no"], sha, now)
+        fixed_sha = None
+        if fixed is not None:
+            fixed_sha = econ_fwd.create_record(econ_fwd.collection_dir(root, doc["interval"]) / econ_fwd.FIXED_FILE,
+                                               fixed)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-result", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-result {path} ({sha}): {doc['state']}",
+                  markup=False)
+    if fixed_sha is not None:
+        console.print(f"  fixed {doc['interval']}: {econ_fwd.FIXED_FILE} {fixed_sha}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_ruling(args: argparse.Namespace, settings: Settings) -> int:
+    """User ruling on an unresolved attempt (one per reservation; never fixes a pull)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        path, doc = econ_fwd.build_ruling(root, args.reservation, mode=mode, start_sha256=start_sha, now=now,
+                                          actual_call=args.actual_call, disposition=args.disposition,
+                                          evidence=args.evidence, ruling_ref=args.ruling_ref)
+        sha = econ_fwd.create_record(path, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-ruling", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-ruling {path} ({sha}): "
+                  f"{doc['disposition']}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_collect_status(args: argparse.Namespace, settings: Settings) -> int:
+    """Read-only collection status (D4)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        *_, status = fwd_pulls.collection_view(root, args.start_record, mode, raw_root, now)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-collect-status", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-collect-status: {status['overall']}", markup=False)
+    console.print(econ_fwd.json_bytes(econ_fwd.public_status(status)).decode("utf-8"), markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_prepare(args: argparse.Namespace, settings: Settings) -> int:
+    """Integrity, permit, bar export and quality Q1-Q7 of the fixed pulls. No return is computed."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        out = fwd_pulls.prepare(root, args.start_record, mode=mode, raw_root=raw_root, now=now,
+                                code_state=backtest_code_state(REPO_ROOT), prereg_hashes=_fwd_prereg_hashes(REPO_ROOT))
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-prepare", mode, exc)
+    reason = f" ({', '.join(out['reasons'])})" if out["reasons"] else ""
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-prepare {out['dir']}: {out['status']}{reason}",
+                  markup=False)
+    console.print(f"  manifest.json {out['manifest_sha256']}, {econ_fwd.SUMS_FILE} {out['sums_sha256']}", markup=False)
+    return EXIT_OK if out["status"] == econ_fwd.QUALITY_PASS else EXIT_ERROR
+
+
+def cmd_econ_fwd_run(args: argparse.Namespace, settings: Settings) -> int:
+    """The six combinations on a passed prepare directory. Prints status, paths and hashes only (D16)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-run", mode, exc)
+    label = econ_fwd.evidence_label(mode)
+    try:
+        out = fwd_pulls.run(root, args.prepare, args.expect_prepare_manifest_sha256, mode=mode, now=now,
+                            code_state=backtest_code_state(REPO_ROOT), prereg_hashes=_fwd_prereg_hashes(REPO_ROOT),
+                            settings_file=BACKTEST_SETTINGS)
+    except fwd_pulls.IntegrityBeforeRun:
+        console.print(f"{label} | {econ_fwd.DATA_QUALITY_STOP} ({fwd_pulls.INTEGRITY_BEFORE_RUN})", markup=False)
+        return EXIT_ERROR
+    except fwd_pulls.RunRefused as exc:
+        console.print(f"{label} | econ-fwd-run refused before computation (no lock, no output): {exc}", markup=False)
+        return EXIT_ERROR
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-run", mode, exc)
+    console.print(f"{label} | econ-fwd-run {out['dir']}", markup=False)
+    for name, sha in out["files"].items():
+        console.print(f"  {name} {sha}", markup=False)
+    console.print(f"  {econ_fwd.SUMS_FILE} {out['sums_sha256']}", markup=False)
+    console.print(f"  combinations {out['combinations']}: "
+                  + ("completed" if out["stop_class"] is None else f"STOP {out['stop_class']}"), markup=False)
+    console.print("  results are not printed; opening them needs its own approval", markup=False)
+    return EXIT_OK if out["stop_class"] is None else EXIT_ERROR
+
+
+def cmd_econ_fwd_integrity(args: argparse.Namespace, settings: Settings) -> int:
+    """Read-only recheck of the fixed (and failed) pulls and, with --run, of a run directory's hashes."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        rep = fwd_pulls.integrity(econ_fwd.load_records(root), dates)
+        run_ok = None
+        if args.run is not None:
+            try:
+                econ_screen.verify_output(args.run)
+                run_ok = True
+            except econ_screen.EconScreenError:
+                run_ok = False
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-integrity", mode, exc)
+    ok = rep["ok"] and run_ok is not False
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-integrity: {'OK' if ok else 'FAILED'}", markup=False)
+    for failure in rep["failures"]:
+        console.print(f"  {failure}", markup=False)
+    if run_ok is not None:
+        console.print(f"  run {args.run}: {'OK' if run_ok else 'FAILED'}", markup=False)
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+def _add_econ_fwd_parsers(sub: Any) -> None:
+    def common(sp: Any) -> None:
+        sp.add_argument("--source", choices=["real", "fixture"], default="real")
+        sp.add_argument("--out", type=Path, default=None,
+                        help="real: data/processed/econ_fwd_m20 only; fixture: required, name ends with -fixture")
+        sp.add_argument("--now", default=None, help="fixture only: the time to act at (ISO, UTC offset)")
+
+    s = sub.add_parser("econ-fwd-start", help="ECON-FWD-M20: start record (T_go, F, L, ranges; create-new)")
+    s.add_argument("--t-go", required=True)
+    s.add_argument("--approved-commit", required=True)
+    s.add_argument("--approved-tree", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_start)
+
+    s = sub.add_parser("econ-fwd-attempt-reserve", help="ECON-FWD-M20: reserve one candles-pull attempt "
+                                                        "(prints the command, runs nothing)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--interval", choices=list(econ_fwd.INTERVALS), required=True)
+    s.add_argument("--max-pages", type=int, required=True)
+    s.add_argument("--approval-ref", required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_reserve)
+
+    s = sub.add_parser("econ-fwd-attempt-result", help="ECON-FWD-M20: record the result of a reserved attempt")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--reservation", type=Path, required=True)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--pull-dir", type=Path, default=None)
+    g.add_argument("--no-pull-dir", action="store_true")
+    s.add_argument("--exit-code", type=int, required=True)
+    s.add_argument("--outcome", choices=list(econ_fwd.OUTCOMES), required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_result)
+
+    s = sub.add_parser("econ-fwd-attempt-ruling", help="ECON-FWD-M20: user ruling on an unresolved attempt")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--reservation", type=Path, required=True)
+    s.add_argument("--actual-call", choices=list(econ_fwd.ACTUAL_CALLS), required=True)
+    s.add_argument("--disposition", choices=list(econ_fwd.DISPOSITIONS), required=True)
+    s.add_argument("--evidence", required=True)
+    s.add_argument("--ruling-ref", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_ruling)
+
+    s = sub.add_parser("econ-fwd-collect-status", help="ECON-FWD-M20: collection status (read-only)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_collect_status)
+
+    s = sub.add_parser("econ-fwd-prepare", help="ECON-FWD-M20: integrity, permit, bar export, quality "
+                                                "(no return is computed)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_prepare)
+
+    s = sub.add_parser("econ-fwd-run", help="ECON-FWD-M20: the six combinations on a passed prepare "
+                                            "(prints status and hashes only)")
+    s.add_argument("--prepare", type=Path, required=True)
+    s.add_argument("--expect-prepare-manifest-sha256", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_run)
+
+    s = sub.add_parser("econ-fwd-integrity", help="ECON-FWD-M20: recheck fixed pulls and a run (read-only)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--run", type=Path, default=None)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_integrity)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="moneylab", description="MoneyLab - prediction market research (read-only)")
     p.add_argument("--version", action="version", version=f"moneylab {__version__}")
@@ -1315,6 +1657,7 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--config", type=Path, default=None)
     rf.add_argument("--top", type=int, default=20)
     rf.set_defaults(func=cmd_research_final)
+    _add_econ_fwd_parsers(sub)
     return p
 
 
