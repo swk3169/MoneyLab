@@ -36,6 +36,25 @@ the golden values in `tests/test_simulation_e2e.py`.
 `tests/upbit_helpers.py` and the Upbit tests build further **synthetic** messages inline. **Real Upbit captures are never
 copied into `tests/fixtures/`**: they stay under `data/raw/upbit/recordings/` (git-ignored, `provenance = real`).
 
+## ECON-SCREEN-V06-01 (BT-5S)
+
+`tests/test_econ_screen.py` adds **no fixture files**. It builds **synthetic** bars with
+`backtest.econ_screen.synthetic_bars` (seeded hourly random walk in integer KRW, daily bars aggregated from the hours
+exactly) and turns them into **synthetic** Upbit REST candle pages served by an in-test fake client, so
+`pull_to_store` writes `provenance = fixture` pulls into `tmp_path` only. A "real" pull in the refusal tests is the same
+synthetic data with the provenance field set to `real` inside `tmp_path`; it is never market data and never evidence.
+The real-path connection test (R1) builds such provenance-`real` synthetic pulls for the locked request range with
+synthetic data from 2017-06-01, and a throw-away git repository in `tmp_path` holding a copy of the preregistration,
+so the clean-code and preregistration-hash checks run against real git. That repository proves the checks are wired;
+it does not prove that the code under test is committed. R1 reduces only the B1 draws (9,999 -> 3) inside the test.
+
+The same tests now run under the ECON-SCREEN-V06-02 identity (ECON-SCREEN-V06-02-IMPL). Its new tests for
+`"timestamp": null` (`tests/test_upbit_candles.py`, `tests/test_upbit_candles_verify.py`, `tests/test_bar_export.py`,
+`tests/test_econ_screen.py`) also add **no fixture files**: the null rows are **synthetic** rows built in the tests from
+the existing synthetic row helper, with only the `timestamp` value set to `null`. No row of a real response was copied;
+the real observation (a stored 2019-03 hour page with 4 null rows) is described only in
+`docs/incidents/20261119-econ-screen-v06-01-hour-timestamp-null.md`.
+
 ## v0.4 research
 
 The research tests (`tests/test_research_*.py`, `tests/research_helpers.py`) add **no fixture files**. They build

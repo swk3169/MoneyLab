@@ -59,6 +59,15 @@ SECRET_PATTERNS = [
     ("user home path", r"(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s'\"]+"),
 ]
 SCAN_EXCLUDE = {"tests/test_repo_hygiene.py"}  # holds the patterns themselves
+# ECON-FWD-M20-IMPL ERRATA-001 E5: approved single-line exceptions (path, line prefix, SHA-256 of the line
+# bytes without the newline, the one detector the line is excused from). Fixed by the ERRATA; never extend.
+APPROVED_LINE_EXCEPTIONS = (
+    ("docs/tasks/ECON-FWD-M20-IMPL/WORK_ORDER.md", "TASK_TEMP_ROOT: ",
+     "48ef8eadec1559807e2de9632233c6605a9a107e59e97e50fdd0bcbeac5e428e", "user home path"),
+    ("docs/tasks/ECON-FWD-M20/WORK_ORDER.md", "PREREGISTRATION_SOURCE_FILE: ",
+     "a8d381d00829133392b6e2f1c3e589962e938bcf9301f337ba74e245d3cc4b76", "user home path"),
+)
+LINE_EXCEPTION_MISMATCH = "approved line exception not matched exactly once"
 # AUTO-10-CONTROLLED-READ-DIAGNOSE ERRATA-002 F1: these two immutable contract files name the approval folder,
 # a user home path, by design. Only that one label is accepted, and only for exactly these LF-normalized bytes.
 HOME_PATH_ACCEPTED = {
@@ -109,6 +118,46 @@ def secret_hits(text: str) -> list[str]:
     return [label for label, pattern in SECRET_PATTERNS if re.search(pattern, text)]
 
 
+def _line_without_crlf_cr(line: bytes, ended_by_lf: bool) -> bytes:
+    """A line split on b"\\n", without its line ending: drops the one CR of a CRLF ending and nothing else.
+
+    Only a line that the split ended at an LF and whose last byte is CR lost a CRLF ending. Any other CR (a second
+    CR before the CRLF, a CR inside the line, a CR at the end of the file without an LF) stays in the bytes."""
+    return line[:-1] if ended_by_lf and line.endswith(b"\r") else line
+
+
+def secret_hits_with_line_exceptions(path: str, data: bytes, exceptions) -> list[str]:
+    """secret_hits on a file's bytes, with the given approved line exceptions (ERRATA-001 E5).
+
+    Only for a file named in `exceptions`, and only on a line that starts with the entry's prefix and whose
+    bytes (split on b"\\n", without the newline; for a CRLF ending, also without its one CR) hash to the entry's
+    SHA-256, the entry's one detector is not counted; every other detector still sees the whole file, that line
+    included. A listed file without exactly one such line fails. Every other file gets plain secret_hits."""
+    text = data.decode("utf-8", errors="ignore")
+    entries = [e for e in exceptions if e[0] == path]
+    if not entries:
+        return secret_hits(text)
+    lines = data.split(b"\n")
+    last = len(lines) - 1
+    excused: dict[str, set[int]] = {}
+    mismatch = False
+    for _path, prefix, line_sha, label in entries:
+        idx = [i for i, ln in enumerate(lines)
+               if ln.startswith(prefix.encode("utf-8"))
+               and sha256_bytes(_line_without_crlf_cr(ln, i < last)) == line_sha]
+        if len(idx) != 1:
+            mismatch = True
+        excused.setdefault(label, set()).update(idx)
+    found = []
+    for label in secret_hits(text):
+        if label in excused:
+            rest = b"\n".join(b"" if i in excused[label] else ln for i, ln in enumerate(lines))
+            if label not in secret_hits(rest.decode("utf-8", errors="ignore")):
+                continue
+        found.append(label)
+    return found + ([LINE_EXCEPTION_MISMATCH] if mismatch else [])
+
+
 def accepted_hits(path: str, data: bytes, found: list[str]) -> list[str]:
     """`found` without "user home path" when `path` is a HOME_PATH_ACCEPTED key and the CRLF->LF bytes have
     exactly its sha256; otherwise `found` unchanged. Every other label is always kept."""
@@ -116,6 +165,13 @@ def accepted_hits(path: str, data: bytes, found: list[str]) -> list[str]:
     if expected is None or sha256_bytes(data.replace(b"\r\n", b"\n")) != expected:
         return found
     return [label for label in found if label != "user home path"]
+
+
+def file_secret_hits(path: str, data: bytes) -> list[str]:
+    """The addable-file scan: the ERRATA-001 E5 line exceptions first, then the AUTO-10 ERRATA-002 F1 whole-file
+    acceptance. Each removes only its own "user home path" label for its own listed files; neither removes another
+    label, and the line-exception mismatch label is never removed."""
+    return accepted_hits(path, data, secret_hits_with_line_exceptions(path, data, APPROVED_LINE_EXCEPTIONS))
 
 
 def hidden_change_flags(repo: Path, paths) -> dict[str, str]:
@@ -336,7 +392,204 @@ def test_no_secrets_or_personal_data_in_addable_files():
         data = f.read_bytes()
         if b"\0" in data:
             continue
-        found = accepted_hits(p, data, secret_hits(data.decode("utf-8", errors="ignore")))
+        found = file_secret_hits(p, data)
         if found:
             hits[p] = found
     assert not hits, f"possible secrets or personal data: {hits}"
+
+
+# ---------------------------------------------- ERRATA-001 E5: approved line exceptions (synthetic lines)
+
+
+def _synthetic_line(prefix: str = "FIELD_X: ", extra: str = "") -> bytes:
+    """A home-path-shaped line built at run time from a fake drive and a fake user name."""
+    return (prefix + "Q" + ":" + "/" + "Users" + "/" + "synthetic-nobody" + "/work" + extra).encode("utf-8")
+
+
+def _exceptions_for(line: bytes, prefix: str = "FIELD_X: ", path: str = "docs/synthetic.md"):
+    return ((path, prefix, sha256_bytes(line), "user home path"),)
+
+
+def test_line_exception_matching_line_passes():
+    line = _synthetic_line()
+    data = b"head\n" + line + b"\ntail\n"
+    assert secret_hits(data.decode("utf-8")) == ["user home path"]  # the detector fires without the exception
+    assert secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line)) == []
+
+
+def test_line_exception_one_byte_change_fails():
+    line = _synthetic_line()
+    changed = line[:-1] + b"X"
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"head\n" + changed + b"\n",
+                                             _exceptions_for(line))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_other_prefix_fails():
+    line = _synthetic_line()
+    other = _synthetic_line(prefix="OTHER_FIELD: ")
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", other + b"\n", _exceptions_for(line))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+    # the same bytes under a listed prefix but a hash taken for another prefix also fail
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", other + b"\n",
+                                             _exceptions_for(other, prefix="FIELD_X: "))
+    assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_duplicate_line_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", line + b"\n" + line + b"\n",
+                                             _exceptions_for(line))
+    assert LINE_EXCEPTION_MISMATCH in found
+
+
+def test_line_exception_other_detector_on_the_line_still_applies():
+    aws = "AKIA" + "Q" * 16  # synthetic aws-key shape
+    line = _synthetic_line(extra=" " + aws)
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", line + b"\n", _exceptions_for(line))
+    assert found == ["aws access key"]
+
+
+def test_line_exception_unlisted_file_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/elsewhere.md", line + b"\n", _exceptions_for(line))
+    assert found == ["user home path"]
+
+
+def test_line_exception_missing_line_fails():
+    line = _synthetic_line()
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"nothing here\n", _exceptions_for(line))
+    assert found == [LINE_EXCEPTION_MISMATCH]
+
+
+def test_line_exception_crlf_line_passes_like_lf():
+    """A CRLF checkout of the same approved line passes; the LF form still passes."""
+    line = _synthetic_line()
+    for data in (b"head\n" + line + b"\ntail\n", b"head\r\n" + line + b"\r\ntail\r\n", line + b"\r\n"):
+        assert secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line)) == []
+
+
+def test_line_exception_crlf_does_not_excuse_other_changes():
+    line = _synthetic_line()
+    bad = {
+        "second CR before the CRLF": b"head\r\n" + line + b"\r\r\ntail\r\n",
+        "CR at the end of the file without LF": b"head\r\n" + line + b"\r",
+        "CR inside the line": b"head\r\n" + line[:5] + b"\r" + line[5:] + b"\r\n",
+        "one byte changed": b"head\r\n" + line[:-1] + b"X\r\n",
+        "other prefix": b"head\r\n" + _synthetic_line(prefix="OTHER_FIELD: ") + b"\r\n",
+    }
+    for case, data in bad.items():
+        found = secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line))
+        assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found, case
+
+
+def test_line_exception_crlf_duplicate_missing_and_unlisted_still_fail():
+    line = _synthetic_line()
+    mixed = line + b"\r\n" + line + b"\n"
+    assert LINE_EXCEPTION_MISMATCH in secret_hits_with_line_exceptions("docs/synthetic.md", mixed,
+                                                                       _exceptions_for(line))
+    assert secret_hits_with_line_exceptions("docs/synthetic.md", b"nothing here\r\n",
+                                            _exceptions_for(line)) == [LINE_EXCEPTION_MISMATCH]
+    assert secret_hits_with_line_exceptions("docs/elsewhere.md", line + b"\r\n",
+                                            _exceptions_for(line)) == ["user home path"]
+
+
+def test_line_exception_crlf_other_detector_still_applies():
+    aws = "AKIA" + "Q" * 16  # synthetic aws-key shape
+    line = _synthetic_line(extra=" " + aws)
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"head\r\n" + line + b"\r\n",
+                                             _exceptions_for(line))
+    assert found == ["aws access key"]
+
+
+def test_approved_line_exceptions_are_exactly_the_errata_entries():
+    assert APPROVED_LINE_EXCEPTIONS == (
+        ("docs/tasks/ECON-FWD-M20-IMPL/WORK_ORDER.md", "TASK_TEMP_ROOT: ",
+         "48ef8eadec1559807e2de9632233c6605a9a107e59e97e50fdd0bcbeac5e428e", "user home path"),
+        ("docs/tasks/ECON-FWD-M20/WORK_ORDER.md", "PREREGISTRATION_SOURCE_FILE: ",
+         "a8d381d00829133392b6e2f1c3e589962e938bcf9301f337ba74e245d3cc4b76", "user home path"),
+    )
+    assert len(APPROVED_LINE_EXCEPTIONS) == 2
+    assert {e[3] for e in APPROVED_LINE_EXCEPTIONS} <= {label for label, _ in SECRET_PATTERNS}
+
+
+# ------------------ both mechanisms together (ERRATA-001 E5 line exceptions + AUTO-10 ERRATA-002 F1 acceptance)
+
+
+AWS_SHAPE_LINE = ("AKIA" + "Q" * 16 + "\n").encode("utf-8")  # synthetic aws-key shape
+
+
+def _lf_bytes(path: str) -> bytes:
+    """A tracked contract file's bytes with CRLF turned into LF, the bytes Git stores."""
+    return (REPO / path).read_bytes().replace(b"\r\n", b"\n")
+
+
+def _crlf(data: bytes) -> bytes:
+    return data.replace(b"\n", b"\r\n")
+
+
+def _approved_line(data: bytes, prefix: str, line_sha: str) -> bytes:
+    (line,) = [ln for ln in data.split(b"\n")
+               if ln.startswith(prefix.encode("utf-8")) and sha256_bytes(ln) == line_sha]
+    assert data.count(line) == 1
+    return line
+
+
+def test_combined_scan_accepts_each_approved_file_in_lf_and_crlf():
+    assert not set(HOME_PATH_ACCEPTED) & {e[0] for e in APPROVED_LINE_EXCEPTIONS}
+    for path in HOME_PATH_ACCEPTED:
+        lf = _lf_bytes(path)
+        assert "user home path" in secret_hits(lf.decode("utf-8", errors="ignore"))  # detector fires
+        assert file_secret_hits(path, lf) == [] and file_secret_hits(path, _crlf(lf)) == [], path
+    for path, _prefix, _sha, label in APPROVED_LINE_EXCEPTIONS:
+        lf = _lf_bytes(path)
+        assert label in secret_hits(lf.decode("utf-8", errors="ignore"))  # detector fires
+        assert file_secret_hits(path, lf) == [] and file_secret_hits(path, _crlf(lf)) == [], path
+
+
+def test_combined_scan_rejects_changed_approved_lines():
+    for path, prefix, line_sha, _label in APPROVED_LINE_EXCEPTIONS:
+        lf = _lf_bytes(path)
+        line = _approved_line(lf, prefix, line_sha)
+        bad = {
+            "one byte changed": lf.replace(line, line[:-1] + b"X"),
+            "other field": lf.replace(line, b"OTHER_" + line),
+            "extra CR before the CRLF": _crlf(lf).replace(line + b"\r\n", line + b"\r\r\n"),
+        }
+        for case, data in bad.items():
+            found = file_secret_hits(path, data)
+            assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found, (path, case)
+        assert LINE_EXCEPTION_MISMATCH in file_secret_hits(path, lf.replace(line, line + b"\n" + line)), path
+        assert file_secret_hits(path, lf.replace(line + b"\n", b"")) == [LINE_EXCEPTION_MISMATCH], path
+
+
+def test_combined_scan_rejects_changed_or_moved_accepted_files():
+    fwd_path = APPROVED_LINE_EXCEPTIONS[0][0]
+    fwd_lf = _lf_bytes(fwd_path)
+    for path in HOME_PATH_ACCEPTED:
+        lf = _lf_bytes(path)
+        for data in (lf + b"x\n", _crlf(lf + b"x\n"), lf.replace(b"\n", b"\n\n", 1)):
+            assert file_secret_hits(path, data) == ["user home path"], path
+        assert file_secret_hits("docs/elsewhere.md", lf) == ["user home path"], path
+        found = file_secret_hits(fwd_path, lf)  # accepted bytes under a line-exception path
+        assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found, path
+        assert "user home path" in file_secret_hits(path, fwd_lf), path  # line-exception bytes under an F1 path
+    assert file_secret_hits("docs/elsewhere.md", fwd_lf) == ["user home path"]
+
+
+def test_neither_mechanism_removes_other_labels_or_the_mismatch():
+    assert len(HOME_PATH_ACCEPTED) == 2
+    for path in HOME_PATH_ACCEPTED:
+        lf = _lf_bytes(path)
+        given = ["user home path", LINE_EXCEPTION_MISMATCH, "aws access key"]
+        assert accepted_hits(path, lf, given) == [LINE_EXCEPTION_MISMATCH, "aws access key"]
+        assert accepted_hits(path, lf + b"x\n", given) == given
+        assert (secret_hits_with_line_exceptions(path, lf, APPROVED_LINE_EXCEPTIONS)
+                == secret_hits(lf.decode("utf-8", errors="ignore")))  # no line exception reaches an F1 file
+        found = file_secret_hits(path, lf + AWS_SHAPE_LINE)
+        assert "aws access key" in found and "user home path" in found, path
+    for path, _prefix, _sha, _label in APPROVED_LINE_EXCEPTIONS:
+        lf = _lf_bytes(path)
+        assert accepted_hits(path, lf, [LINE_EXCEPTION_MISMATCH]) == [LINE_EXCEPTION_MISMATCH]
+        for data in (lf + AWS_SHAPE_LINE, _crlf(lf + AWS_SHAPE_LINE)):
+            assert file_secret_hits(path, data) == ["aws access key"], path

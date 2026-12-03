@@ -23,10 +23,12 @@ Exit codes: 0 ok, 3 data source unavailable (handled), 1 unexpected error (handl
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
 import subprocess
+import sys
 import time
 import traceback
 from dataclasses import replace
@@ -134,9 +136,15 @@ from moneylab.backtest.settings import DEFAULT_SETTINGS_FILE as BACKTEST_SETTING
 from moneylab.backtest.settings import load_cost_settings
 from moneylab.backtest.strategy import RULES as BACKTEST_RULES
 from moneylab.domain.bars import NOT_EVIDENCE
-from moneylab.providers.upbit.bar_export import BarExportError, export_bars
+from moneylab.providers.upbit.bar_export import BarExportError, econ_screen_pull_checks, export_bars
+from moneylab.backtest import econ_screen
+from moneylab.backtest.bars_io import load_bars
+from moneylab.storage.atomic import sha256_file
 from moneylab.backtest.code_state import classify_worktree, parse_porcelain_z
 from moneylab.research.config import ROOT as REPO_ROOT
+from moneylab.backtest import econ_fwd
+from moneylab.backtest.code_state import code_state_problems
+from moneylab.providers.upbit import fwd_pulls
 
 log = logging.getLogger("moneylab")
 
@@ -868,6 +876,568 @@ def cmd_backtest_report_verify(args: argparse.Namespace, settings: Settings) -> 
     return EXIT_OK if rep.ok else EXIT_ERROR
 
 
+# --- ECON-SCREEN-V06-03 (BT-5S): study-only real path, quality, screening, synthetic measurement ----------
+
+def _econ_prereg_hashes(root: Path = REPO_ROOT) -> tuple[str, str | None]:
+    """(LF-normalized SHA-256 of the working preregistration file, SHA-256 of its HEAD blob or None)."""
+    file_sha = econ_screen.lf_normalized_sha256((root / econ_screen.PREREGISTRATION_PATH).read_bytes())
+    try:
+        out = subprocess.run(["git", "cat-file", "blob", f"HEAD:{econ_screen.PREREGISTRATION_PATH}"], cwd=root,
+                             capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return file_sha, None
+    return file_sha, (hashlib.sha256(out.stdout).hexdigest() if out.returncode == 0 else None)
+
+
+def _econ_mode_spec(args: argparse.Namespace) -> tuple[str, econ_screen.ScreenSpec]:
+    mode = "fixture" if args.source == "fixture" else "real"
+    spec = None
+    draws = getattr(args, "b1_draws", None)
+    if mode == "real" and (args.spec_json is not None or draws is not None):
+        raise econ_screen.EconScreenError("--spec-json and --b1-draws are fixture-only")
+    if args.spec_json is not None:
+        spec = econ_screen.ScreenSpec.from_dict(json.loads(args.spec_json.read_text(encoding="utf-8")))
+    return mode, econ_screen.resolve_spec(mode, spec, draws)
+
+
+def _econ_root(args: argparse.Namespace, settings: Settings, mode: str) -> Path:
+    """Real mode: the one canonical root settings.processed_dir/econ_screen_v06_03 (resolved, absolute);
+    an --out elsewhere is refused even if its name matches (IMPL-03 D1). The root follows the runtime
+    settings (MONEYLAB_DATA_DIR); fixing the environment is the execution contract's job."""
+    if mode == "real":
+        fixed = (settings.processed_dir / econ_screen.REAL_ROOT_NAME).resolve()
+        if args.out is not None and Path(args.out).resolve() != fixed:
+            raise econ_screen.EconScreenError(f"real output root must be {fixed}, not {Path(args.out).resolve()}")
+        return fixed
+    if args.out is not None:
+        return Path(args.out)
+    return settings.processed_dir / (econ_screen.REAL_ROOT_NAME + econ_screen.FIXTURE_SUFFIX)
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+_ECON_PULL_KEYS = ("pull_dir", "pull_id", "pull_json_sha256", "provenance", "market", "interval", "requested_start",
+                   "requested_end", "status", "verify_ok", "verify_problems", "reached_earliest", "first_start",
+                   "last_start", "duplicates_conflicting", "invalid", "duplicates_identical", "excluded_out_of_range",
+                   "at_or_after_requested_end", "warnings")
+
+
+def cmd_econ_screen_prepare(args: argparse.Namespace, settings: Settings) -> int:
+    """Q1, Q6, collection conditions, permit, bar export, Q2/Q3/Q4/Q7. No return is computed."""
+    try:
+        mode, spec = _econ_mode_spec(args)
+        root = _econ_root(args, settings, mode)
+    except (econ_screen.EconScreenError, OSError, ValueError) as exc:
+        console.print(f"econ-screen-prepare refused: {type(exc).__name__}: {exc}", markup=False)
+        return EXIT_ERROR
+    label = econ_screen.evidence_label(mode)
+    now = datetime.now(UTC)
+    try:
+        tmp = econ_screen.begin_output(root, "prepare", now)
+    except (econ_screen.EconScreenError, OSError) as exc:
+        console.print(f"{label} | econ-screen-prepare refused: {type(exc).__name__}: {exc}", markup=False)
+        return EXIT_ERROR
+    expected = {"day": args.expect_day_pull_sha256, "hour": args.expect_hour_pull_sha256}
+    paths = {"day": Path(args.day_pull), "hour": Path(args.hour_pull)}
+    try:
+        checks = {iv: econ_screen_pull_checks(paths[iv], spec.requested_end) for iv in ("day", "hour")}
+        stage = econ_screen.pull_stage(checks)
+        quality, permit, bars_info = None, None, {}
+        if stage["passed"]:
+            file_sha, blob_sha = _econ_prereg_hashes(REPO_ROOT)
+            permit = econ_screen.issue_permit(mode, spec, prereg_file_sha256=file_sha, prereg_blob_sha256=blob_sha,
+                                              code_state=backtest_code_state(REPO_ROOT), checks=checks,
+                                              expected_pull_sha256=expected, out_root=root)
+            bars_root = tmp / ("bars" if mode == "real" else "bars" + econ_screen.FIXTURE_SUFFIX)
+            use = permit if mode == "real" else None
+            exports = {iv: export_bars(paths[iv], bars_root, real_permit=use) for iv in ("day", "hour")}
+            permit = permit.with_bars(exports["day"].bars_sha256, exports["hour"].bars_sha256)
+            use = permit if mode == "real" else None
+            series = {iv: load_bars(exports[iv].dir, real_permit=use) for iv in ("day", "hour")}
+            quality = econ_screen.bar_quality(series["day"], series["hour"], spec)
+            bars_info = {iv: {"dir": exports[iv].dir.relative_to(tmp).as_posix(), "bars": exports[iv].bars,
+                              "bars_sha256": exports[iv].bars_sha256} for iv in ("day", "hour")}
+        summary = econ_screen.quality_summary(stage, quality)
+        body = {"schema": econ_screen.SCHEMA, "kind": "prepare", "study_id": econ_screen.STUDY_ID, "mode": mode,
+                "evidence": label, "pulls": {iv: {k: checks[iv].get(k) for k in _ECON_PULL_KEYS} for iv in checks},
+                "pull_stage": stage, "bar_quality": quality, "summary": summary,
+                "permit": permit.to_dict() if permit else None, "bars": bars_info}
+        quality_bytes = econ_screen.json_bytes(body)
+        manifest = {"schema": econ_screen.SCHEMA, "kind": "prepare", "study_id": econ_screen.STUDY_ID, "mode": mode,
+                    "evidence": label, "created_utc": now.isoformat(), "spec": spec.to_dict(),
+                    "spec_sha256": spec.sha256(), "prereg_sha256": econ_screen.PREREGISTRATION_SHA256,
+                    "expected_pull_sha256": expected, "pulls": {iv: str(paths[iv].resolve()) for iv in paths},
+                    "bars": bars_info, "code_state": backtest_code_state(REPO_ROOT), "python": sys.version.split()[0],
+                    "quality_sha256": hashlib.sha256(quality_bytes).hexdigest()}
+        final, sums_sha = econ_screen.finish_output(tmp, "prepare", {"quality.json": quality_bytes,
+                                                                      "manifest.json": econ_screen.json_bytes(manifest)})
+    except (econ_screen.EconScreenError, BarExportError, DataIntegrityError, OSError, ValueError) as exc:
+        console.print(f"{label} | econ-screen-prepare stopped: {type(exc).__name__}: {exc}; "
+                      f"partial output kept at {tmp}", markup=False)
+        return EXIT_ERROR
+    q = quality or {}
+    statuses = {"Q1": stage["Q1"], "Q6": {iv: stage["Q6"][iv]["status"] for iv in ("day", "hour")},
+                "collection": stage["collection"]["status"], **(q.get("required") or {}),
+                "evaluation_period": (q.get("evaluation_period") or {}).get("status")}
+    console.print(f"{label} | econ-screen-prepare {final}", markup=False)
+    console.print(f"  quality {summary['bundle_status']}, required_all_pass {summary['required_all_pass']}: {statuses}",
+                  markup=False)
+    console.print(f"  manifest.json {sha256_file(final / 'manifest.json')}, {econ_screen.SUMS_FILE} {sums_sha}",
+                  markup=False)
+    return EXIT_OK if summary["required_all_pass"] else EXIT_ERROR
+
+
+def cmd_econ_screen_run(args: argparse.Namespace, settings: Settings) -> int:
+    """One screening run on a passed prepare directory. Prints status, paths and hashes only."""
+    try:  # D5 step 1-2: mode, spec, argument format, canonical root
+        mode, spec = _econ_mode_spec(args)
+        root = _econ_root(args, settings, mode)
+        if not _is_sha256_hex(args.expect_prepare_manifest_sha256):
+            raise econ_screen.EconScreenError("--expect-prepare-manifest-sha256 must be 64 lowercase hex characters")
+    except (econ_screen.EconScreenError, OSError, ValueError) as exc:
+        console.print(f"econ-screen-run refused: {type(exc).__name__}: {exc}", markup=False)
+        return EXIT_ERROR
+    label = econ_screen.evidence_label(mode)
+    now = datetime.now(UTC)
+    # D5 steps 2-11: read-only pre-validation. A failure here creates no lock, no attempt marker and no output;
+    # no return computation has started, and this approved run stops (no automatic retry).
+    try:
+        prep = Path(args.prepare)
+        if mode == "real":
+            resolved = prep.resolve()
+            if resolved.parent != root or not resolved.name.startswith("prepare-") or not resolved.is_dir():
+                raise econ_screen.EconScreenError(f"real --prepare must be a prepare-* directory directly under {root}")
+        econ_screen.verify_output(prep)
+        man_sha = sha256_file(prep / "manifest.json")
+        if man_sha != args.expect_prepare_manifest_sha256:
+            raise econ_screen.EconScreenError("prepare manifest.json SHA-256 differs from the approved value")
+        manifest = json.loads((prep / "manifest.json").read_text(encoding="utf-8"))
+        if (manifest.get("study_id"), manifest.get("mode"), manifest.get("kind")) != (econ_screen.STUDY_ID, mode,
+                                                                                    "prepare"):
+            raise econ_screen.EconScreenError("prepare directory is not a prepare of this study and mode")
+        prep_spec = econ_screen.ScreenSpec.from_dict(manifest["spec"])
+        if replace(prep_spec, b1_draws=1) != replace(spec, b1_draws=1):
+            raise econ_screen.EconScreenError("prepare spec differs from the run spec")
+        quality_bytes = (prep / "quality.json").read_bytes()  # D4 record binding: hash only, no recomputation
+        if hashlib.sha256(quality_bytes).hexdigest() != manifest.get("quality_sha256"):
+            raise econ_screen.EconScreenError("quality.json does not match the approved manifest quality_sha256")
+        stored = json.loads(quality_bytes.decode("utf-8"))
+        checks = {iv: econ_screen_pull_checks(Path(manifest["pulls"][iv]), spec.requested_end) for iv in ("day", "hour")}
+        stage = econ_screen.pull_stage(checks)
+        if json.loads(econ_screen.json_bytes(stage)) != stored["pull_stage"]:
+            raise econ_screen.EconScreenError("pull checks differ from the prepare record")
+        code_state = backtest_code_state(REPO_ROOT)
+        if mode == "real" and code_state.get("commit") != (manifest.get("code_state") or {}).get("commit"):
+            raise econ_screen.EconScreenError("code commit differs from the prepare commit (D6)")
+        file_sha, blob_sha = _econ_prereg_hashes(REPO_ROOT)
+        permit = econ_screen.issue_permit(mode, spec, prereg_file_sha256=file_sha, prereg_blob_sha256=blob_sha,
+                                          code_state=code_state, checks=checks,
+                                          expected_pull_sha256=manifest["expected_pull_sha256"], out_root=root)
+        bars = manifest["bars"]
+        permit = permit.with_bars(bars["day"]["bars_sha256"], bars["hour"]["bars_sha256"])
+        use = permit if mode == "real" else None
+        series = {iv: load_bars(prep / bars[iv]["dir"], real_permit=use) for iv in ("day", "hour")}
+        if any(series[iv].provenance.bars_sha256 != bars[iv]["bars_sha256"] for iv in series):
+            raise econ_screen.EconScreenError("prepare bars differ from the manifest")
+        quality = econ_screen.bar_quality(series["day"], series["hour"], spec)  # the one recomputation (D4, D5 11)
+        if json.loads(econ_screen.json_bytes(quality)) != stored["bar_quality"]:
+            raise econ_screen.EconScreenError("recomputed Q2/Q3/Q4/Q7 differ from the prepare record")
+        if not econ_screen.quality_summary(stage, quality)["required_all_pass"]:
+            raise econ_screen.EconScreenError("prepare quality did not pass on recomputation; no return is computed")
+    except (econ_screen.EconScreenError, BarExportError, DataIntegrityError, OSError, ValueError, KeyError, TypeError,
+            ArithmeticError) as exc:
+        console.print(f"{label} | econ-screen-run refused before computation (no lock, no attempt marker): "
+                      f"{type(exc).__name__}: {exc}", markup=False)
+        return EXIT_ERROR
+    try:  # D5 steps 12-13: atomic lock (real), then the attempt marker
+        if mode == "real":
+            econ_screen.acquire_run_lock(root)
+        tmp = econ_screen.begin_output(root, "run", now)
+    except (econ_screen.EconScreenError, OSError) as exc:
+        console.print(f"{label} | econ-screen-run refused: {type(exc).__name__}: {exc}", markup=False)
+        return EXIT_ERROR
+    try:  # D5 step 14: computation and output; failures keep the lock, the marker and written files
+        period_ok = quality["evaluation_period"]["status"] == econ_screen.PASS
+        d0 = series["day"].first_start
+        if spec.first_signal_day(d0) <= spec.last_signal_day:  # computable: report every combination (prereg 9)
+            combos = econ_screen.run_matrix(series["day"], series["hour"], spec, BACKTEST_SETTINGS, real_permit=use)
+            flags = econ_screen.screen_flags(combos, spec, period_ok, quality["evaluation_period"])
+        else:  # F > E: every combination NOT_COMPUTABLE with the data-shortage reason (prereg 8), no 0 values
+            combos, flags = econ_screen.not_computable(spec, d0)
+        screen = {"schema": econ_screen.SCHEMA, "kind": "run", "study_id": econ_screen.STUDY_ID, "mode": mode,
+                  "evidence": label, "labels": [label, "DESCRIPTIVE_ONLY", "FEE_UNCONFIRMED", "COSTS_ASSUMED"],
+                  "spec": spec.to_dict(), "spec_sha256": spec.sha256(),
+                  "prepare": {"dir_name": prep.name, "manifest_sha256": man_sha},
+                  "settings": econ_screen.settings_hashes(BACKTEST_SETTINGS), "quality": quality,
+                  "combinations_count": len(combos), "combinations": combos, "flags": flags,
+                  "p_values": "not computed", "verdict": "not computed"}
+        screen_bytes = econ_screen.json_bytes(screen)
+        run_manifest = {"schema": econ_screen.SCHEMA, "kind": "run", "study_id": econ_screen.STUDY_ID, "mode": mode,
+                        "evidence": label, "created_utc": now.isoformat(), "spec_sha256": spec.sha256(),
+                        "prereg_sha256": econ_screen.PREREGISTRATION_SHA256, "permit": permit.to_dict(),
+                        "code_state": backtest_code_state(REPO_ROOT), "python": sys.version.split()[0],
+                        "screen_sha256": hashlib.sha256(screen_bytes).hexdigest()}
+        final, sums_sha = econ_screen.finish_output(tmp, "run", {"screen.json": screen_bytes,
+                                                                  "manifest.json": econ_screen.json_bytes(run_manifest)})
+    except (econ_screen.EconScreenError, BarExportError, DataIntegrityError, OSError, ValueError, KeyError,
+            ArithmeticError) as exc:
+        console.print(f"{label} | econ-screen-run stopped: {type(exc).__name__}: {exc}; attempt and partial output "
+                      f"kept at {tmp}", markup=False)
+        return EXIT_ERROR
+    console.print(f"{label} | econ-screen-run {final}: {len(combos)} combination(s) written", markup=False)
+    console.print(f"  screen.json {sha256_file(final / 'screen.json')}, {econ_screen.SUMS_FILE} {sums_sha}",
+                  markup=False)
+    console.print("  results are not printed here; opening them needs its own approval", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_screen_measure(args: argparse.Namespace, settings: Settings) -> int:
+    """Synthetic resource measurement only (no file input, no file output)."""
+    econ_screen.measure(BACKTEST_SETTINGS, emit=lambda s: console.print(s, markup=False))
+    return EXIT_OK
+
+
+# --- ECON-FWD-M20: forward study records, prepare, run and integrity (all offline; no candle request) -------
+
+_FWD_ERRORS = (econ_fwd.EconFwdError, econ_screen.EconScreenError, BarExportError, DataIntegrityError, OSError,
+               ValueError, KeyError, TypeError)
+
+
+def _fwd_mode(args: argparse.Namespace) -> str:
+    return "fixture" if args.source == "fixture" else "real"
+
+
+def _fwd_now(args: argparse.Namespace, mode: str) -> datetime:
+    """--now is fixture-only (tests and drills); real mode uses the local clock."""
+    if args.now is None:
+        return datetime.now(UTC)
+    if mode != "fixture":
+        raise econ_fwd.EconFwdError("--now is fixture-only")
+    t = econ_fwd.parse_utc(args.now)
+    if t is None:
+        raise econ_fwd.EconFwdError("--now must be an ISO time with a UTC offset")
+    return t
+
+
+def _fwd_root(args: argparse.Namespace, settings: Settings, mode: str) -> Path:
+    """Real: the one root settings.processed_dir/econ_fwd_m20 (any other --out is refused). Fixture: --out is
+    required and its name must end with -fixture."""
+    if mode == "real":
+        fixed = (settings.processed_dir / econ_fwd.REAL_ROOT_NAME).resolve()
+        if args.out is not None and Path(args.out).resolve() != fixed:
+            raise econ_fwd.EconFwdError(f"real output root must be {fixed}, not {Path(args.out).resolve()}")
+        return fixed
+    if args.out is None:
+        raise econ_fwd.EconFwdError(f"fixture mode needs --out (a root whose name ends with {econ_fwd.FIXTURE_SUFFIX})")
+    root = Path(args.out)
+    econ_fwd.check_root_name("fixture", root)
+    return root
+
+
+def _fwd_raw_root(args: argparse.Namespace, settings: Settings, mode: str) -> Path:
+    raw = getattr(args, "raw_root", None)
+    if raw is not None:
+        return Path(raw)
+    if mode == "real":
+        return settings.raw_dir / "upbit" / "candles_v06"
+    raise econ_fwd.EconFwdError("fixture mode needs --raw-root")
+
+
+def _fwd_prereg_hashes(root: Path = REPO_ROOT) -> tuple[str, str | None]:
+    """(LF-normalized SHA-256 of the working ECON-FWD-M20 preregistration, SHA-256 of its HEAD blob or None)."""
+    file_sha = econ_fwd.lf_sha256((root / econ_fwd.PREREGISTRATION_PATH).read_bytes())
+    try:
+        out = subprocess.run(["git", "cat-file", "blob", f"HEAD:{econ_fwd.PREREGISTRATION_PATH}"], cwd=root,
+                             capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return file_sha, None
+    return file_sha, (hashlib.sha256(out.stdout).hexdigest() if out.returncode == 0 else None)
+
+
+def _fwd_git_head(root: Path = REPO_ROOT) -> tuple[str | None, str | None]:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=root, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    lines = out.stdout.decode("ascii", "replace").split() if out.returncode == 0 else []
+    return (lines[0], lines[1]) if len(lines) == 2 else (None, None)
+
+
+def _fwd_refused(command: str, mode: str | None, exc: BaseException) -> int:
+    label = econ_fwd.evidence_label(mode) + " | " if mode in econ_fwd.MODES else ""
+    console.print(f"{label}{command} refused: {type(exc).__name__}: {exc}", markup=False)
+    return EXIT_ERROR
+
+
+def cmd_econ_fwd_start(args: argparse.Namespace, settings: Settings) -> int:
+    """start.json (create-new): T_go, F, L, both request ranges, approved commit and tree, code state."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        t_go = econ_fwd.parse_utc(args.t_go)
+        if t_go is None:
+            raise econ_fwd.EconFwdError("--t-go must be an ISO time with a UTC offset")
+        code_state = backtest_code_state(REPO_ROOT)
+        file_sha, blob_sha = _fwd_prereg_hashes(REPO_ROOT)
+        if file_sha != econ_fwd.PREREGISTRATION_SHA256 or blob_sha != econ_fwd.PREREGISTRATION_SHA256:
+            raise econ_fwd.EconFwdError("the preregistration (working file or HEAD blob) does not hash to the fixed "
+                                        "SHA-256")
+        if mode == "real":
+            problems = code_state_problems(code_state)
+            if problems:
+                raise econ_fwd.EconFwdError(f"real start needs committed, clean code: {problems}")
+            head, tree = _fwd_git_head(REPO_ROOT)
+            if head != args.approved_commit or tree != args.approved_tree:
+                raise econ_fwd.EconFwdError("HEAD or HEAD^{tree} differs from --approved-commit / --approved-tree")
+        doc = econ_fwd.build_start(mode, t_go, args.approved_commit, args.approved_tree, code_state, blob_sha or "",
+                                   now)
+        root.mkdir(parents=True, exist_ok=True)
+        sha = econ_fwd.create_record(root / econ_fwd.START_FILE, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-start", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-start {root / econ_fwd.START_FILE}", markup=False)
+    console.print(f"  F {doc['f']}, L {doc['l']}, start.json {sha}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_reserve(args: argparse.Namespace, settings: Settings) -> int:
+    """Reservation record (create-new). Prints the candles-pull command; it does not run it."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        records = econ_fwd.load_records(root)
+        path, doc = econ_fwd.build_reservation(
+            root, args.interval, mode=mode, dates=dates, start_sha256=start_sha, now=now, max_pages=args.max_pages,
+            approval_ref=args.approval_ref, raw_root=raw_root,
+            mismatch_dirs=fwd_pulls.mismatch_dirs(raw_root, records, dates))
+        sha = econ_fwd.create_record(path, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-reserve", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-reserve {path} ({sha})", markup=False)
+    console.print(f"  run within {econ_fwd.RESERVATION_WINDOW_SECONDS} s, once, with its own approval:", markup=False)
+    console.print(f"  {doc['command']}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_result(args: argparse.Namespace, settings: Settings) -> int:
+    """Result record of a reservation (first one only); fixed.json when the attempt is the first executed one."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        pull = fwd_pulls.pull_record(args.pull_dir, dates) if args.pull_dir is not None else None
+        path, doc = econ_fwd.build_result(root, args.reservation, mode=mode, dates=dates, start_sha256=start_sha,
+                                          now=now, pull=pull, exit_code=args.exit_code, outcome=args.outcome)
+        sha = econ_fwd.create_record(path, doc)
+        fixed = econ_fwd.fixed_doc_if_allowed(root, doc["interval"], doc["attempt_no"], sha, now)
+        fixed_sha = None
+        if fixed is not None:
+            fixed_sha = econ_fwd.create_record(econ_fwd.collection_dir(root, doc["interval"]) / econ_fwd.FIXED_FILE,
+                                               fixed)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-result", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-result {path} ({sha}): {doc['state']}",
+                  markup=False)
+    if fixed_sha is not None:
+        console.print(f"  fixed {doc['interval']}: {econ_fwd.FIXED_FILE} {fixed_sha}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_attempt_ruling(args: argparse.Namespace, settings: Settings) -> int:
+    """User ruling on an unresolved attempt (one per reservation; never fixes a pull)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        path, doc = econ_fwd.build_ruling(root, args.reservation, mode=mode, start_sha256=start_sha, now=now,
+                                          actual_call=args.actual_call, disposition=args.disposition,
+                                          evidence=args.evidence, ruling_ref=args.ruling_ref)
+        sha = econ_fwd.create_record(path, doc)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-attempt-ruling", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-ruling {path} ({sha}): "
+                  f"{doc['disposition']}", markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_collect_status(args: argparse.Namespace, settings: Settings) -> int:
+    """Read-only collection status (D4)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        *_, status = fwd_pulls.collection_view(root, args.start_record, mode, raw_root, now)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-collect-status", mode, exc)
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-collect-status: {status['overall']}", markup=False)
+    console.print(econ_fwd.json_bytes(econ_fwd.public_status(status)).decode("utf-8"), markup=False)
+    return EXIT_OK
+
+
+def cmd_econ_fwd_prepare(args: argparse.Namespace, settings: Settings) -> int:
+    """Integrity, permit, bar export and quality Q1-Q7 of the fixed pulls. No return is computed."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+        raw_root = _fwd_raw_root(args, settings, mode)
+        out = fwd_pulls.prepare(root, args.start_record, mode=mode, raw_root=raw_root, now=now,
+                                code_state=backtest_code_state(REPO_ROOT), prereg_hashes=_fwd_prereg_hashes(REPO_ROOT))
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-prepare", mode, exc)
+    reason = f" ({', '.join(out['reasons'])})" if out["reasons"] else ""
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-prepare {out['dir']}: {out['status']}{reason}",
+                  markup=False)
+    console.print(f"  manifest.json {out['manifest_sha256']}, {econ_fwd.SUMS_FILE} {out['sums_sha256']}", markup=False)
+    return EXIT_OK if out["status"] == econ_fwd.QUALITY_PASS else EXIT_ERROR
+
+
+def cmd_econ_fwd_run(args: argparse.Namespace, settings: Settings) -> int:
+    """The six combinations on a passed prepare directory. Prints status, paths and hashes only (D16)."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        now = _fwd_now(args, mode)
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-run", mode, exc)
+    label = econ_fwd.evidence_label(mode)
+    try:
+        out = fwd_pulls.run(root, args.prepare, args.expect_prepare_manifest_sha256, mode=mode, now=now,
+                            code_state=backtest_code_state(REPO_ROOT), prereg_hashes=_fwd_prereg_hashes(REPO_ROOT),
+                            settings_file=BACKTEST_SETTINGS)
+    except fwd_pulls.IntegrityBeforeRun:
+        console.print(f"{label} | {econ_fwd.DATA_QUALITY_STOP} ({fwd_pulls.INTEGRITY_BEFORE_RUN})", markup=False)
+        return EXIT_ERROR
+    except fwd_pulls.RunRefused as exc:
+        console.print(f"{label} | econ-fwd-run refused before computation (no lock, no output): {exc}", markup=False)
+        return EXIT_ERROR
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-run", mode, exc)
+    console.print(f"{label} | econ-fwd-run {out['dir']}", markup=False)
+    for name, sha in out["files"].items():
+        console.print(f"  {name} {sha}", markup=False)
+    console.print(f"  {econ_fwd.SUMS_FILE} {out['sums_sha256']}", markup=False)
+    console.print(f"  combinations {out['combinations']}: "
+                  + ("completed" if out["stop_class"] is None else f"STOP {out['stop_class']}"), markup=False)
+    console.print("  results are not printed; opening them needs its own approval", markup=False)
+    return EXIT_OK if out["stop_class"] is None else EXIT_ERROR
+
+
+def cmd_econ_fwd_integrity(args: argparse.Namespace, settings: Settings) -> int:
+    """Read-only recheck of the fixed (and failed) pulls and, with --run, of a run directory's hashes."""
+    mode = None
+    try:
+        mode = _fwd_mode(args)
+        root = _fwd_root(args, settings, mode)
+        start_doc, start_sha, dates = fwd_pulls._load_context(root, args.start_record, mode)
+        rep = fwd_pulls.integrity(econ_fwd.load_records(root), dates)
+        run_ok = None
+        if args.run is not None:
+            try:
+                econ_screen.verify_output(args.run)
+                run_ok = True
+            except econ_screen.EconScreenError:
+                run_ok = False
+    except _FWD_ERRORS as exc:
+        return _fwd_refused("econ-fwd-integrity", mode, exc)
+    ok = rep["ok"] and run_ok is not False
+    console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-integrity: {'OK' if ok else 'FAILED'}", markup=False)
+    for failure in rep["failures"]:
+        console.print(f"  {failure}", markup=False)
+    if run_ok is not None:
+        console.print(f"  run {args.run}: {'OK' if run_ok else 'FAILED'}", markup=False)
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+def _add_econ_fwd_parsers(sub: Any) -> None:
+    def common(sp: Any) -> None:
+        sp.add_argument("--source", choices=["real", "fixture"], default="real")
+        sp.add_argument("--out", type=Path, default=None,
+                        help="real: data/processed/econ_fwd_m20 only; fixture: required, name ends with -fixture")
+        sp.add_argument("--now", default=None, help="fixture only: the time to act at (ISO, UTC offset)")
+
+    s = sub.add_parser("econ-fwd-start", help="ECON-FWD-M20: start record (T_go, F, L, ranges; create-new)")
+    s.add_argument("--t-go", required=True)
+    s.add_argument("--approved-commit", required=True)
+    s.add_argument("--approved-tree", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_start)
+
+    s = sub.add_parser("econ-fwd-attempt-reserve", help="ECON-FWD-M20: reserve one candles-pull attempt "
+                                                        "(prints the command, runs nothing)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--interval", choices=list(econ_fwd.INTERVALS), required=True)
+    s.add_argument("--max-pages", type=int, required=True)
+    s.add_argument("--approval-ref", required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_reserve)
+
+    s = sub.add_parser("econ-fwd-attempt-result", help="ECON-FWD-M20: record the result of a reserved attempt")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--reservation", type=Path, required=True)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--pull-dir", type=Path, default=None)
+    g.add_argument("--no-pull-dir", action="store_true")
+    s.add_argument("--exit-code", type=int, required=True)
+    s.add_argument("--outcome", choices=list(econ_fwd.OUTCOMES), required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_result)
+
+    s = sub.add_parser("econ-fwd-attempt-ruling", help="ECON-FWD-M20: user ruling on an unresolved attempt")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--reservation", type=Path, required=True)
+    s.add_argument("--actual-call", choices=list(econ_fwd.ACTUAL_CALLS), required=True)
+    s.add_argument("--disposition", choices=list(econ_fwd.DISPOSITIONS), required=True)
+    s.add_argument("--evidence", required=True)
+    s.add_argument("--ruling-ref", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_attempt_ruling)
+
+    s = sub.add_parser("econ-fwd-collect-status", help="ECON-FWD-M20: collection status (read-only)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_collect_status)
+
+    s = sub.add_parser("econ-fwd-prepare", help="ECON-FWD-M20: integrity, permit, bar export, quality "
+                                                "(no return is computed)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_prepare)
+
+    s = sub.add_parser("econ-fwd-run", help="ECON-FWD-M20: the six combinations on a passed prepare "
+                                            "(prints status and hashes only)")
+    s.add_argument("--prepare", type=Path, required=True)
+    s.add_argument("--expect-prepare-manifest-sha256", required=True)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_run)
+
+    s = sub.add_parser("econ-fwd-integrity", help="ECON-FWD-M20: recheck fixed pulls and a run (read-only)")
+    s.add_argument("--start-record", type=Path, required=True)
+    s.add_argument("--run", type=Path, default=None)
+    s.add_argument("--raw-root", type=Path, default=None)
+    common(s)
+    s.set_defaults(func=cmd_econ_fwd_integrity)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="moneylab", description="MoneyLab - prediction market research (read-only)")
     p.add_argument("--version", action="version", version=f"moneylab {__version__}")
@@ -1041,6 +1611,31 @@ def build_parser() -> argparse.ArgumentParser:
     bq.add_argument("--json", action="store_true")
     bq.set_defaults(func=cmd_backtest_report_verify)
 
+    ep = sub.add_parser("econ-screen-prepare", help="ECON-SCREEN-V06-03: pull checks, permit, bar export and "
+                                                    "quality Q1-Q7 (no return is computed)")
+    ep.add_argument("--day-pull", type=Path, required=True)
+    ep.add_argument("--hour-pull", type=Path, required=True)
+    ep.add_argument("--expect-day-pull-sha256", required=True, help="approved SHA-256 of the day pull.json")
+    ep.add_argument("--expect-hour-pull-sha256", required=True, help="approved SHA-256 of the hour pull.json")
+    ep.add_argument("--source", choices=["real", "fixture"], default="real")
+    ep.add_argument("--spec-json", type=Path, default=None, help="fixture only: spec override")
+    ep.add_argument("--out", type=Path, default=None, help="default data/processed/econ_screen_v06_03[-fixture]")
+    ep.set_defaults(func=cmd_econ_screen_prepare)
+
+    er = sub.add_parser("econ-screen-run", help="ECON-SCREEN-V06-03: one screening run on a passed prepare "
+                                                "directory (prints status and hashes only)")
+    er.add_argument("--prepare", type=Path, required=True, help="prepare-<stamp> directory")
+    er.add_argument("--expect-prepare-manifest-sha256", required=True, help="approved SHA-256 of its manifest.json")
+    er.add_argument("--source", choices=["real", "fixture"], default="real")
+    er.add_argument("--spec-json", type=Path, default=None, help="fixture only: spec override")
+    er.add_argument("--b1-draws", type=int, default=None, help="fixture only: B1 placements")
+    er.add_argument("--out", type=Path, default=None, help="default data/processed/econ_screen_v06_03[-fixture]")
+    er.set_defaults(func=cmd_econ_screen_run)
+
+    em = sub.add_parser("econ-screen-measure", help="ECON-SCREEN-V06-03: synthetic resource measurement "
+                                                    "(no data, no files)")
+    em.set_defaults(func=cmd_econ_screen_measure)
+
     rb = sub.add_parser("research-build", help="v0.4: raw Upbit dataset -> grid/features/labels/split (offline)")
     rb.add_argument("dataset", type=Path, help="Upbit dataset directory (.../<session>/KRW-BTC)")
     rb.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="pre-registered study config")
@@ -1062,6 +1657,7 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--config", type=Path, default=None)
     rf.add_argument("--top", type=int, default=20)
     rf.set_defaults(func=cmd_research_final)
+    _add_econ_fwd_parsers(sub)
     return p
 
 

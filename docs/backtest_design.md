@@ -663,8 +663,52 @@ D일 종가를 C_D, r(a, b] = ln(C_b / C_a)라 한다.
 | BT-4 | v0.6 사전등록 고정(D1–D10, U1–U9 결정 반영) | – | 사전등록·config SHA | 사용자 결정 |
 | BT-5 | dry-run → 과거 캔들 수집(승인) → `candles-verify` → `bar_export` → 확증 평가 백테스트 1회 → research 쪽 검정 | **실데이터** | 판정표 결과(L1). 수익률은 이 단계에서 처음 생긴다 | 승인별 |
 | BT-6 | holdout 개봉(조건 충족 시) → forward 평가(월 1회 수집, 12개월 이상). 실시간 모의거래는 PAPER_CANDIDATE 이후의 별도 설계 | 실데이터 | L2/L3 | 12개월 이상 |
+| BT-5S | ECON-SCREEN-V06-01 전용 경제성 선별(15.1절). BT-5가 아니며 BT-5의 승인·판정을 대신하지 않는다 | **실데이터(study 전용 permit 경로만)** | 선별 표시(L1_SCREENING / NOT_CONFIRMATORY) | 승인별 |
 
 - 세션 수는 지금까지 작업 속도에 기반한 대략적 추정이며 약속이 아니다.
+
+### 15.1 BT-5S: ECON-SCREEN-V06-01 경제성 선별의 제한된 real 허용
+
+- 근거: 고정 사전등록 `docs/research_econ_screen_v06_01_preregistration.md`(SHA-256 `2ff766fa8e60adbc107b1ffe9ae4df30c455b616cd5345154704ff928b74705d`),
+  Work Order `docs/tasks/ECON-SCREEN-V06-01-IMPL/WORK_ORDER.md`. 증거 등급 L1_SCREENING / NOT_CONFIRMATORY.
+- 일반 BT-5 금지는 유지된다. `bar_export`, `bars_io`, `portfolio`, `vault`, `run`은 permit 없이 지금과 똑같이 real을 거부한다.
+- 허용은 `backtest/econ_screen.py`의 `EconScreenPermit`을 거친 경로뿐이다. permit은 study ID, 고정 spec, 사전등록 해시(작업 파일과
+  HEAD blob), 사용자가 승인한 두 pull의 `pull.json` SHA-256, requested 범위·시장·interval·provenance, real 모드의 clean 코드,
+  출력 root가 모두 맞을 때만 만들어진다. 코드는 값의 일치만 검사하며 승인 메시지를 인증하지 않는다. 보안 경계가 아니다.
+- 허용 범위: KRW-BTC 일봉·1시간봉, requested [2017-01-01T00:00Z, 2024-04-01T00:00Z), 사전등록 SHA 고정. vault·run·segment는 쓰지 않는다.
+- 순서(사전등록 5절): Q1(`candles-verify`) → Q6 → 수집 진행 조건 → permit → Bar 변환 → Q2·Q3·Q4·Q7 → 평가 기간 조건 → 계산.
+  앞 단계가 PASS가 아니면 뒤 단계를 실행하지 않는다.
+- 명령: `econ-screen-prepare`(품질까지, 수익률 없음), `econ-screen-run`(선별 1회, 상태·해시만 출력), `econ-screen-measure`(합성 자원 측정).
+  prepare와 run은 각각 별도 승인이 필요하다. run 시도 표시(`run-*`, `.tmp-run-*`)가 있으면 다시 실행하지 않는다.
+- 결과는 확증으로 승격하지 않는다. p값·V0·판정은 계산하지 않는다.
+- 보완(ECON-SCREEN-V06-01-IMPL-02): run 잠금은 real 실행에만 적용한다. 평가 기간이 5 × 365일 미만이어도 계산할 수 있으면
+  144조합을 계산·보고하고 표시만 SCREEN_NOT_EVALUABLE(데이터 부족)로 둔다. F > E면 144개 조합마다 NOT_COMPUTABLE과
+  사유를 기록한다(0 치환 없음). 연간 왕복의 분모는 G 일수이며 n = T_d = G 일수를 검사한다. 비유한 값은 계산 오류로 중단한다.
+- real 실행은 RUNWATCH(`src/moneylab/runwatch`, `codex/runwatch-01` a3197059의 blob 그대로) 아래에서, 별도 승인한
+  시간·가용 메모리 하한·감시 디렉터리로 한다. RUNWATCH의 메모리 기준은 시스템 가용 메모리(GlobalMemoryStatusEx)이며
+  프로세스 메모리가 아니다.
+- 관문 보완(ECON-SCREEN-V06-01-IMPL-03): real root는 실행 시 settings가 정하는 `processed_dir/econ_screen_v06_01`의
+  정규 절대 경로 하나이며, 이름만 같은 다른 `--out`과 다른 root의 prepare는 거부한다(환경 변경까지 막는 보안 장치는 아니며
+  실행 계약이 환경·root·커밋을 고정한다). run은 승인 manifest의 `quality_sha256`과 quality.json을 대조하고, 품질을 1회
+  재계산해 필수 PASS를 직접 판정한다. prepare와 run의 커밋이 같아야 한다. 이 사전 검증을 모두 통과한 뒤에만 `run-lock`을
+  원자적으로(os.mkdir 1회) 얻고 시도 표시를 만든다. 사전 검증 실패는 계산이 시작되지 않았다는 사실로 기록하되 그 승인
+  실행은 STOP하며 재시도 권한을 만들지 않는다. 잠금 뒤 실패는 잠금·시도 표시·부분 산출물을 보존한다.
+- ECON-SCREEN-V06-02 연결(ECON-SCREEN-V06-02-IMPL): ECON-SCREEN-V06-01은 1시간봉 수집이 `timestamp` null 행에서
+  해석 실패로 중단 종결됐다(`docs/incidents/20261119-econ-screen-v06-01-hour-timestamp-null.md`). 같은 경로를
+  후속 study 02(사전등록 `docs/research_econ_screen_v06_02_preregistration.md`)의 식별값·전용 root(`econ_screen_v06_02`)에
+  연결한다. 수집기는 `timestamp` 키가 있고 값이 null일 때만 `last_tick_ms = None`으로 보존하고 그 캔들의 마지막 틱 검사를
+  계산하지 않았다는 사유를 warnings에 남긴다(보고 키 불변). `bar_quality`의 `last_tick_missing`은 [d0, requested_end)
+  품질 대상 Bar의 결측 건수이며 보고 전용이다(필수 Q·판정·계산에 넣지 않음). null의 의미와 결측 행의 다른 값 정확성은
+  미검증이다. 전략·비용·B1·SCREEN_FLAG·품질 임계값·계산 경로는 바뀌지 않는다.
+- ECON-SCREEN-V06-03 연결(ECON-SCREEN-V06-03-IMPL): 02는 PREPARE에서 Q7 INVALID(거래량 단독 불일치)로 중단 종결됐고,
+  그 판정은 02에서 그대로 유효하다. 같은 경로를 후속 study 03(사전등록 `docs/research_econ_screen_v06_03_preregistration.md`)의
+  식별값·전용 root(`econ_screen_v06_03`)에 연결한다. 03은 02 품질 결과를 안 뒤의 사후 설계다(사전등록 0.2절). Q7 필수 판정은
+  시가·고가·저가·종가 정확 일치만 보며(비교 가능일·1/200·민감도 그대로), 거래량 집계 일치는 `bar_quality`의 보고 전용
+  `volume_aggregation`으로만 기록한다(판정·표시·묶음 상태에 넣지 않음, 허용 오차 없음). 조합마다 보고 전용
+  `null_last_tick_bar_use`는 계산이 끝난 원장과 Bar 시리즈로 마지막 틱 시각 결측 Bar의 체결·평가 사용(uses, unique_bars,
+  합집합)을 사후 집계한다(엔진 근사 체결이며 거래소 주문 체결이 아님, carried 제외, NOT_COMPUTABLE은 NOT_COUNTED).
+  이 연결은 거래량 불일치 원인, null 가격의 정확성, 시장 충격 가정을 검증하지 않는다. simulate·체결·평가·비용·전략·B1·
+  SCREEN_FLAG·다른 품질 기준은 바뀌지 않는다.
 - BT-6의 "실시간 모의거래"는 초안 기준으로 forward L3 평가와 다르다. forward 평가는 캔들 수집으로 하고, 실시간 모의거래(paper)는
   초안 11.3의 PAPER_CANDIDATE 이후에 별도 설계와 승인을 받는다.
 
@@ -696,4 +740,9 @@ D일 종가를 C_D, r(a, b] = ln(C_b / C_a)라 한다.
 | BT-3c | 2026-10-16 | 입력 segment와 식별(4절): `backtest-segment`(segment/1, `end_utc ≤ last_day + 3일`, 하한 없음, source 계보·content SHA·id·manifest SHA 분리. 계약 v1.2: content SHA에서 source 계보 제외), run manifest run/2(`config_sha256`, `boundary`, consumed 해시, segment 필드), `backtest-verify`의 독립 `identity` 검사, `SOURCE_UNAVAILABLE`과 run/1 legacy 상태. result·report/2·bt-metrics/2·bt-seed/1·bars/1 형식 변경 없음. vault 잠금은 BT-3d, 고정은 BT-4. SYNTHETIC / NOT_EVIDENCE |
 | BT-3d | 2026-10-17 | vault 잠금(10.3절, Work Order `docs/tasks/BT-3D/WORK_ORDER.md`): `backtest/vault.py` 라이브러리(CLI 없음). public bars/1 + 봉인된 locked holdout, `HistoricalHoldoutVault.open_once`, `ForwardVault.seal`·`open_analysis`(명시적 W_end), 증거·접근 기록(배타적 1회 생성, 기록 후 읽기), content 식별과 접근 상태 분리, IDENTICAL_EXISTING. 미룬 항목 DP1–DP4. 기존 스키마·코드 변경 없음, guard 변경 없음. SYNTHETIC / NOT_EVIDENCE |
 | BT-3e | 2026-10-17 | 월별 forward 위험 확인 장치(10.3절, Work Order `docs/tasks/BT-3E/WORK_ORDER.md`): `record_risk_policy`(holdout 개봉 전), `record_risk_strategies`(개봉 후·첫 forward 접근 전), `ForwardVault.check_risk`(달마다 F 전체 1회, 기록 후 읽기, 전략별 PASS/VIOLATION만), `risk_status`, 비공개 `backtest/risk_check.py`. 확증 기준은 public 데이터로 내부 재계산. 정책 값 기본값 없음(지원: MAX_DRAWDOWN_LOG, ENGINE_WINDOW_BT3B). `vault_status`·D14·기존 증거 3종 그대로. DP1 장치 구현(정책 값은 BT-4), DP2–DP4 미해결. SYNTHETIC / NOT_EVIDENCE |
+| BT-5S | 2026-11-19 | ECON-SCREEN-V06-01 전용 제한 허용(15.1절, Work Order `docs/tasks/ECON-SCREEN-V06-01-IMPL/WORK_ORDER.md`): `backtest/econ_screen.py`(permit, 품질 Q1–Q7, 144조합, SCREEN_FLAG, 회복 기간, 합성 측정), `bars_io`·`portfolio`·`bar_export`의 `real_permit` 키워드(없으면 기존 거부 그대로), CLI `econ-screen-prepare`·`econ-screen-run`·`econ-screen-measure`. 일반 real 금지·vault·run 변경 없음. 실데이터 수집·실행은 별도 승인 |
+| BT-5S 보완 | 2026-11-19 | ECON-SCREEN-V06-01-IMPL-02(15.1절): real 전용 run 잠금, 평가 기간 미달 시 144조합 보고·NOT_COMPUTABLE 표기, 연간 왕복 분모 G 일수와 n = T_d = G 검사, 비유한 값 조기 중단, RUNWATCH(a3197059 blob) 반입. 사전등록 변경 없음 |
+| BT-5S 관문 | 2026-11-19 | ECON-SCREEN-V06-01-IMPL-03(15.1절): 품질 관문의 승인 manifest 결속과 재계산 PASS 판정, real root 정규 경로 고정과 prepare 위치 제한, 원자적 `run-lock`, 사전 검증 뒤 잠금·시도 표시, prepare·run 커밋 일치. 사전등록·전략·비용·품질 기준 변경 없음 |
+| BT-5S 02 연결 | 2026-11-20 | ECON-SCREEN-V06-02-IMPL(15.1절): 01 시간봉 수집 중단(timestamp null) 뒤 후속 study 02의 식별값·사전등록 해시·전용 root 연결, `timestamp` null만 `last_tick_ms = None`으로 보존하고 warnings 사유 기록(보고 키 불변), 보고 전용 `last_tick_missing`, incident 기록. 전략·비용·B1·품질 임계값·계산 경로 변경 없음, SYNTHETIC / NOT_EVIDENCE |
+| BT-5S 03 연결 | 2026-11-21 | ECON-SCREEN-V06-03-IMPL(15.1절): 02 품질 STOP(Q7 INVALID, 거래량 단독 불일치) 뒤 사후 설계 study 03의 식별값·사전등록 해시·전용 root 연결, Q7 필수 판정을 OHLC 정확 일치로 분리, 보고 전용 `volume_aggregation`, 조합별 보고 전용 `null_last_tick_bar_use`(사후 집계). simulate·체결·평가·비용·전략·B1·SCREEN_FLAG·다른 품질 임계값 변경 없음, SYNTHETIC / NOT_EVIDENCE |
 | MC-V06 | 2026-10-18 | 합성 Monte Carlo 위험 의미(10.5절, Work Order `docs/tasks/MC-V06/WORK_ORDER.md`): research 계층 독립 위험 모델 `research/v06/risk_model.py`(MAX_DRAWDOWN_LOG, 달력 월, CUMULATIVE_FROM_L, MONTH_ONLY, gt, ge), public ForwardVault와의 테스트 전용 동치, 제외 항목(엔진 equity, 1시간봉 경로, ENGINE_WINDOW_BT3B −2/−3일 이동) 한계, 시뮬레이션 달력 PRIMARY_MONTH_START(NOT_A_BT4_DECISION), 반복 축 R_OUTER·B_BOOT·K_RAND·TRUTH_YEARS 분리, 단일 검정 결과 `test_level`, 스키마 `moneylab.research_v06_sim/2`. backtest 코드·BT-3e 변경 없음, BT4-Q18 미해결. SYNTHETIC / NOT_EVIDENCE |
