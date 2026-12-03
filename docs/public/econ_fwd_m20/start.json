@@ -1,0 +1,36 @@
+{
+ "approved_commit": "adf3f7ad2043c5186c1754fa7be4a2e884408c51",
+ "approved_tree": "13b669c658bab327014a00981a2183d3b085d043",
+ "code_state": {
+  "commit": "adf3f7ad2043c5186c1754fa7be4a2e884408c51",
+  "dirty": false,
+  "policy": "bt-code-state/v1",
+  "status_read": true,
+  "tracked_changes": [],
+  "untracked_allowed": [],
+  "untracked_blocking": []
+ },
+ "constants_sha256": "29f1cddf19627de42bfd256ceac7aaf9678b1c5c16fbe54cbbcdb85cc82b1af9",
+ "created_utc": "2026-12-03T03:31:46.111987Z",
+ "day_range": {
+  "end": "2027-12-06T00:00:00.000000Z",
+  "start": "2026-08-06T00:00:00.000000Z"
+ },
+ "f": "2026-12-04",
+ "hour_range": {
+  "end": "2027-12-06T00:00:00.000000Z",
+  "start": "2026-12-05T00:00:00.000000Z"
+ },
+ "kind": "start",
+ "l": "2027-12-03",
+ "market": "KRW-BTC",
+ "mode": "real",
+ "prereg": {
+  "blob_sha256": "383fe2e46bd16bd828dc8ca851763c360cb94c5f7b907089822fc1dd198b24b1",
+  "path": "docs/research_econ_fwd_m20_preregistration.md",
+  "sha256": "383fe2e46bd16bd828dc8ca851763c360cb94c5f7b907089822fc1dd198b24b1"
+ },
+ "schema": "moneylab.econ_fwd.start/1",
+ "study_id": "ECON-FWD-M20",
+ "t_go": "2026-12-03T03:25:48.750000Z"
+}

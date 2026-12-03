@@ -160,6 +160,11 @@ diagnostic record exists; it publishes no result values and is not a completed f
 [Report](docs/bt4_futility_diag_report.md) The v0.6 preregistration is a draft. BT-5 has not started. Real-time Paper Trading is not validated. The account fee is unconfirmed, so
 decisions use a conservative 25 bp assumption.
 
+**Forward study: ECON-FWD-M20 (started, no results).** A forward descriptive study on Upbit KRW-BTC daily and
+hourly candles is preregistered, implemented and verified offline, and its start record was written on 2026-12-03.
+Data collection may begin only after 2027-12-06. There are no study results and no profitability evidence yet.
+[Public status record](docs/public/econ_fwd_m20/README.md)
+
 **Future research candidates.** On-chain wallet analysis is `FUTURE RESEARCH / UNVERIFIED IDEA`
 ([idea note](docs/research-intake/2026-11-06/WALLET_INTELLIGENCE_IDEA.md)). It is not a verified signal or an
 implementation plan.
@@ -246,6 +251,7 @@ authorization or a runtime risk engine. The guard is one text-matching layer, no
 - [docs/backtest_design.md](docs/backtest_design.md): backtest design
 - [docs/live_execution_design.md](docs/live_execution_design.md): design only, not implemented
 - [docs/research-intake/2026-11-06/README.md](docs/research-intake/2026-11-06/README.md): non-authoritative research notes; not requirements, implementation approval or evidence of profitability
+- [docs/public/econ_fwd_m20/README.md](docs/public/econ_fwd_m20/README.md): ECON-FWD-M20 status, verification record, known failures and data-rights status (no results yet)
 - [docs/tasks/README.md](docs/tasks/README.md): Work Order contract
 - [CLAUDE.md](CLAUDE.md): rules for the coding assistant
 - [docs/history/README_v0.1-v0.4.md](docs/history/README_v0.1-v0.4.md): development history (original notes)

@@ -110,23 +110,33 @@ def secret_hits(text: str) -> list[str]:
     return [label for label, pattern in SECRET_PATTERNS if re.search(pattern, text)]
 
 
+def _line_without_crlf_cr(line: bytes, ended_by_lf: bool) -> bytes:
+    """A line split on b"\\n", without its line ending: drops the one CR of a CRLF ending and nothing else.
+
+    Only a line that the split ended at an LF and whose last byte is CR lost a CRLF ending. Any other CR (a second
+    CR before the CRLF, a CR inside the line, a CR at the end of the file without an LF) stays in the bytes."""
+    return line[:-1] if ended_by_lf and line.endswith(b"\r") else line
+
+
 def secret_hits_with_line_exceptions(path: str, data: bytes, exceptions) -> list[str]:
     """secret_hits on a file's bytes, with the given approved line exceptions (ERRATA-001 E5).
 
     Only for a file named in `exceptions`, and only on a line that starts with the entry's prefix and whose
-    bytes (split on b"\\n", without the newline) hash to the entry's SHA-256, the entry's one detector is not
-    counted; every other detector still sees the whole file, that line included. A listed file without exactly
-    one such line fails. Every other file gets plain secret_hits."""
+    bytes (split on b"\\n", without the newline; for a CRLF ending, also without its one CR) hash to the entry's
+    SHA-256, the entry's one detector is not counted; every other detector still sees the whole file, that line
+    included. A listed file without exactly one such line fails. Every other file gets plain secret_hits."""
     text = data.decode("utf-8", errors="ignore")
     entries = [e for e in exceptions if e[0] == path]
     if not entries:
         return secret_hits(text)
     lines = data.split(b"\n")
+    last = len(lines) - 1
     excused: dict[str, set[int]] = {}
     mismatch = False
     for _path, prefix, line_sha, label in entries:
         idx = [i for i, ln in enumerate(lines)
-               if ln.startswith(prefix.encode("utf-8")) and sha256_bytes(ln) == line_sha]
+               if ln.startswith(prefix.encode("utf-8"))
+               and sha256_bytes(_line_without_crlf_cr(ln, i < last)) == line_sha]
         if len(idx) != 1:
             mismatch = True
         excused.setdefault(label, set()).update(idx)
@@ -426,6 +436,46 @@ def test_line_exception_missing_line_fails():
     line = _synthetic_line()
     found = secret_hits_with_line_exceptions("docs/synthetic.md", b"nothing here\n", _exceptions_for(line))
     assert found == [LINE_EXCEPTION_MISMATCH]
+
+
+def test_line_exception_crlf_line_passes_like_lf():
+    """A CRLF checkout of the same approved line passes; the LF form still passes."""
+    line = _synthetic_line()
+    for data in (b"head\n" + line + b"\ntail\n", b"head\r\n" + line + b"\r\ntail\r\n", line + b"\r\n"):
+        assert secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line)) == []
+
+
+def test_line_exception_crlf_does_not_excuse_other_changes():
+    line = _synthetic_line()
+    bad = {
+        "second CR before the CRLF": b"head\r\n" + line + b"\r\r\ntail\r\n",
+        "CR at the end of the file without LF": b"head\r\n" + line + b"\r",
+        "CR inside the line": b"head\r\n" + line[:5] + b"\r" + line[5:] + b"\r\n",
+        "one byte changed": b"head\r\n" + line[:-1] + b"X\r\n",
+        "other prefix": b"head\r\n" + _synthetic_line(prefix="OTHER_FIELD: ") + b"\r\n",
+    }
+    for case, data in bad.items():
+        found = secret_hits_with_line_exceptions("docs/synthetic.md", data, _exceptions_for(line))
+        assert "user home path" in found and LINE_EXCEPTION_MISMATCH in found, case
+
+
+def test_line_exception_crlf_duplicate_missing_and_unlisted_still_fail():
+    line = _synthetic_line()
+    mixed = line + b"\r\n" + line + b"\n"
+    assert LINE_EXCEPTION_MISMATCH in secret_hits_with_line_exceptions("docs/synthetic.md", mixed,
+                                                                       _exceptions_for(line))
+    assert secret_hits_with_line_exceptions("docs/synthetic.md", b"nothing here\r\n",
+                                            _exceptions_for(line)) == [LINE_EXCEPTION_MISMATCH]
+    assert secret_hits_with_line_exceptions("docs/elsewhere.md", line + b"\r\n",
+                                            _exceptions_for(line)) == ["user home path"]
+
+
+def test_line_exception_crlf_other_detector_still_applies():
+    aws = "AKIA" + "Q" * 16  # synthetic aws-key shape
+    line = _synthetic_line(extra=" " + aws)
+    found = secret_hits_with_line_exceptions("docs/synthetic.md", b"head\r\n" + line + b"\r\n",
+                                             _exceptions_for(line))
+    assert found == ["aws access key"]
 
 
 def test_approved_line_exceptions_are_exactly_the_errata_entries():
