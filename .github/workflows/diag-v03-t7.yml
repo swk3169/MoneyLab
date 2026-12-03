@@ -1,0 +1,150 @@
+# SYNTHETIC / NOT_EVIDENCE platform diagnostic for
+# tests/test_econ_screen.py::test_v03_t7_economic_results_equal_the_pre_change_golden (PR #63 investigation).
+# Runs only on pushes to codex/diag-v03-t7-platform; this branch is never merged.
+# The research source is checked out separately at RESEARCH_SHA and installed editable, so the diagnostic and the
+# test import exactly that source. The diagnostic script is taken from this branch's Git blob and its SHA-256 is
+# checked before use. Per OS: the diagnostic once and the single test node once; no full test suite, no secrets,
+# no market data. A MISMATCH or a failing test node is recorded and keeps the job red; it is never turned into a
+# success.
+name: diag-v03-t7
+
+on:
+  push:
+    branches:
+      - codex/diag-v03-t7-platform
+
+permissions:
+  contents: read
+
+env:
+  RESEARCH_SHA: bf8f793072b1f6fc666810e45ef26a03f00eb782
+  SCRIPT_PATH: tools/diag/diag_v03_t7.py
+  SCRIPT_SHA256: e2a19aeaace859c4794bb02c43002a0df24fbddfaefa058b9fbf077e2692b250
+  TEST_NODE: tests/test_econ_screen.py::test_v03_t7_economic_results_equal_the_pre_change_golden
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the diagnostic branch (script and this workflow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Check out the research source at RESEARCH_SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RESEARCH_SHA }}
+          path: research
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14.8"
+
+      # Paths outside both checkouts. Backslashes become slashes so bash and Windows Python read the same path.
+      - name: Prepare paths and verify the research commit and the script blob
+        run: |
+          T="${RUNNER_TEMP//\\//}"
+          mkdir "$T/diag-out" "$T/diag-work"
+          {
+            echo "T=$T"
+            echo "OUT=$T/diag-out"
+            echo "WORK=$T/diag-work"
+            echo "PYTHONPYCACHEPREFIX=$T/pycache"
+          } >> "$GITHUB_ENV"
+          test "$(git -C research rev-parse HEAD)" = "$RESEARCH_SHA"
+          git -C diag cat-file blob "HEAD:$SCRIPT_PATH" > "$T/diag-work/diag_v03_t7.py"
+          actual="$(sha256sum < "$T/diag-work/diag_v03_t7.py" | cut -d ' ' -f 1)"
+          test "$actual" = "$SCRIPT_SHA256"
+
+      - name: Create a venv outside both checkouts and install the pinned dependencies and the research source
+        run: |
+          python -m venv "$T/venv"
+          if [ "$RUNNER_OS" = "Windows" ]; then PY="$T/venv/Scripts/python.exe"; else PY="$T/venv/bin/python"; fi
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          "$PY" -m pip install -r research/requirements-dev.txt
+          "$PY" -m pip install -e research --no-deps
+
+      - name: Diagnostic, once (SYNTHETIC / NOT_EVIDENCE)
+        id: diag
+        continue-on-error: true
+        run: |
+          set +e
+          cd "$WORK"
+          "$PY" -B -P "$WORK/diag_v03_t7.py" "$OUT/result-$RUNNER_OS.json" > "$OUT/diag-stdout-$RUNNER_OS.txt" 2>&1
+          rc=$?
+          echo "diag_exit=$rc" >> "$OUT/record-$RUNNER_OS.txt"
+          cat "$OUT/diag-stdout-$RUNNER_OS.txt"
+          exit $rc
+
+      - name: GOLDEN test node alone, once
+        id: t7
+        continue-on-error: true
+        working-directory: research
+        run: |
+          set +e
+          "$PY" -B -P -m pytest -p no:cacheprovider -rfE "$TEST_NODE" > "$OUT/pytest-t7-$RUNNER_OS.log" 2>&1
+          rc=$?
+          echo "pytest_exit=$rc" >> "$OUT/record-$RUNNER_OS.txt"
+          cat "$OUT/pytest-t7-$RUNNER_OS.log"
+          exit $rc
+
+      - name: Record identities and outcomes
+        if: always()
+        run: |
+          set +e
+          cd "$WORK"
+          {
+            echo "label=SYNTHETIC / NOT_EVIDENCE"
+            echo "runner_os=$RUNNER_OS"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "diag_commit=$GITHUB_SHA"
+            echo "research_commit=$(git -C "$GITHUB_WORKSPACE/research" rev-parse HEAD)"
+            echo "script_blob=$(git -C "$GITHUB_WORKSPACE/diag" rev-parse "HEAD:$SCRIPT_PATH")"
+            echo "script_sha256_used=$(sha256sum < "$WORK/diag_v03_t7.py" | cut -d ' ' -f 1)"
+            echo "python=$("$PY" -B -c 'import sys; print(sys.version)')"
+            echo "econ_screen_import=$("$PY" -B -P -c 'import moneylab.backtest.econ_screen as m; print(m.__file__)')"
+            echo "diag_outcome=${{ steps.diag.outcome }}"
+            echo "t7_outcome=${{ steps.t7.outcome }}"
+            echo "L4_line=$(grep '^L4_T7 ' "$OUT/diag-stdout-$RUNNER_OS.txt" || echo missing)"
+          } >> "$OUT/record-$RUNNER_OS.txt"
+          cat "$OUT/record-$RUNNER_OS.txt"
+
+      - name: Upload the result JSON, the test log and the record only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diag-v03-t7-${{ runner.os }}
+          path: |
+            ${{ env.OUT }}/result-${{ runner.os }}.json
+            ${{ env.OUT }}/diag-stdout-${{ runner.os }}.txt
+            ${{ env.OUT }}/pytest-t7-${{ runner.os }}.log
+            ${{ env.OUT }}/record-${{ runner.os }}.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      # continue-on-error above only lets the other steps run; this step keeps every failure, every MISMATCH and
+      # every missing file visible as a failed job.
+      - name: Keep failures, mismatches and missing files visible
+        if: always()
+        run: |
+          fail=0
+          for f in "result-$RUNNER_OS.json" "diag-stdout-$RUNNER_OS.txt" "pytest-t7-$RUNNER_OS.log" "record-$RUNNER_OS.txt"; do
+            if [ ! -s "$OUT/$f" ]; then echo "missing: $f"; fail=1; fi
+          done
+          if [ "${{ steps.diag.outcome }}" != "success" ]; then echo "diag outcome: ${{ steps.diag.outcome }}"; fail=1; fi
+          if [ "${{ steps.t7.outcome }}" != "success" ]; then echo "t7 outcome: ${{ steps.t7.outcome }}"; fail=1; fi
+          if ! grep -q '^L4_T7 [0-9a-f]\{64\} MATCH ' "$OUT/diag-stdout-$RUNNER_OS.txt"; then echo "L4_T7 not MATCH"; fail=1; fi
+          exit $fail
