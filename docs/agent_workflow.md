@@ -79,9 +79,79 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 
 - `protected-path` 경로 텍스트에 계약 파일, 사전등록 패턴(v05 초안 포함), `tests/test_agent_guard.py`, `tests/test_skills.py`,
   `tests/test_repo_hygiene.py`, `docs/agent_workflow.md`, `.claude/skills`를 포함한다. 변경 동사나 그 경로로의 redirect가 함께 있으면
-  deny다. `cat`, `grep`, `sha256sum`, `git show`, `git diff`, `git add -- <경로>`, pytest 실행은 pass다.
+  deny다. 읽기 명령과 pytest 실행도 기존 deny·ask 규칙과 아래 읽기 경로 예외에 따라 판정한다.
+  git add에는 경로 인자 완화 예외를 적용하지 않고 BASE 판정과 규칙명을 유지한다.
 - `git commit --amend`는 `git` deny다. `git checkout <ref> -- <경로>`, `git worktree remove|move|prune`, `git branch -f`,
-  `git update-ref`, `git symbolic-ref`는 `git-history` ask다. ask 승인은 Work Order의 금지를 해제하지 않는다.
+  `git update-ref`, `git symbolic-ref`는 BASE에서 `git-history` ask다. 단일 Bash checkout·restore의 보호 경로 피연산자는 아래 G4에 따라 protected-path deny가 된다. ask 승인은 Work Order의 금지를 해제하지 않는다.
+
+GUARD-COMMAND-03의 Bash 경로 인자 예외 (GUARD-COMMAND-07 G1–G4 반영, `check_command`):
+
+기존 전체 문자열 판정(`protected-path`의 변경 동사·redirect 검사, `locked`, deny·ask 규칙)은 그대로 먼저 낸다. 이 판정을 BASE
+판정이라 부른다. BASE 판정과 달라지는 경우는 아래 두 가지뿐이다.
+
+| 변경 | 조건 |
+|---|---|
+| 완화: BASE `protected-path` deny → pass | 아래 예외 허용 형식이고 G1–G3을 모두 만족하며, 제외한 뒤 다시 낸 판정이 pass일 때 |
+| 강화: BASE pass·ask → `protected-path` deny | G4: 변경 명령의 피연산자 단어가 단어 단위 보호 경로이고, BASE 판정이 deny가 아닐 때 |
+
+deny→ask, ask→pass, 그 밖의 완화·강화는 없다. G4 강화에서는 BASE가 이미 deny이면 그 판정과 규칙명을 그대로 낸다. 위 표의 G1–G3 완화는 별도로 적용한다.
+
+| 예외 허용 형식 (단일 명령) | 변경 동사 오탐 검사에서만 제외하는 인자 |
+|---|---|
+| sha256sum [--] FILE | FILE 하나 |
+| wc -c [--] FILE | FILE 하나 |
+| cmp [--] FILE1 FILE2 | 두 FILE |
+| git [-C DIR] status | DIR |
+| git [-C DIR] diff/log -- PATH | DIR, PATH 하나 |
+| git [-C DIR] show REV:PATH / cat-file -p REV:PATH | DIR, PATH 부분 (REV는 계속 검사) |
+| git [-C DIR] ls-tree REV -- PATH | DIR, PATH 하나 |
+
+- G1 실행 파일 이름: 첫 단어의 따옴표를 처리한 결과가 정확히 소문자 이름일 때만 인정한다. 예외 허용 형식은 `sha256sum`,
+  `wc`, `cmp`, `git`, G4 변경 명령은 `rm`, `rmdir`, `unlink`, `mv`, `cp`, `ln`, `tee`, `touch`, `truncate`, `shred`, `chmod`,
+  `chown`, `dd`, `sed`, `perl`, `git`이다. 디렉터리 접두·`.exe` 접미를 떼거나 대소문자를 바꾸지 않는다. `"sha256sum"`은
+  인정하고, `SHA256SUM`, `sha256sum.exe`, `/usr/bin/sha256sum`, `GIT`, `git.exe`, `/usr/bin/rm`, `RM`, `rm.exe`는 인정하지
+  않는다. 인정하지 않은 이름은 완화도 강화도 하지 않고 BASE 판정을 낸다.
+- G2 따옴표 없는 확장: 완화는 원문(따옴표 안 포함)에 역슬래시, 역따옴표, `; & | < > ( ) $ * ? [ ] { }`, CR, LF가 없고, 따옴표 밖에
+  `~`, `!`, `#`이 하나도 없을 때만 적용한다. 따옴표 안의 `~ ! #`은 문자로 본다. 예: `sha256sum ~/docs/tasks/T-DD/WORK_ORDER.md`,
+  `sha256sum "<경로>" #note`, `cmp "<경로>" a!b`는 BASE 판정이다.
+- G3 `--` 뒤 파일명: sha256sum·wc -c·cmp는 `--`가 있으면 그 뒤 비어 있지 않은 단어를 `-`로 시작해도 파일명으로 보고,
+  `--`가 없으면 `-`로 시작하는 피연산자가 있을 때 완화하지 않는다. `:`로 시작하는 단어는 파일명이다. git diff·log·ls-tree의
+  `--` 뒤 PATH는 `-`로 시작해도 경로이고, `:`로 시작하면 pathspec magic이므로 완화하지 않는다. show·cat-file의 REV:PATH는
+  REV가 비어 있지 않고 `-`로 시작하지 않으며, PATH 부분이 비어 있지 않고 `:`로 시작하지 않아야 한다. 빈 단어는 완화하지 않는다.
+- G4 단어 단위 보호 판정: 따옴표를 제거한 단어 하나 안에서 공백이 든 task ID나 ERRATA 파일명까지 보호 경로로 인식한다.
+  이 판정은 변경 명령의 피연산자 위치에만 쓴다. G1 변경 명령(git 제외)은 프로그램 다음의 모든 단어이고(`dd`의 `of=`·`if=` 값,
+  `sed`·`perl` 스크립트 인자처럼 옵션이 섞인 단어 포함), `git [-C DIR] rm|mv|checkout|restore`는 하위 명령 다음의 모든 단어다.
+  문장처럼 보이는지는 따지지 않고 명령과 인자 위치로만 정한다. 예: `printf '%s' '<보호 경로 문장>'`, `echo`, 알 수 없는 명령은
+  BASE 판정(pass)이고, 같은 인자를 `rm`·`cp`의 피연산자로 쓰면 `protected-path` deny다. 예외 허용 형식에는 G4를 쓰지 않는다.
+  G4 강화에서는 따옴표 밖 `~ ! #`이 강화를 막지 않는다.
+- POSIX 토큰 인용을 제거하되 대소문자를 보존하여 -C DIR과 설정 옵션 -c key=value를 구분한다. 경로 속 -c 문자열은
+  옵션이 아니다(보호 패턴에 실제로 맞는 경로 기준).
+- git add는 모든 형식에서 경로 인자 완화 대상이 아니며 BASE의 PASS·ASK·DENY와 규칙명을 그대로 유지한다.
+  파일 존재 여부·index 구성·MSYS 경로 해석으로 stage 예외를 부여하지 않는다. BASE의 PASS도 파일 변경 권한이나
+  사용자 승인·실제 도구 권한을 대신하지 않는다.
+
+미지원 처리:
+
+- 위 표 이외 형식, 추가 옵션, Git 설정 -c·--config-env·--git-dir·--work-tree, 붙임형 -Cdir·-ck=v, glob·pathspec magic·
+  다중 stage·디렉터리 stage는 완화 예외가 아니다. G4 강화는 별도로 적용하며, 그 밖에는 BASE 판정을 유지한다.
+  G1에서 인정한 변경 명령 이름으로 시작하는 단일 Bash 명령(아래 복합 구문이 아닌 것)에서, BASE 판정이 deny가 아니고
+  G4 피연산자가 보호 경로일 때만 protected-path deny로 강화한다. G4 강화에서는 BASE가 이미 deny이면 원래 판정과
+  규칙명을 유지한다. G4 피연산자는 G1 변경 명령(git 제외)이면 프로그램 다음 모든 단어, `git [-C DIR] rm|mv|checkout|restore`이면 하위 명령 다음
+  모든 단어다. 예: `git checkout main -- "<공백 포함 보호 경로>"`는 deny다. Git 설정 -c 등 다른 전역 옵션이 하위 명령
+  앞에 있으면 G4 형식이 아니므로 BASE 판정을 낸다.
+- 파이프·redirect·연결 명령·치환·역슬래시·줄바꿈 등 복합 Bash 구문, PowerShell, G1에서 인정하지 않은 실행 파일 표기는
+  완화도 G4 강화도 하지 않고 BASE 판정을 낸다.
+
+한계:
+
+- 판정 시점 검사다. 판정과 실행 사이의 경합(파일 교체 등)은 막지 않는다.
+- 출력 옵션에는 예외를 적용하지 않고 BASE 판정을 유지한다. DD 같은 동사 오탐 문자열이 없는 경로의 git diff --output=...까지
+  차단한다고 보장하지 않는다.
+- 복합 구문·PowerShell·인정하지 않은 실행 파일 표기 안의 공백 경로 변경(예: `rm "<공백 task ID 경로>"; ls`,
+  PowerShell `Remove-Item`, `/usr/bin/rm`)은 BASE 판정(pass일 수 있음)이 그대로 나온다. 이는 BASE의 기존 한계이며 G4가
+  고치지 않는다.
+- 이 guard는 텍스트 판정 계층이며 완전한 셸 보안 경계가 아니다.
+- 새 worktree의 구현 검증이며, 기존 Claude 세션의 활성 hook이나 settings에 자동 배포하지 않는다.
 
 제한 읽기 CLI `moneylab.controlled_read` (AUTO-08-CONTROLLED-READ D3, D13, ERRATA-001 E3·E5·E6):
 
@@ -295,3 +365,10 @@ Windows나 Git Bash가 필요한 일부 guard 테스트는 러너 환경에 따�
 이번 단계에서 구현하지 않는다: 무인 실행 루프, 작업 큐, 스케줄러(`schtasks`, 클라우드 routine), headless 실행의 비용 한도,
 실행 로그 hook, recorder 중복 실행 lock, 실거래·지갑·주문 기능. 무인화 전에는 headless 모드에서 ask 판정이 어떻게
 처리되는지 실측해야 한다. 실거래는 `CLAUDE.md` 절대 규칙 1과 `docs/live_execution_design.md`를 따른다.
+
+GUARD-BOUNDARY-FIX-01 보완: Bash 단어 경계의 공백은 ASCII space·tab이다. NBSP 등 Unicode 공백과 수직 tab·form feed는 단어 내부 문자이므로 그 뒤의 #를 주석 시작으로 보지 않는다. git -C DIR의 DIR은 비어 있으면 예외 대상이 아니며, -·: 시작 이름도 디렉터리 인자로 처리한다. FILE·PATH의 옵션/pathspec 제한과 구분한다.
+
+G4-EMPTY-C-01 보완: Git은 빈 `-C ""`를 현재 디렉터리로 처리한다. 그래서 빈 DIR은 읽기 완화의 예외 대상이 아니지만, G4
+강화에서는 빈 DIR이어도 `git -C "" rm|mv|checkout|restore`의 하위 명령 다음 피연산자를 검사한다. BASE 판정이 deny가
+아니고 그 피연산자가 보호 경로일 때만 protected-path deny로 강화한다. G4 강화에서는 BASE가 이미 deny이면 원래 판정과
+규칙명을 유지한다. BASE 정규화는 `git -c <단어>`를 설정 옵션으로 접으므로 빈 -C 뒤의 하위 명령 이름을 보지 못한다.

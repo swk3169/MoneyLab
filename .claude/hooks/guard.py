@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -456,7 +457,105 @@ def _untracked_scripts(c: str, root: Path, cwd: str | None) -> list[str]:
     return out
 
 
-def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
+def _simple_bash_words(raw: str, bash: bool, allow_markers: bool = False) -> list[str] | None:
+    """Recognize only one plain Bash command, retaining case and quote context."""
+    forbidden = set(";&|<>()$*?[]{}") | {chr(92), chr(96), chr(13), chr(10)}
+    if not bash or chr(13) in raw or chr(10) in raw:
+        return None
+    quote = ""
+    word_start = True
+    for index, ch in enumerate(raw):
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            word_start = False
+        elif ch in " \t":  # Bash blanks; Unicode whitespace remains inside the word.
+            word_start = True
+        elif ch in "~!#":
+            if not allow_markers:
+                return None
+            if ch == "#" and word_start:
+                raw = raw[:index]
+                break
+            word_start = False
+        else:
+            word_start = False
+    if quote or any(ch in forbidden for ch in raw):
+        return None
+    try:
+        return shlex.split(raw, comments=False, posix=True) or None
+    except ValueError:
+        return None
+
+
+def _protected_word(word: str) -> bool:
+    """A word retains spaces inside a pathname, unlike the legacy whole-command regex."""
+    path = plain_text(word)
+    return bool(re.search(PROTECTED, path)
+                or re.search(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)", path))
+
+
+def _literal_path(word: str, *, allow_dash: bool = False, allow_colon: bool = False) -> bool:
+    return bool(word) and (allow_dash or not word.startswith("-")) and (allow_colon or not word.startswith(":"))
+
+
+def _path_operation_text(words: list[str], root: Path, cwd: str | None) -> str | None:
+    """Exclude only the contract's supported path positions, retaining other words."""
+    replacements: dict[int, str] = {}
+    program = words[0]
+    if program in ("sha256sum", "wc", "cmp"):
+        start = 1
+        if program == "wc":
+            if len(words) < 2 or words[1] != "-c":
+                return None
+            start = 2
+        has_separator = len(words) > start and words[start] == "--"
+        if has_separator:
+            start += 1
+        count = 2 if program == "cmp" else 1
+        if len(words) != start + count or not all(
+                _literal_path(word, allow_dash=has_separator, allow_colon=True) for word in words[start:]):
+            return None
+        replacements.update((index, "") for index in range(start, len(words)))
+    elif program == "git":
+        index = 1
+        if len(words) > 2 and words[1] == "-C":
+            if not words[2]:  # -C consumes a directory argument, not an option or pathspec.
+                return None
+            replacements[2] = ""
+            index = 3
+        if index >= len(words):
+            return None
+        command, args = words[index], words[index + 1:]
+        if command == "status" and not args:
+            pass
+        elif command in ("diff", "log") and len(args) == 2 and args[0] == "--":
+            operand = args[1]
+            if not _literal_path(operand, allow_dash=True):
+                return None
+            replacements[index + 2] = ""
+        elif ((command == "show" and len(args) == 1)
+              or (command == "cat-file" and len(args) == 2 and args[0] == "-p")):
+            object_index = len(words) - 1
+            revision, separator, path = words[object_index].partition(":")
+            if not separator or not revision or revision.startswith("-") or not _literal_path(path, allow_dash=True):
+                return None
+            replacements[object_index] = revision + ":"
+        elif command == "ls-tree" and len(args) == 3 and args[1] == "--":
+            if not args[0] or args[0].startswith("-") or not _literal_path(args[2], allow_dash=True):
+                return None
+            replacements[index + 3] = ""
+        else:
+            return None
+    else:
+        return None
+    return plain_text(" ".join(replacements.get(index, word) for index, word in enumerate(words)))
+
+
+def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True, path_operation: str | None = None) -> Decision:
     raw = cmd
     split = gh_published_body(cmd) if bash else None  # heredocs are bash syntax
     if split is not None:
@@ -480,7 +579,7 @@ def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-        if re.search(MUTATE, c) or re.search(r">>?\s*\S*" + PROTECTED, c):
+        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
@@ -493,6 +592,41 @@ def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if untracked:
         return Decision(ASK, "untracked-script", f"runs a script git does not track: {', '.join(untracked)}")
     return _moneylab(c)
+
+
+def _protected_mutation_operand(words: list[str]) -> bool:
+    """G4: examine operands of the listed mutators, never arbitrary command prose."""
+    program = words[0]
+    if program == "git":
+        index = 1
+        if len(words) > 2 and words[1] == "-C":
+            index = 3
+        if index >= len(words) or words[index] not in ("rm", "mv", "checkout", "restore"):
+            return False
+        operands = words[index + 1:]
+    elif program in ("rm", "rmdir", "unlink", "mv", "cp", "ln", "tee", "touch",
+                     "truncate", "shred", "chmod", "chown", "dd", "sed", "perl"):
+        operands = words[1:]
+    else:
+        return False
+    return any(_protected_word(word) for word in operands)
+
+
+def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
+    original = _base_command(cmd, root, cwd, bash)
+    if original.action != DENY:
+        mutation_words = _simple_bash_words(cmd, bash, allow_markers=True)
+        if mutation_words is not None and _protected_mutation_operand(mutation_words):
+            return Decision(DENY, "protected-path", "command would change a protected path")
+        return original
+    if original.rule != "protected-path":
+        return original
+    words = _simple_bash_words(cmd, bash)
+    operation = _path_operation_text(words, root, cwd) if words is not None else None
+    if operation is None:
+        return original
+    candidate = _base_command(cmd, root, cwd, bash, path_operation=operation)
+    return candidate if candidate.action == PASS else original
 
 
 # ----------------------------------------------------------------------------------------- entry
@@ -518,12 +652,13 @@ def decide(payload: dict, root: Path = ROOT) -> Decision:
     return Decision(PASS)
 
 
-def main(stdin=None, stdout=None, stderr=None) -> int:
+def main(stdin=None, stdout=None, stderr=None, root: Path | None = None) -> int:
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     try:
         raw = stdin.buffer.read() if hasattr(stdin, "buffer") else stdin.read()
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
-        d = decide(json.loads(text))
+        payload = json.loads(text)
+        d = decide(payload) if root is None else decide(payload, root)
     except Exception as exc:  # fail closed
         stderr.write(f"MoneyLab guard error ({type(exc).__name__}); call blocked\n")
         return 2
