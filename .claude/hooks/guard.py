@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -456,7 +457,105 @@ def _untracked_scripts(c: str, root: Path, cwd: str | None) -> list[str]:
     return out
 
 
-def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
+def _simple_bash_words(raw: str, bash: bool, allow_markers: bool = False) -> list[str] | None:
+    """Recognize only one plain Bash command, retaining case and quote context."""
+    forbidden = set(";&|<>()$*?[]{}") | {chr(92), chr(96), chr(13), chr(10)}
+    if not bash or chr(13) in raw or chr(10) in raw:
+        return None
+    quote = ""
+    word_start = True
+    for index, ch in enumerate(raw):
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            word_start = False
+        elif ch in " \t":  # Bash blanks; Unicode whitespace remains inside the word.
+            word_start = True
+        elif ch in "~!#":
+            if not allow_markers:
+                return None
+            if ch == "#" and word_start:
+                raw = raw[:index]
+                break
+            word_start = False
+        else:
+            word_start = False
+    if quote or any(ch in forbidden for ch in raw):
+        return None
+    try:
+        return shlex.split(raw, comments=False, posix=True) or None
+    except ValueError:
+        return None
+
+
+def _protected_word(word: str) -> bool:
+    """A word retains spaces inside a pathname, unlike the legacy whole-command regex."""
+    path = plain_text(word)
+    return bool(re.search(PROTECTED, path)
+                or re.search(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)", path))
+
+
+def _literal_path(word: str, *, allow_dash: bool = False, allow_colon: bool = False) -> bool:
+    return bool(word) and (allow_dash or not word.startswith("-")) and (allow_colon or not word.startswith(":"))
+
+
+def _path_operation_text(words: list[str], root: Path, cwd: str | None) -> str | None:
+    """Exclude only the contract's supported path positions, retaining other words."""
+    replacements: dict[int, str] = {}
+    program = words[0]
+    if program in ("sha256sum", "wc", "cmp"):
+        start = 1
+        if program == "wc":
+            if len(words) < 2 or words[1] != "-c":
+                return None
+            start = 2
+        has_separator = len(words) > start and words[start] == "--"
+        if has_separator:
+            start += 1
+        count = 2 if program == "cmp" else 1
+        if len(words) != start + count or not all(
+                _literal_path(word, allow_dash=has_separator, allow_colon=True) for word in words[start:]):
+            return None
+        replacements.update((index, "") for index in range(start, len(words)))
+    elif program == "git":
+        index = 1
+        if len(words) > 2 and words[1] == "-C":
+            if not words[2]:  # -C consumes a directory argument, not an option or pathspec.
+                return None
+            replacements[2] = ""
+            index = 3
+        if index >= len(words):
+            return None
+        command, args = words[index], words[index + 1:]
+        if command == "status" and not args:
+            pass
+        elif command in ("diff", "log") and len(args) == 2 and args[0] == "--":
+            operand = args[1]
+            if not _literal_path(operand, allow_dash=True):
+                return None
+            replacements[index + 2] = ""
+        elif ((command == "show" and len(args) == 1)
+              or (command == "cat-file" and len(args) == 2 and args[0] == "-p")):
+            object_index = len(words) - 1
+            revision, separator, path = words[object_index].partition(":")
+            if not separator or not revision or revision.startswith("-") or not _literal_path(path, allow_dash=True):
+                return None
+            replacements[object_index] = revision + ":"
+        elif command == "ls-tree" and len(args) == 3 and args[1] == "--":
+            if not args[0] or args[0].startswith("-") or not _literal_path(args[2], allow_dash=True):
+                return None
+            replacements[index + 3] = ""
+        else:
+            return None
+    else:
+        return None
+    return plain_text(" ".join(replacements.get(index, word) for index, word in enumerate(words)))
+
+
+def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True, path_operation: str | None = None) -> Decision:
     raw = cmd
     split = gh_published_body(cmd) if bash else None  # heredocs are bash syntax
     if split is not None:
@@ -480,7 +579,7 @@ def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-        if re.search(MUTATE, c) or re.search(r">>?\s*\S*" + PROTECTED, c):
+        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
@@ -493,6 +592,198 @@ def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if untracked:
         return Decision(ASK, "untracked-script", f"runs a script git does not track: {', '.join(untracked)}")
     return _moneylab(c)
+
+
+def _protected_mutation_operand(words: list[str]) -> bool:
+    """G4: examine operands of the listed mutators, never arbitrary command prose."""
+    program = words[0]
+    if program == "git":
+        index = 1
+        if len(words) > 2 and words[1] == "-C":
+            index = 3
+        if index >= len(words) or words[index] not in ("rm", "mv", "checkout", "restore"):
+            return False
+        operands = words[index + 1:]
+    elif program in ("rm", "rmdir", "unlink", "mv", "cp", "ln", "tee", "touch",
+                     "truncate", "shred", "chmod", "chown", "dd", "sed", "perl"):
+        operands = words[1:]
+    else:
+        return False
+    return any(_protected_word(word) for word in operands)
+
+
+def _check_path_token(word: str) -> bool:
+    """N1 PATH: literal ASCII path, without a parent component or extra colon."""
+    return bool(re.fullmatch(r"(?:[A-Za-z]:/[A-Za-z0-9._/-]+|[A-Za-z0-9_.][A-Za-z0-9._/-]*)", word)
+                and ".." not in word.split("/"))
+
+
+def _check_python_token(word: str) -> bool:
+    return word == "python" or bool(
+        re.match(r"[A-Za-z]:/", word) and _check_path_token(word)
+        and word.lower().endswith("/python.exe"))
+
+
+def _check_node_token(word: str) -> bool:
+    path, *selectors = word.split("::")
+    return (_check_path_token(path) and path.endswith(".py")
+            and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", selector) for selector in selectors))
+
+
+def _check_command_operation(raw: str, bash: bool) -> str | None:
+    """N1: mask only path positions in the Work Order's closed check grammar."""
+    forbidden = set("'\"\\$`;|<>()*?[]{}~!#\r\n")
+    if not bash or any(ch in forbidden for ch in raw):
+        return None
+    words = re.split(r"[ \t]+", raw.strip(" \t"))
+    if not words or words.count("&&") > 1 or any("&" in word and word != "&&" for word in words):
+        return None
+    replacements: dict[int, str] = {}
+    index = 0
+    if "&&" in words:
+        if (words.index("&&") != 2 or words[0] != "cd"
+                or not _check_path_token(words[1]) or _protected_word(words[1])):
+            return None
+        replacements[1] = ""
+        index = 3
+    env_names: set[str] = set()
+    while index < len(words) and "=" in words[index]:
+        name, value = words[index].split("=", 1)
+        if name in env_names:
+            return None
+        if name == "COLUMNS":
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+                return None
+        elif name == "PYTHONDONTWRITEBYTECODE":
+            if value != "1":
+                return None
+        elif name in ("PYTHONPATH", "MYPYPATH"):
+            if not _check_path_token(value) or _protected_word(value):
+                return None
+            replacements[index] = name + "="
+        else:
+            return None
+        env_names.add(name)
+        index += 1
+    if index >= len(words):
+        return None
+    if words[index] == "git":
+        if env_names:
+            return None
+        index += 1
+        if index < len(words) and words[index] == "-C":
+            if index + 1 >= len(words) or not _check_path_token(words[index + 1]):
+                return None
+            replacements[index + 1] = ""
+            index += 2
+        if (words[index:index + 2] != ["hash-object", "--no-filters"]
+                or len(words) != index + 3 or not _check_path_token(words[index + 2])):
+            return None
+        replacements[index + 2] = ""
+    else:
+        if not _check_python_token(words[index]):
+            return None
+        index += 1
+        # ruff has no interpreter flags in this grammar.
+        if words[index:index + 4] == ["-m", "ruff", "check", "--no-cache"]:
+            index += 4
+            if index >= len(words) or not all(_check_node_token(w) and "::" not in w for w in words[index:]):
+                return None
+            replacements.update((pos, "") for pos in range(index, len(words)))
+        else:
+            for flag in ("-P", "-B"):
+                if index < len(words) and words[index] == flag:
+                    index += 1
+            if words[index:index + 2] != ["-m", "pytest"]:
+                return None
+            index += 2
+            options: set[str] = set()
+            while index < len(words) and words[index].startswith("-"):
+                option = words[index]
+                key = "--basetemp" if option.startswith("--basetemp=") else option
+                if key in options:
+                    return None
+                options.add(key)
+                if option == "-p":
+                    if words[index + 1:index + 2] != ["no:cacheprovider"]:
+                        return None
+                    index += 2
+                elif option in ("-q", "-rA"):
+                    index += 1
+                elif key == "--basetemp":
+                    path = option[len("--basetemp="):]
+                    if not _check_path_token(path) or _protected_word(path):
+                        return None
+                    replacements[index] = "--basetemp="
+                    index += 1
+                else:
+                    return None
+            for pos in range(index, len(words)):
+                if not _check_node_token(words[pos]):
+                    return None
+                _path, *selectors = words[pos].split("::")
+                replacements[pos] = "".join("::" + selector for selector in selectors)
+    return plain_text(" ".join(replacements.get(pos, word) for pos, word in enumerate(words)))
+
+
+def _compound_protected_mutation(raw: str, bash: bool) -> bool:
+    """N2: apply existing G4 only after every compound segment parses."""
+    if not bash:
+        return False
+    segments: list[str] = []
+    quote, start, index = "", 0, 0
+    while index < len(raw):
+        ch = raw[index]
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch in "|<>()$`\\\r\n":
+            return False
+        elif ch == ";" or raw[index:index + 2] == "&&":
+            segments.append(raw[start:index])
+            index += 1 if ch == ";" else 2
+            start = index
+            continue
+        elif ch == "&":
+            return False
+        index += 1
+    if quote:
+        return False
+    segments.append(raw[start:])
+    parsed = [_simple_bash_words(segment, bash, allow_markers=True) for segment in segments]
+    if any(words is None for words in parsed):
+        return False
+    return any(_protected_mutation_operand(words) for words in parsed if words is not None)
+
+
+def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
+    original = _base_command(cmd, root, cwd, bash)
+    if original.action != DENY:
+        mutation_words = _simple_bash_words(cmd, bash, allow_markers=True)
+        if mutation_words is not None and _protected_mutation_operand(mutation_words):
+            return Decision(DENY, "protected-path", "command would change a protected path")
+        if mutation_words is None and _compound_protected_mutation(cmd, bash):
+            return Decision(DENY, "protected-path", "command would change a protected path")
+        return original
+    if original.rule != "protected-path":
+        return original
+    words = _simple_bash_words(cmd, bash)
+    operation = _path_operation_text(words, root, cwd) if words is not None else None
+    if operation is not None:
+        candidate = _base_command(cmd, root, cwd, bash, path_operation=operation)
+        if candidate.action == PASS:
+            return candidate
+    operation = _check_command_operation(cmd, bash)
+    if operation is None:
+        return original
+    candidate = _base_command(cmd, root, cwd, bash, path_operation=operation)
+    if candidate.action != PASS:
+        return original
+    if _compound_protected_mutation(cmd, bash):
+        return Decision(DENY, "protected-path", "command would change a protected path")
+    return candidate
 
 
 # ----------------------------------------------------------------------------------------- entry
@@ -518,12 +809,13 @@ def decide(payload: dict, root: Path = ROOT) -> Decision:
     return Decision(PASS)
 
 
-def main(stdin=None, stdout=None, stderr=None) -> int:
+def main(stdin=None, stdout=None, stderr=None, root: Path | None = None) -> int:
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     try:
         raw = stdin.buffer.read() if hasattr(stdin, "buffer") else stdin.read()
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
-        d = decide(json.loads(text))
+        payload = json.loads(text)
+        d = decide(payload) if root is None else decide(payload, root)
     except Exception as exc:  # fail closed
         stderr.write(f"MoneyLab guard error ({type(exc).__name__}); call blocked\n")
         return 2
