@@ -351,6 +351,7 @@ SCRIPT_RUN = (r"(^|[\s;&|(])(python[\d.]*|py|bash|sh|node|pwsh|powershell)\s+((-
               r"|(^|[;&|(]\s*)(&\s*)?(?P<direct>[^\s;&|()]+\.(ps1|sh|bat|cmd))(?=[\s;&|)]|$)")
 
 ASK_RULES: list[tuple[str, str]] = [
+    ("basetemp", r"(?<!\S)--basetemp(?==|\s|$)"),
     ("git-commit", r"\bgit\s+commit\b"),
     ("git-push", r"\bgit\s+push\b"),
     ("git-history", r"\bgit\s+(merge|rebase|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash)\b"
@@ -498,6 +499,53 @@ def _protected_word(word: str) -> bool:
                 or re.search(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)", path))
 
 
+def _allowed_basetemp(value: str) -> bool:
+    """R1: allow only children of the dedicated temporary root."""
+    if any(ch in value for ch in "'\"$`*?[]{}"):
+        return False
+    path = plain_text(value)
+    prefix = "c:/mltmp/pytest-bt/"
+    if not path.startswith(prefix):
+        return False
+    tail = path[len(prefix):]
+    if tail.endswith("/"):
+        tail = tail[:-1]
+    parts = tail.split("/")
+    return (all(re.fullmatch(r"[a-z0-9._-]+", part) for part in parts)
+            and not any(part in (".", "..", ".claude", ".git", ".venv") for part in parts)
+            and not _protected_word(path))
+
+
+def _basetemp_values(normalized: str) -> list[str]:
+    """ERRATA-001 R3(a): the immediate value after each normalized option."""
+    values = []
+    for option in re.finditer(r"(?<!\S)--basetemp(?==|\s|$)", normalized):
+        rest = normalized[option.end():]
+        rest = rest[1:] if rest.startswith("=") else rest.lstrip()
+        values.append(re.match(r"[^\s;&|]*", rest).group())
+    return values
+
+
+def _basetemp_needs_approval(raw: str, normalized: str) -> bool:
+    """R3(b): preserve raw quoting and treat uncertain values as ASK."""
+    normalized_values = _basetemp_values(normalized)
+    if not normalized_values:
+        return False
+    options = list(re.finditer(r"(?<![\w-])--basetemp(?==|\s|$)", raw, re.I))
+    if len(options) != len(normalized_values):
+        return True
+    for option in options:
+        rest = raw[option.end():]
+        rest = rest[1:] if rest.startswith("=") else rest.lstrip(" \t")
+        match = re.match(r"[^\s;&|]+", rest)
+        if match is None:
+            return True
+        value = match.group()
+        if value.endswith("\\") or not _allowed_basetemp(value):
+            return True
+    return False
+
+
 def _literal_path(word: str, *, allow_dash: bool = False, allow_colon: bool = False) -> bool:
     return bool(word) and (allow_dash or not word.startswith("-")) and (allow_colon or not word.startswith(":"))
 
@@ -574,6 +622,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     controlled = _controlled_read(raw, c, bash)
     if controlled is not None:
         return controlled
+    if any(_protected_word(value) for value in _basetemp_values(c)):
+        return Decision(DENY, "protected-path", "basetemp would replace a protected path")
     if re.search(PROTECTED, c):
         # locked/: hashing or listing is allowed, any other access is not
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
@@ -585,6 +635,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     for rule, pattern in ASK_RULES:
         if re.search(pattern, c):
+            if rule == "basetemp" and not _basetemp_needs_approval(raw, c):
+                continue
             return Decision(ASK, rule, f"guard rule '{rule}' needs user approval")
     if re.search(INLINE_CODE, c) and re.search(INLINE_EFFECT, c):
         return Decision(ASK, "inline-code", "inline code that can change files or run other code")
@@ -657,10 +709,6 @@ def _check_command_operation(raw: str, bash: bool) -> str | None:
         elif name == "PYTHONDONTWRITEBYTECODE":
             if value != "1":
                 return None
-        elif name in ("PYTHONPATH", "MYPYPATH"):
-            if not _check_path_token(value) or _protected_word(value):
-                return None
-            replacements[index] = name + "="
         else:
             return None
         env_names.add(name)
@@ -712,7 +760,7 @@ def _check_command_operation(raw: str, bash: bool) -> str | None:
                     index += 1
                 elif key == "--basetemp":
                     path = option[len("--basetemp="):]
-                    if not _check_path_token(path) or _protected_word(path):
+                    if not _allowed_basetemp(path):
                         return None
                     replacements[index] = "--basetemp="
                     index += 1
@@ -752,6 +800,8 @@ def _compound_protected_mutation(raw: str, bash: bool) -> bool:
     if quote:
         return False
     segments.append(raw[start:])
+    if len(segments) > 1 and not segments[-1].strip() and raw.rstrip(" \t").endswith(";"):
+        segments.pop()  # Only the final semicolon gap; internal gaps still fail.
     parsed = [_simple_bash_words(segment, bash, allow_markers=True) for segment in segments]
     if any(words is None for words in parsed):
         return False
