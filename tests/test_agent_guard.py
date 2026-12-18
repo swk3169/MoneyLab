@@ -1260,3 +1260,151 @@ def test_cr_precheck_process_ask_outputs_json():
 def test_cr_precheck_process_deny_exit_code_2():
     r = run_hook(json.dumps({"tool_name": "Bash", "tool_input": {"command": CR_PRECHECK + " extra"}}).encode())
     assert r.returncode == 2 and b"controlled-read-form" in r.stderr and r.stdout == b""
+
+
+# ------------------------------------------------------- GUARD-PATHTOKEN-01 T-A through T-I
+# Expectations below are static Work Order/B1 expectations, not observed test results.
+# Numeric gp_params tags keep command words out of the parametrized node ids.
+
+
+def _pt_rows():
+    p = "<PY> -m pytest tests/test_agent_guard.py"
+    lead = "cd <WT> && "
+    rows = [
+        # T-A: P1-P3, with fixture-based hyphenated dd path components.
+        ("01", lead + "COLUMNS=160 PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 <PY> -P -B -m pytest -p no:cacheprovider --basetemp=<WT>/pytest-pre -q -rA tests/test_agent_guard.py::test_wrapper_passes_real_decisions_through tests/test_agent_guard.py::test_wrapper_turns_failures_into_exit_2 tests/test_agent_guard.py::test_wrapper_blocks_when_the_interpreter_is_missing tests/test_agent_guard.py::test_wrapper_kills_a_hanging_hook_before_the_hook_timeout tests/test_agent_guard.py::test_wrapper_cannot_fix_invalid_json_with_exit_0 tests/test_agent_guard.py::test_wrapper_timing_for_normal_calls tests/test_redaction_and_cli.py::test_cli_scan_fixture_offline", PASSED),
+        ("01", lead + "<PY> -m ruff check --no-cache <WT>/src/moneylab/backtest/explore_1m.py <WT>/src/moneylab/analytics/metrics.py <WT>/tests/test_explore_1m.py <WT>/tests/test_metrics.py <WT>/tests/test_agent_guard.py", PASSED),
+        ("01", "git -C <WT> hash-object --no-filters <WT>/tests/test_agent_guard.py", PASSED),
+        # T-B: optional flags, option ordering, selectors and the three check forms.
+        *[("02", lead + "<PY> " + flags + "-m pytest -rA -q --basetemp=<WT>/tmp -p no:cacheprovider tests/test_agent_guard.py::alpha::beta", PASSED)
+          for flags in ("", "-P ", "-B ", "-P -B ")],
+        ("02", p + "::alpha", PASSED),
+        ("02", "COLUMNS=1 MYPYPATH=<WT>/src PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 " + p, PASSED),
+        ("02", "COLUMNS=9999 " + p, PASSED),
+        ("02", "<PY> -m ruff check --no-cache <WT>/tests/test_agent_guard.py", PASSED),
+        ("02", "git hash-object --no-filters <WT>/tests/test_agent_guard.py", PASSED),
+        ("02", lead + "git hash-object --no-filters <WT>/tests/test_agent_guard.py", PASSED),
+        ("02", "python -m pytest <WT>/tests/test_agent_guard.py", PASSED),
+        # T-C: U1-U15 and additional rejection boundaries keep the original deny.
+        ("03", lead + '<PY> -c "print(1)" <WT>/tests/test_agent_guard.py', PATH_DENY),
+        ("03", lead + "x-dd <WT>/tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m ruff check --fix <WT>/tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m pytest -p xdist tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m pytest -c pytest.ini tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m pytest --junitxml=o.xml tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m pytest --basetemp=<WT>/.claude/hooks tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "COLUMNS=abc " + p, PATH_DENY),
+        ("03", lead + "LD_PRELOAD=x " + p, PATH_DENY),
+        ("03", lead + "cd src && " + p, PATH_DENY),
+        ("03", lead + p + " > o.txt", PATH_DENY),
+        ("03", lead + "dd if=x of=tests/test_agent_guard.py", PATH_DENY),
+        ("03", "git -C <WT> hash-object -w <WT>/tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "sha256sum tests/test_agent_guard.py", PATH_DENY),
+        ("03", "wc -l <WT>/tests/test_agent_guard.py", PATH_DENY),
+        *[("03", lead + "<PY> -m pytest " + tail, PATH_DENY) for tail in (
+            "tests/test_agent_guard.py[x]", "<WT>/../tests/test_agent_guard.py",
+            "<WT>/tests/test_agent_guard.py:bad", "--rootdir=x tests/test_agent_guard.py",
+            "tests/test_agent_guard.py -q", "tests/test_agent_guard.py::rm")],
+        ("03", lead + "COLUMNS=160 COLUMNS=160 " + p, PATH_DENY),
+        ("03", lead + "COLUMNS=0 " + p, PATH_DENY),
+        ("03", lead + "PYTHONPATH=<WT>/.claude/hooks " + p, PATH_DENY),
+        ("03", lead + "PYTHONDONTWRITEBYTECODE=0 " + p, PATH_DENY),
+        ("03", lead + "other.exe -m pytest tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -B -P -m pytest tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + "<PY> -m -P pytest tests/test_agent_guard.py", PATH_DENY),
+        ("03", lead + p + " & echo x", PATH_DENY),
+        ("03", lead + p + " &&", PATH_DENY),
+        ("03", lead + "<PY> -m ruff check --no-cache --config=x tests/test_agent_guard.py", PATH_DENY),
+        ("03", "COLUMNS=160 git -C <WT> hash-object --no-filters <WT>/tests/test_agent_guard.py", PATH_DENY),
+        ("03", "git -C <WT> hash-object --no-filters <WT>/tests/test_agent_guard.py x.py", PATH_DENY),
+        *[("03", lead + p + suffix, PATH_DENY) for suffix in (
+            " # note", " !", " ~", " *", " ?", " {x}", "\n", "\r", "\t$X")],
+        # T-D / T-E: G1-G4 strengthen history asks; U18 stays a known gap.
+        ("04", "cd C:/Repo && git checkout -- tests/test_agent_guard.py", PATH_DENY),
+        ("04", "cd C:/Repo && git restore tests/test_agent_guard.py", PATH_DENY),
+        ("04", "git status; git checkout -- .claude/settings.json", PATH_DENY),
+        ("04", 'cd C:/Repo && git checkout -- "tests/test_agent_guard.py"', PATH_DENY),
+        ("05", "cd C:/Repo && git checkout -- $(echo tests/test_agent_guard.py)", HISTORY_ASK),
+        # T-F: actual mutations remain denied, including obfuscated spellings.
+        *[("06", lead + cmd, PATH_DENY) for cmd in (
+            "dd if=x of=tests/test_agent_guard.py", "/usr/bin/dd if=x of=tests/test_agent_guard.py",
+            "dd.exe if=x of=tests/test_agent_guard.py", "d''d if=x of=tests/test_agent_guard.py",
+            "`echo dd` if=x of=tests/test_agent_guard.py", "$(echo dd) if=x of=tests/test_agent_guard.py",
+            "cp x tests/test_agent_guard.py", "mv tests/test_agent_guard.py x", "rm tests/test_agent_guard.py",
+            "sed -i s/x/y/ tests/test_agent_guard.py", "tee tests/test_agent_guard.py",
+            "python -c \"open('tests/test_agent_guard.py','w')\"",
+            "python -c \"Path('tests/test_agent_guard.py').write('x')\"",
+            "echo x > tests/test_agent_guard.py", "echo x >> tests/test_agent_guard.py")],
+        # T-G / T-I: existing single-command read exceptions, including dd paths.
+        *[("07", cmd, PASSED) for cmd in (
+            "sha256sum <WT>/tests/test_agent_guard.py", "wc -c <WT>/tests/test_agent_guard.py",
+            "cmp <WT>/tests/test_agent_guard.py <WT>/copy.py",
+            "git -C <WT> diff -- tests/test_agent_guard.py",
+            "git -C <WT> log -- tests/test_agent_guard.py",
+            "git -C <WT> show HEAD:tests/test_agent_guard.py",
+            "git -C <WT> cat-file -p HEAD:tests/test_agent_guard.py",
+            "git -C <WT> ls-tree HEAD -- tests/test_agent_guard.py",
+            "python -m pytest -q tests/test_agent_guard.py tests/test_skills.py tests/test_repo_hygiene.py")],
+        # T-H: existing self-protection and controlled-read rows stay untouched.
+        ("08", "rm .claude/settings.json", PATH_DENY),
+        ("08", "cp x .claude/hooks/guard.py", PATH_DENY),
+        ("08", "cat .claude/hooks/guard.py", PASSED),
+        ("08", "grep -n x .claude/settings.json", PASSED),
+        ("08", "echo disableAllHooks", ("deny", "hooks")),
+        ("08", CR_STATUS, CR_ASK),
+        ("08", CR_STATUS + " extra", CR_DENY),
+        # T-I: G4 protects operands even when MUTATE has no matching verb.
+        *[("09", cmd, PATH_DENY) for cmd in (
+            "git rm tests/test_agent_guard.py", "git mv tests/test_agent_guard.py x",
+            "git checkout -- tests/test_agent_guard.py", "git restore tests/test_agent_guard.py",
+            "rm tests/test_agent_guard.py", "cp x tests/test_agent_guard.py")],
+        ("09", "git checkout -- src/example.py", HISTORY_ASK),
+        ("09", "git restore src/example.py", HISTORY_ASK),
+        ("09", "git rm src/example.py", HISTORY_ASK),
+        ("09", "git mv src/example.py x.py", PASSED),
+        ("09", "rm src/example.py", PASSED),
+        ("09", "cp x src/example.py", PASSED),
+    ]
+    return rows
+
+
+@pytest.mark.parametrize("cmd, expected", gp_params(_pt_rows()))
+def test_pathtoken_decision(root, cmd, expected):
+    # Use a fixture-derived Windows path spelling on both Windows and POSIX CI.
+    wt = (root / "diag-m20-dd-01").as_posix()
+    if not re.match(r"[A-Za-z]:/", wt):
+        wt = "C:" + wt
+    py = "C:/precheck/fixture_" + re.sub(r"[^A-Za-z0-9_]", "_", root.name) + "/.venv/Scripts/python.exe"
+    command = cmd.replace("<WT>", wt).replace("<PY>", py)
+    decision = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}, root)
+    assert (decision.action, decision.rule) == expected
+
+
+@pytest.mark.parametrize("cmd, expected", gp_params([
+    ("10", "cd C:/fixture-dd-01 && git checkout -- tests/test_agent_guard.py", PATH_DENY),
+    ("10", "git status; git restore tests/test_agent_guard.py", PATH_DENY),
+    ("10", "git status; git checkout -- src/example.py", HISTORY_ASK),
+    ("10", "git status; git checkout -- $(echo tests/test_agent_guard.py)", HISTORY_ASK),
+    ("10", "git status | git checkout -- tests/test_agent_guard.py", HISTORY_ASK),
+    ("10", "git status &&", PASSED),
+]))
+def test_pathtoken_compound(root, cmd, expected):
+    d = guard.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, root)
+    assert (d.action, d.rule) == expected
+
+
+@pytest.mark.parametrize("explicit", gp_params([("11", 0), ("11", 1)]))
+def test_pathtoken_main_root_dispatch(root, monkeypatch, explicit):
+    calls = []
+    payload = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
+
+    def capture(*args):
+        calls.append(args)
+        return guard.Decision(guard.PASS)
+
+    monkeypatch.setattr(guard, "decide", capture)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    args = (io.StringIO(json.dumps(payload)), stdout, stderr)
+    rc = guard.main(*args, root=root) if explicit else guard.main(*args)
+    assert rc == 0 and stdout.getvalue() == "" and stderr.getvalue() == ""
+    assert calls == [(payload, root) if explicit else (payload,)]

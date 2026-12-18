@@ -80,8 +80,33 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 - `protected-path` 경로 텍스트에 계약 파일, 사전등록 패턴(v05 초안 포함), `tests/test_agent_guard.py`, `tests/test_skills.py`,
   `tests/test_repo_hygiene.py`, `docs/agent_workflow.md`, `.claude/skills`를 포함한다. 변경 동사나 그 경로로의 redirect가 함께 있으면
   deny다. `cat`, `grep`, `sha256sum`, `git show`, `git diff`, `git add -- <경로>`, pytest 실행은 pass다.
-- `git commit --amend`는 `git` deny다. `git checkout <ref> -- <경로>`, `git worktree remove|move|prune`, `git branch -f`,
-  `git update-ref`, `git symbolic-ref`는 `git-history` ask다. ask 승인은 Work Order의 금지를 해제하지 않는다.
+- 단일 Bash 명령의 읽기 예외는 `sha256sum [--] PATH`, `wc -c [--] PATH`, `cmp [--] PATH PATH`,
+  `git [-C PATH] status`, `git [-C PATH] diff|log -- PATH`, `git [-C PATH] show REV:PATH`,
+  `git [-C PATH] cat-file -p REV:PATH`, `git [-C PATH] ls-tree REV -- PATH`에 한정한다. 지원되는 경로 자리만
+  변경 동사 대조에서 제외하고, 원문으로 나머지 규칙을 다시 판정해 pass일 때만 허용한다. `cd PATH &&` 뒤로 넓히지 않는다.
+- G4는 보호 피연산자를 바꾸는 단일 명령(`git rm|mv|checkout|restore`, `rm`, `cp` 등)을 `protected-path` deny로
+  판정한다. `git checkout <ref> -- <경로>`와 `git restore`는 보호 경로이면 deny, 비보호 경로이면 기존 `git-history` ask다.
+  N2로 해석되는 결합 명령에도 구간별 G4를 적용한다. `cd C:/Repo && git checkout -- $(echo tests/test_agent_guard.py)`처럼
+  해석하지 못하는 결합 명령은 기존 ask로 남는다. 이 공백은 안전하다는 뜻이 아니다.
+- `git commit --amend`는 `git` deny다. `git worktree remove|move|prune`, `git branch -f`, `git update-ref`,
+  `git symbolic-ref`는 `git-history` ask다. ask 승인은 Work Order의 금지를 해제하지 않는다.
+- N1은 기존 판정이 `protected-path` deny이고 기존 읽기 예외로 pass되지 않을 때만 적용하는 닫힌 Bash 검사 문법이다.
+  원문을 실행하거나 바꾸지 않으며, 경로 자리만 가린 별도 표현을 변경 동사 대조에 쓰고 나머지 판정은 원문으로 유지한다.
+  전체 문자열에 따옴표, 백슬래시, `$`, 백틱, `;`, 파이프, redirect, 괄호, glob, `~`, `!`, `#`, CR·LF를 허용하지 않는다.
+  공백·탭으로 나눈 독립 토큰 `&&`는 최대 하나이고, 앞 구간은 정확히 `cd PATH`여야 한다. 단독 `&`는 허용하지 않는다.
+  PATH는 ASCII 드라이브 절대 경로 또는 영숫자·밑줄·점으로 시작하는 상대 경로이며, 구성 문자는 영숫자·밑줄·점·슬래시·
+  하이픈뿐이다. `..` 구성요소와 드라이브 밖 `:`는 허용하지 않는다. cd·환경 경로·basetemp는 보호 단어가 아니어야 한다.
+  환경 할당은 이름마다 한 번씩 `COLUMNS`(1–9999), `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=PATH`, `MYPYPATH=PATH`만 받는다.
+  PY는 정확히 `python` 또는 `/python.exe`로 끝나는 드라이브 절대 경로(대소문자 무시)다. 허용 명령은 다음 셋뿐이다.
+  - `PY [-P] [-B] -m pytest OPT* NODE*`: OPT는 각 한 번의 `-p no:cacheprovider`, `--basetemp=PATH`, `-q`, `-rA`뿐이며
+    NODE 앞에서만 쓴다. NODE는 `.py` 경로에 식별자 선택자 `::SEL`을 붙인 형태이고 매개변수 id `[x]`는 받지 않는다.
+  - `PY -m ruff check --no-cache PYFILE+`: 이 순서와 옵션만 받는다.
+  - `git [-C PATH] hash-object --no-filters PATH`: 대상은 하나이며 환경 할당·`-w`·`--stdin`을 받지 않는다.
+  실행 파일·프로그램명·옵션명·선택자는 가리지 않는다. 재판정이 pass일 때만 N2를 거쳐 pass로 바꾼다.
+- N2는 기존 단일 명령 G4가 해석하지 못한 명령을 따옴표 밖의 `&&`·`;`로 나눈 뒤, 모든 구간이 기존 단어 해석에 성공한
+  경우에만 구간별 G4를 적용한다. 따옴표 밖의 파이프·redirect·괄호·`$`·백틱·백슬래시·CR·LF·단독 `&`는 해석하지 않는다.
+  기존의 다른 deny는 유지하고, `protected-path` deny에서는 N1 재판정이 pass일 때만 N2로 진행한다.
+  N1·N2는 명령 형태만 판정한다. 검사 코드의 실행 중 효과를 보장하지 않으며 해석 불가는 기존 판정을 유지한다.
 
 제한 읽기 CLI `moneylab.controlled_read` (AUTO-08-CONTROLLED-READ D3, D13, ERRATA-001 E3·E5·E6):
 
@@ -223,6 +248,8 @@ GitHub CLI:
 - 한 명령에 `sed` 등 변경 동사와 frozen 파일 경로가 함께 있으면 deny된다. 명령을 나눈다.
   계약·사전등록·자기 보호 경로도 같다. `sed -n`처럼 읽기 목적이어도 deny되고, 그 경로를 인자로 준 pytest 명령에 `-k` 등으로
   변경 동사 단어가 들어가도 deny된다. 커밋 메시지는 명령이 `git commit`으로 시작할 때만 검사에서 빠진다.
+- 경로 구성요소의 하이픈 붙은 `dd` 등 변경 동사 오탐은 위 N1 문법 안에서만 해소한다. 문법 밖의 `sed -n`, pytest `-k`
+  옵션과 선택자 안의 변경 동사 단어는 계속 deny로 남는다. 기존 읽기 예외의 단일 명령 제한도 그대로다.
 - `.env` 문자열이 들어간 명령은 `ls`라도 deny된다.
 - `locked/` 경로는 단독 `sha256sum`·`ls`만 허용된다. `&&`로 다른 명령과 묶거나 `<run>` 같은 꺾쇠 자리표시자를 쓰면
   deny된다. Skill에서는 `data/processed/research/*/locked/test.jsonl.gz`처럼 glob을 쓴다.
