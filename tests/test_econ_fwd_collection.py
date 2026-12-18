@@ -642,6 +642,23 @@ def test_output_policy_reserve_prints_command_and_runs_nothing(world, capsys, mo
     assert not world.raw.exists()
 
 
+def test_output_policy_reserve_command_stays_on_one_line(tmp_path, fwd_series, capsys, monkeypatch):
+    """A long path and a narrow console do not wrap the printed candles-pull command."""
+    calls = []
+    monkeypatch.setattr(cli_module, "cmd_candles_pull", lambda *a, **k: calls.append(a) or 0)
+    monkeypatch.setattr(cli_module.console, "_width", 40)
+    w = World(tmp_path / ("long-path-" * 8), fwd_series)
+    w.start()
+    capsys.readouterr()
+    assert w.reserve("day") == 0
+    out = capsys.readouterr().out
+    command = w.doc("day", 1, "reserve")["command"]
+    assert len(command) > 2 * 40 and "--source fixture" in command
+    assert command in [line.strip() for line in out.splitlines()]
+    assert calls == []
+    assert not w.raw.exists()
+
+
 @pytest.fixture
 def no_network(monkeypatch):
     """socket creation and core.http.HttpClient requests raise (T offline)."""
