@@ -29,9 +29,32 @@ def test_logging_filter_masks(caplog):
     assert FAKE_KEY not in caplog.text
 
 
-def test_cli_scan_fixture_offline(capsys):
+def test_cli_scan_fixture_offline(capsys, monkeypatch):
+    from datetime import datetime
+
+    from conftest import NOW
+
+    import moneylab.scanner.market_scanner as market_scanner
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    # The fixture's end dates are fixed, so pin the scanner's clock (scanned_at and selection) to conftest.NOW.
+    monkeypatch.setattr(market_scanner, "datetime", FixedDatetime)
+    results = []
+    real_scan = market_scanner.MarketScanner.scan
+
+    def recording_scan(self, *args, **kwargs):
+        result = real_scan(self, *args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(market_scanner.MarketScanner, "scan", recording_scan)
     code = cli.main(["scan", "--source", "fixture", "--fixture", str(FIXTURES / "gamma_markets_sample.json"), "--no-save"])
     assert code == cli.EXIT_OK
+    assert len(results) == 1 and results[0].scanned_at == NOW
     out = capsys.readouterr().out
     assert "500001" in out and "0.620" in out and "$210.35K" in out
     assert "500004" not in out  # closed market filtered

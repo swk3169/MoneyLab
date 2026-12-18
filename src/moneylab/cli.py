@@ -1223,7 +1223,8 @@ def cmd_econ_fwd_attempt_reserve(args: argparse.Namespace, settings: Settings) -
         return _fwd_refused("econ-fwd-attempt-reserve", mode, exc)
     console.print(f"{econ_fwd.evidence_label(mode)} | econ-fwd-attempt-reserve {path} ({sha})", markup=False)
     console.print(f"  run within {econ_fwd.RESERVATION_WINDOW_SECONDS} s, once, with its own approval:", markup=False)
-    console.print(f"  {doc['command']}", markup=False)
+    # soft_wrap: the command stays on one line whatever the console width, so it can be copied as is
+    console.print(f"  {doc['command']}", markup=False, soft_wrap=True)
     return EXIT_OK
 
 
