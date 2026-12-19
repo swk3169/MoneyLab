@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -499,51 +500,109 @@ def _protected_word(word: str) -> bool:
                 or re.search(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)", path))
 
 
+BASETEMP_ROOT = Path("C:/mltmp/pytest-bt")
+_BT_OPTION = re.compile(r"(?<![\w-])--basetemp(?==|\s|$)", re.I)
+
+
+def _ordinary(path: Path):
+    # lstat each component before descending. Windows reparse tags include junctions
+    # which are not necessarily symlinks. Missing components need no further probes.
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("indirect path")
+    return info
+
+
+def _basetemp_location(value: str, root: Path | None) -> str:
+    path = Path(os.path.normpath(value))
+    # On POSIX the synthetic Windows drive used by the policy cannot exist.
+    if os.name != "nt" and re.match(r"^[a-z]:/", value, re.I):
+        return PASS
+    if not path.is_absolute() or value.startswith("//"):
+        return ASK
+    if root is not None and (path == root or path in root.parents):
+        return DENY
+    try:
+        for part in (*reversed(path.parents), path):
+            if _ordinary(part) is None:
+                return PASS
+        if root is None:
+            return PASS
+        # Only V/.git and V/child/.git count, including worktree marker files.
+        # Never recurse into grandchildren or traverse an indirect child.
+        def marker(folder):
+            info = _ordinary(folder / ".git")
+            return info and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+
+        if marker(path):
+            return DENY
+        result = PASS
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    child = Path(entry.path)
+                    info = _ordinary(child)
+                    if info and stat.S_ISDIR(info.st_mode) and marker(child):
+                        return DENY
+                except OSError:
+                    result = ASK
+        return result
+    except (OSError, ValueError):
+        return ASK
+
+
 def _allowed_basetemp(value: str) -> bool:
-    """R1: allow only children of the dedicated temporary root."""
-    if any(ch in value for ch in "'\"$`*?[]{}"):
+    prefix = BASETEMP_ROOT.as_posix().lower() + "/"
+    if not value.lower().startswith(prefix):
         return False
-    path = plain_text(value)
-    prefix = "c:/mltmp/pytest-bt/"
-    if not path.startswith(prefix):
-        return False
-    tail = path[len(prefix):]
-    if tail.endswith("/"):
-        tail = tail[:-1]
-    parts = tail.split("/")
-    return (all(re.fullmatch(r"[a-z0-9._-]+", part) for part in parts)
-            and not any(part in (".", "..", ".claude", ".git", ".venv") for part in parts)
-            and not _protected_word(path))
+    parts = value[len(prefix):].removesuffix("/").split("/")
+    return (all(re.fullmatch(r"[a-zA-Z0-9._-]+", part) for part in parts)
+            and not any(part.lower() in (".", "..", ".claude", ".git", ".venv") for part in parts)
+            and not _protected_word(value)
+            and _basetemp_location(value, None) == PASS)
 
 
-def _basetemp_values(normalized: str) -> list[str]:
-    """ERRATA-001 R3(a): the immediate value after each normalized option."""
+def _basetemp_values(text: str) -> list[str]:
     values = []
-    for option in re.finditer(r"(?<!\S)--basetemp(?==|\s|$)", normalized):
-        rest = normalized[option.end():]
+    for option in _BT_OPTION.finditer(text):
+        rest = text[option.end():]
         rest = rest[1:] if rest.startswith("=") else rest.lstrip()
-        values.append(re.match(r"[^\s;&|]*", rest).group())
+        if rest.startswith(("'", '"')):
+            end = rest.find(rest[0], 1)
+            values.append(rest if end < 0 else rest[:end + 1])
+        else:
+            values.append(re.match(r"[^\s;&|<>]*", rest).group())
     return values
 
 
-def _basetemp_needs_approval(raw: str, normalized: str) -> bool:
-    """R3(b): preserve raw quoting and treat uncertain values as ASK."""
-    normalized_values = _basetemp_values(normalized)
-    if not normalized_values:
-        return False
-    options = list(re.finditer(r"(?<![\w-])--basetemp(?==|\s|$)", raw, re.I))
-    if len(options) != len(normalized_values):
-        return True
-    for option in options:
-        rest = raw[option.end():]
-        rest = rest[1:] if rest.startswith("=") else rest.lstrip(" \t")
-        match = re.match(r"[^\s;&|]+", rest)
-        if match is None:
-            return True
-        value = match.group()
-        if value.endswith("\\") or not _allowed_basetemp(value):
-            return True
-    return False
+def _basetemp_decision(cmd: str, root: Path) -> str:
+    # Extract before executable shortening and git folding. Keep raw spelling for
+    # R1 and quoted paths, and detect options revealed only by plain_text.
+    plain = plain_text(cmd)
+    if "--basetemp" not in plain and "--basetemp" not in cmd.lower():
+        return PASS
+    raw = _basetemp_values(cmd)
+    folded = _basetemp_values(plain)
+    result = ASK if not raw or len(raw) != len(folded) else PASS
+    for value in raw + (folded if len(raw) != len(folded) else []):
+        path = plain_text(value).rstrip("/")
+        # Prefixes of PROTECTED: settings/hooks/skills, raw, config and test
+        # files, workflow/preregistration and task contracts (one variable ID).
+        # Include .github as required by R3(a2-i).
+        if _protected_word(value) or re.search(
+                r"(?:^|/)(?:\.claude|\.github|configs|tests|data|docs(?:/tasks(?:/[^/]+)?)?)$", path):
+            return DENY
+        spelling = value.strip("'\"").replace("\\", "/")
+        location = _basetemp_location(spelling, root)
+        if location == DENY:
+            return DENY
+        if location == ASK or not _allowed_basetemp(value):
+            result = ASK
+    return result
 
 
 def _literal_path(word: str, *, allow_dash: bool = False, allow_colon: bool = False) -> bool:
@@ -622,7 +681,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     controlled = _controlled_read(raw, c, bash)
     if controlled is not None:
         return controlled
-    if any(_protected_word(value) for value in _basetemp_values(c)):
+    basetemp = _basetemp_decision(cmd, root)
+    if basetemp == DENY:
         return Decision(DENY, "protected-path", "basetemp would replace a protected path")
     if re.search(PROTECTED, c):
         # locked/: hashing or listing is allowed, any other access is not
@@ -634,9 +694,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     for rule, pattern in ASK_RULES:
-        if re.search(pattern, c):
-            if rule == "basetemp" and not _basetemp_needs_approval(raw, c):
-                continue
+        matches = basetemp == ASK if rule == "basetemp" else re.search(pattern, c)
+        if matches:
             return Decision(ASK, rule, f"guard rule '{rule}' needs user approval")
     if re.search(INLINE_CODE, c) and re.search(INLINE_EFFECT, c):
         return Decision(ASK, "inline-code", "inline code that can change files or run other code")

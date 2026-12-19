@@ -112,10 +112,13 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
   기존의 다른 deny는 유지하고, `protected-path` deny에서는 N1 재판정이 pass일 때만 N2로 진행한다.
   N1·N2는 명령 형태만 판정한다. 검사 코드의 실행 중 효과를 보장하지 않으며 해석 불가는 기존 판정을 유지한다.
   끝 세미콜론 뒤 마지막 구간만 공백이면 그 구간 하나를 버린다. 가운데 빈 구간은 계속 해석 실패로 둔다.
-- basetemp는 N1 밖에서도 판정한다. 기존 DENY_RULES 뒤, ASK_RULES 앞에서 정규화된 각 옵션 바로 뒤 값이
-  보호 경로이면 변경 동사가 없어도 `protected-path` deny다. 그 밖의 비허용 값은 `basetemp` ask다.
-  `--basetemp=값`과 `--basetemp 값`을 모두 검사한다. 따옴표 안 공백·변수·치환·원문과 정규화 결과의 옵션 개수
-  불일치처럼 값을 확정할 수 없는 형태도 보호 경로 deny에 해당하지 않으면 ask다. 기존 deny는 약화하지 않는다.
+- 실행 파일명 축약과 git 옵션 처리 전에 `--basetemp=값`과 `--basetemp 값`을 모두 읽는다. 값이 따옴표로 시작하면
+  짝 따옴표까지 공백을 포함해 검사한다. 기존 DENY_RULES 뒤, ASK_RULES 앞에서 보호 경로와 그 상위 성분
+  (`.claude`, `docs/tasks/<ID>` 등), guard 루트와 그 상위, 자신 또는 직속 하위 폴더에 `.git` 파일이나 폴더가
+  있는 경로는 변경 동사가 없어도 `protected-path` deny다. 더 깊은 폴더는 탐색하지 않는다.
+  원문에 역슬래시가 있으면 N1 안팎 모두 허용하지 않는다. 허용 루트부터 대상까지 기존 성분을 링크를 따라가지 않고
+  검사한다. reparse point, 조회 오류, 따옴표(짝 없는 경우 포함), 변수·치환, 옵션 수 불일치 등 비허용·불확정 값은
+  deny가 우선하며 그 밖에는 `basetemp` ask다. N1에서도 같은 검사를 통과해야 기존 deny를 해제할 수 있다.
 
 제한 읽기 CLI `moneylab.controlled_read` (AUTO-08-CONTROLLED-READ D3, D13, ERRATA-001 E3·E5·E6):
 

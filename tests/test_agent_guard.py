@@ -1492,7 +1492,7 @@ def test_pathtoken02_t6_unparsed_forms(root, cmd):
 @pytest.mark.parametrize("cmd, expected", gp_params([
     ("24", "python -m pytest --basetemp=C:/MoneyLab-x tests/test_foo.py", ("ask", "basetemp")),
     ("24", "python -m pytest --basetemp C:/MoneyLab-x tests/test_foo.py", ("ask", "basetemp")),
-    ("24", "python -m pytest --basetemp=.claude tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=.claude tests/test_foo.py", PATH_DENY),
     ("24", "python -m pytest --basetemp=C:/mltmp/guard-pathtoken-01-e2e tests/test_foo.py", ("ask", "basetemp")),
     ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt tests/test_foo.py", ("ask", "basetemp")),
     ("24", "python -m pytest --basetemp=$X tests/test_foo.py", ("ask", "basetemp")),
@@ -1500,7 +1500,7 @@ def test_pathtoken02_t6_unparsed_forms(root, cmd):
     ("24", "python -m pytest --basetemp=C:/MoneyLab-x/.claude/hooks tests/test_foo.py", PATH_DENY),
     ("24", 'python -m pytest --basetemp "C:/MoneyLab-x/.claude/hooks" tests/test_foo.py', PATH_DENY),
     ("24", "python -m pytest --basetemp=C:/MoneyLab-x/docs/tasks/T/WORK_ORDER.md tests/test_foo.py", PATH_DENY),
-    ("24", "python -m pytest --basetemp=C:/MoneyLab-x/.claude tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=C:/MoneyLab-x/.claude tests/test_foo.py", PATH_DENY),
     ("24", 'python -m pytest --basetemp="C:/some path" tests/test_foo.py', ("ask", "basetemp")),
     ("24", "python -m pytest --basetemp=$(echo C:/mltmp/pytest-bt/a) tests/test_foo.py", ("ask", "basetemp")),
     ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt/a* tests/test_foo.py", ("ask", "basetemp")),
@@ -1508,8 +1508,9 @@ def test_pathtoken02_t6_unparsed_forms(root, cmd):
     ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt/a --basetemp=C:/other tests/test_foo.py", ("ask", "basetemp")),
     ("24", "git push --force --basetemp=C:/other", GIT_DENY),
 ]))
-def test_pathtoken02_t7_basetemp_decisions(root, cmd, expected):
-    assert shell("Bash", cmd, root) == expected
+def test_pathtoken02_t7_basetemp_decisions(cmd, expected):
+    # pytest's tmp_path is itself under pytest-bt, unlike the project root.
+    assert shell("Bash", cmd, REPO) == expected
 
 
 @pytest.mark.parametrize("env, basetemp, expected", gp_params([
@@ -1521,3 +1522,86 @@ def test_pathtoken02_t7_basetemp_decisions(root, cmd, expected):
 def test_pathtoken02_t8_environment(root, env, basetemp, expected):
     command = _pt02_command(root, basetemp, env)
     assert shell("Bash", command, root) == expected
+
+
+BT_ASK = ("ask", "basetemp")
+
+
+@pytest.mark.parametrize("option, expected", [
+    ("=C:/other/git", BT_ASK), ("=C:/other/python", BT_ASK),
+    ("=C:/other/python3.14", BT_ASK), ("=C:/other/gh.exe", BT_ASK),
+    (" C:/other/git", BT_ASK), ("=C:/MoneyLab-x/.claude/hooks/git", PATH_DENY),
+    ("=C:/mltmp/pytest-bt/x/git", PASSED), ("=C:/mltmp/pytest-bt/x/python", PASSED),
+])
+def test_pathtoken02_t10_executables(option, expected):
+    assert shell("Bash", "python -m pytest --basetemp" + option, REPO) == expected
+
+
+@pytest.mark.parametrize("option, expected", [
+    ('="C:/some path/.claude/hooks"', PATH_DENY),
+    (" 'C:/some path/.claude/hooks'", PATH_DENY),
+    ('="C:/some path/docs/tasks/T/WORK_ORDER.md"', PATH_DENY),
+    ('="C:/some path/.claude"', PATH_DENY), ('="$X/.claude/hooks"', PATH_DENY),
+    ('="C:/some path/x"', BT_ASK), ('="C:/some path', BT_ASK), ('="$X/bt"', BT_ASK),
+])
+def test_pathtoken02_t11_quotes(option, expected):
+    assert shell("Bash", "python -m pytest --basetemp" + option, REPO) == expected
+
+
+def test_pathtoken02_t12_ancestors(tmp_path, monkeypatch):
+    # Keep synthetic worktrees outside both the guard root and the allowlist.
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setattr(guard, "BASETEMP_ROOT", tmp_path / "allowed")
+    w = tmp_path / "parent" / "w"
+    (w / ".git").mkdir(parents=True)
+    w2 = tmp_path / "w2"
+    w2.mkdir()
+    (w2 / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    w3 = tmp_path / "w3"
+    (w3 / "a/b/.git").mkdir(parents=True)
+    for value in (".claude", "C:/MoneyLab-x/.claude", "C:/MoneyLab-x/docs",
+                  "C:/MoneyLab-x/docs/tasks", root, root.parent, w, w.parent, w2):
+        path = Path(value).as_posix()
+        assert shell("Bash", f"python -m pytest --basetemp={path}", root) == PATH_DENY
+        assert shell("Bash", _pt02_command(root, path), root) == PATH_DENY
+    for path in ("C:/other/bt", "C:/mltmp/pytest-bt", w3.as_posix(), "C:/MoneyLab-x"):
+        assert shell("Bash", f"python -m pytest --basetemp={path}", REPO) == BT_ASK
+        assert shell("Bash", _pt02_command(root, path), root) == PATH_DENY
+
+
+def test_pathtoken02_t13_backslashes(root):
+    for option in (r"=C:\mltmp\pytest-bt\x", r" C:\mltmp\pytest-bt\x", r"=C:/mltmp/pytest-bt\x"):
+        assert shell("Bash", "python -m pytest --basetemp" + option, root) == BT_ASK
+        assert shell("Bash", _pt02_command(root, option[1:]), root) == PATH_DENY
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction")
+def test_pathtoken02_t14_junction(root, monkeypatch):
+    import _winapi
+    import tempfile
+
+    temp = Path(tempfile.mkdtemp())
+    base = temp / "allowed"
+    target = temp / "target"
+    try:
+        (base / "plain").mkdir(parents=True)
+        target.mkdir()
+        monkeypatch.setattr(guard, "BASETEMP_ROOT", base)
+        link = base / "j"
+        _winapi.CreateJunction(str(target), str(link))
+        try:
+            for suffix, expected, n1 in (("j", BT_ASK, PATH_DENY), ("j/x", BT_ASK, PATH_DENY),
+                                         ("plain/x", PASSED, PASSED)):
+                path = (base / suffix).as_posix()
+                assert shell("Bash", f"python -m pytest --basetemp={path}", root) == expected
+                assert shell("Bash", _pt02_command(root, path), root) == n1
+        finally:
+            os.rmdir(link)
+    finally:
+        # Remove only known empty directories, without walking the tree.
+        for directory in (base / "plain", base, target, temp):
+            try:
+                os.rmdir(directory)
+            except FileNotFoundError:
+                pass
