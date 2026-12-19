@@ -2,7 +2,11 @@
 
 이 저장소(MoneyLab)에서 작업하는 Codex를 위한 안내다. 저장소 문서 사이의 관계와 Codex가 알아야 할 차이점만 적는다. 이 문서는 새 권한을 만들지 않는다.
 
-기준: commit 418db7d10132336ad8d36334ce0a85bd54a7a133의 `CLAUDE.md` blob 29da528e6ca7116614d60733fb05207fd6e3e602, `docs/tasks/README.md` blob c2490777414e33bffa4d2260a2d02d4fef972378. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
+기준: 운영 규칙 v2를 반영한 `CLAUDE.md` blob 38798116342f319346e7f8466514da2e35adf3d6, `docs/tasks/README.md` blob be2a39acfd8faf3d68d94c1bef9061c32032d945. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
+
+## 0. 운영 규칙 v2
+
+2026-12-19부터 새 작업은 `CLAUDE.md`의 "운영 규칙 v2"를 따른다. 아래 §3 가운데 Work Order, ERRATA, Gate Authorization, BUNDLE_AUTHORIZATION에 관한 항목과 §4는 이전 작업에만 적용한다. 새 작업에서 Codex는 총괄(Claude Duet)의 작업 지시가 실행 주체를 Codex로 적은 경우 그 범위 안에서 저장소를 바꾸며, 도구 권한은 Codex sandbox와 그 승인 프롬프트로 충족한다. §5의 Claude Code 전용 장치에 관한 내용은 그대로다.
 
 ## 1. 지위와 우선순위
 
@@ -29,7 +33,7 @@
 - VPN·프록시·지역 제한 우회 기능을 구현하지 않는다. HTTP 451·403의 원인을 단정하지 않고 사실과 가설을 구분해 보고한다. (`CLAUDE.md` "절대 규칙" 4)
 - API 응답 구조를 추측하지 않는다. 실제 응답(`data/raw/`)을 확인한 뒤 파서를 바꾸고, 확인하지 못한 필드는 주석에 미검증이라고 표시한다. (`CLAUDE.md` "절대 규칙" 5)
 - 모든 네트워크 호출은 `src/moneylab/core/http.py`의 `HttpClient`를 통해 한다. (`CLAUDE.md` "절대 규칙" 6)
-- 사용자가 요청하기 전에는 git commit이나 push를 하지 않는다. v1.3 Work Order의 `BUNDLE_AUTHORIZATION`이 COMMIT을 범위에 명시한 경우만 그 묶음 안의 commit 1회가 요청이며, push는 포함하지 않는다. BGA는 settings·guard 승인 창을 대신하지 않는다. (`CLAUDE.md` "절대 규칙" 7)
+- git commit과 push는 main이 아닌 작업 branch에서만 한다. main은 PR로만 바꾸고, PR merge는 `CLAUDE.md` "운영 규칙 v2"를 따른다. settings·guard 승인 창은 그대로다. (`CLAUDE.md` "절대 규칙" 7)
 - 사전등록(`docs/research_v04_preregistration.md`, `configs/research_v04.toml`)을 바꾸면 새 study다. test split은 `research-final`로만, run당 한 번 연다. (`CLAUDE.md` "아키텍처 규칙")
 - Work Order와 ERRATA는 수정하지 않는다. 계약 문제는 파일을 고치지 않고 `PROPOSED_ERRATA`로 채팅에 보고하며, 계약은 ACCEPTED ERRATA로만 바뀐다. (`docs/tasks/README.md` §5)
 - `ALLOWED_FILES`는 allowlist이고, 경로의 `A`/`M` 표기가 base의 실제 상태와 다르면 멈춘다. `PROTECTED_FILES`가 allowlist보다 강하다. `docs/tasks/<TASK_ID>/**`는 항상 보호되고, 두 목록에 교집합이 있으면 Work Order는 INVALID다. 보호 해제는 새 Work Order나 ACCEPTED ERRATA로만 한다. (`docs/tasks/README.md` §7)

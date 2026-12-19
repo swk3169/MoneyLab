@@ -23,8 +23,7 @@ AI 코딩 에이전트를 위한 MoneyLab 작업 지침.
 4. VPN, 프록시, 지역 제한 우회 기능은 구현하지 않는다. HTTP 451, 403의 원인을 단정하지 않는다. 사실과 가설을 구분해서 보고한다.
 5. API 응답 구조를 추측하지 않는다. 실제 응답(`data/raw/`)을 확인한 뒤 파서를 바꾼다. 확인하지 못한 필드는 주석에 미검증이라고 표시한다.
 6. 모든 네트워크 호출은 `core/http.HttpClient`를 통해 한다 (timeout, 재시도, 진단 포함).
-7. 사용자가 요청하기 전에는 git commit이나 push를 하지 않는다.
-   - v1.3 Work Order에서 사용자가 COMMIT을 범위에 명시한 `BUNDLE_AUTHORIZATION`(docs/tasks/README.md §14)은 그 묶음 안의 git commit 1회에 대한 "사용자 요청"이다. push는 포함하지 않는다. BGA는 settings·guard 승인 창을 대신하지 않는다.
+7. git commit과 push는 main이 아닌 작업 branch에서만 한다. main은 PR로만 바꾸며, PR merge는 아래 "운영 규칙 v2"를 따른다.
 
 ## 아키텍처 규칙
 
@@ -52,7 +51,25 @@ AI 코딩 에이전트를 위한 MoneyLab 작업 지침.
 - 새 동작에는 오프라인 테스트를 추가한다 (`tests/conftest.py`의 `FakeSession`, `make_response` 활용).
 - fixture의 출처(실제 캡처인지 합성인지)를 `tests/fixtures/README.md`에 기록한다.
 
-## Work Order (`docs/tasks/`, 계약 v1.2)
+## 운영 규칙 v2 (2026-12-19부터 새 작업)
+
+새 작업은 Work Order, ERRATA, Gate Authorization 없이 이 절을 따른다. 아래 "Work Order" 절과 `docs/tasks/README.md`의 계약 v1.1–v1.4는 이전 작업의 기록이며 새 작업에 적용하지 않는다. 절대 규칙 1–6, 아키텍처 규칙, v0.6 캔들 수집 규칙은 그대로다.
+
+- 역할: Claude Duet(총괄)이 작업 지시, 배분, 결과 검토, merge를 맡는다. 실행 세션(클라우드 Claude, PC Claude Code, Codex)은 작업 지시 범위 안에서 구현, 시험, commit, push, PR 생성을 별도 승인 없이 한다.
+- 작업 지시: 목표, 범위(바꿀 파일), 완료 기준, 실행 주체를 적는다. 범위 밖 변경이 필요하면 멈추고 총괄에 보고한다.
+- branch: `agent/<작업명>` branch에서 일한다. main에는 직접 push하지 않는다. force push, amend한 커밋의 push, `git add .`·`git add -A`, `--no-verify`는 쓰지 않는다.
+- PR: 본문에 변경 이유, 시험 결과(실행한 명령과 결과), 남은 위험을 적는다. merge 방식은 merge commit(`--merge`)만 쓴다.
+- 총괄 merge 조건(모두 충족): (1) 필수 CI(`ci-tests`의 Windows `pytest` job) 통과, (2) 그 변경을 작성하지 않은 세션이나 에이전트의 리뷰 통과와 남은 지적 없음, (3) 보호 대상 파일 미변경. 총괄은 merge한 PR을 다음 요약에 보고한다. 잘못된 merge는 revert PR로 되돌리고, revert PR도 같은 절차를 따른다.
+- 보호 대상 파일(사용자가 merge): 사전등록과 그 설정(`docs/research_*_preregistration*.md`, `configs/research_*.toml`, `configs/bt4_*.toml`), locked 연구 산출물, `.github/`, `.claude/`, `.gitattributes`, `.gitignore`, `CLAUDE.md`, `AGENTS.md`, `docs/tasks/README.md`, `docs/agent_workflow.md`. 이 파일을 바꾸는 PR은 총괄이 merge 가부를 알리고 사용자가 merge한다.
+- 사용자 확인이 필요한 일: 사전등록 확정, `research-final`(test split 열기), Upbit 실데이터 수집(live), 데이터·worktree·원격 branch 삭제, 저장소 공개 설정 변경.
+- 금지(어떤 승인으로도 하지 않음): 실제 주문, 지갑 연결, API 키·개인키·seed phrase 사용, 자동매매, 실거래 자금 사용, VPN·프록시·지역 제한 우회.
+- 멈춤: 같은 실패가 2번 반복될 때, 범위 밖 변경이 필요할 때, 보호 장치(guard deny, 권한 창 거절, CI, branch 보호 규칙)가 막을 때(우회하지 않는다), 사용자 확인이 필요한 단계에 닿았을 때.
+- 도구 장치: `.claude/` guard·hook·settings와 그 확인 창은 그대로다. 확인 창이 뜨면 사용자가 그 창에서 답한다. guard·hook·settings를 바꾸거나 우회하지 않는다.
+- 증거: 보고 값마다 실행 주체와 확인 방법(실행한 명령, 조회 대상)을 적는다. 다른 세션의 보고는 다시 확인하기 전까지 그 세션의 주장으로 다룬다.
+
+## Work Order (`docs/tasks/`, 계약 v1.2) — 이전 작업 기록
+
+2026-12-19 전에 시작한 작업의 기록이다. 새 작업에는 위 "운영 규칙 v2"를 적용한다.
 
 task별 계약은 이 파일에 넣지 않는다. 운영 방법과 템플릿은 `docs/tasks/README.md`, `docs/tasks/TEMPLATE.md`를 따른다.
 

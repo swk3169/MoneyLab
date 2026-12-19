@@ -1,5 +1,7 @@
 # Work Order (docs/tasks) — 계약 v1.2
 
+> 2026-12-19부터 새 작업에는 Work Order, ERRATA, Gate Authorization, BUNDLE_AUTHORIZATION, DELEGATE·PUBLISH를 쓰지 않는다. 새 작업은 `CLAUDE.md`의 "운영 규칙 v2"를 따른다. 이 문서(계약 v1.1–v1.4)와 `docs/tasks/<TASK_ID>/` 파일은 이전 작업의 기록이며, 고치거나 지우지 않는다. 이전 작업을 다시 열 때만 이 문서를 적용한다.
+
 Work Order는 ChatGPT와 Claude Code 사이의 version-controlled 실행 계약이다. task마다 불변 Work Order 하나를 Git에 먼저 고정하고,
 Claude Code는 사용자가 승인한 gate 하나씩만 실행한다. 영구 규칙은 `CLAUDE.md`의 "Work Order" 절, 작성 형식은 `TEMPLATE.md`에 있다.
 
