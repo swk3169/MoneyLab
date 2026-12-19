@@ -10,8 +10,10 @@ Usage (from the repository root, committed clean code):
 Steps: preregistration hash -> code state (commit, clean tree) -> candles-verify and pull.json SHA-256 of the two
 approved pulls (and nothing else) -> permit -> bar export (stored pages replayed, no network) -> load -> assert
 that every bar ends at or before 2024-04-01 00:00 UTC -> quality Q2/Q3/Q4/Q7 (ECON-SCREEN LOCKED_SPEC
-thresholds) -> backtest.vt_m60.run_dev_sample -> result files and SHA256SUMS.txt. Any failed check stops the
-run before the next step; nothing is deleted or repaired.
+thresholds, 60-day VT-M60 warmup: vt_m60.quality_spec) -> backtest.vt_m60.run_dev_sample -> result files and
+SHA256SUMS.txt. Any failed check stops the run before the next step; nothing is deleted or repaired.
+Interpretation notes (decision price C_D, E0 measurement clock, pending fill at the next reference close):
+docs/research_vt_m60_impl_notes.md.
 """
 
 from __future__ import annotations
@@ -31,7 +33,8 @@ import moneylab  # noqa: E402
 from moneylab.backtest import vt_m60 as vt  # noqa: E402
 from moneylab.backtest.bars_io import load_bars  # noqa: E402
 from moneylab.backtest.code_state import classify_worktree, code_state_problems, parse_porcelain_z  # noqa: E402
-from moneylab.backtest.econ_screen import LOCKED_SPEC, PASS, bar_quality, pull_stage  # noqa: E402
+from moneylab.backtest.econ_screen import PASS, bar_quality, pull_stage  # noqa: E402
+from moneylab.domain.bars import utc_iso  # noqa: E402
 from moneylab.providers.upbit.bar_export import econ_screen_pull_checks, export_bars  # noqa: E402
 from moneylab.storage.atomic import atomic_write_bytes, sha256_file  # noqa: E402
 
@@ -103,7 +106,10 @@ def main(argv: list[str]) -> int:
     print(f"loaded {len(daily)} daily / {len(hourly)} hourly bars, last end {daily.last_end} / {hourly.last_end}",
           flush=True)
 
-    quality = bar_quality(daily, hourly, LOCKED_SPEC)
+    spec = vt.quality_spec()
+    quality = bar_quality(daily, hourly, spec)
+    quality["spec"] = {**spec.to_dict(), "sha256": spec.sha256(), "note": "LOCKED_SPEC thresholds, warmup 60 days"}
+    assert quality["first_signal_day"] == utc_iso(vt.sample_days(daily)[0]), "quality window != VT-M60 window"
     if any(v != PASS for v in quality["required"].values()):
         atomic_write_bytes(out_root / "quality.json", json_bytes({"pull_stage": stage, "bars": quality}))
         stop(f"required quality checks failed: {quality['required']}")
@@ -122,6 +128,7 @@ def main(argv: list[str]) -> int:
     sums = "".join(f"{sha256_file(out_root / n)}  {n}\n" for n in sorted(files))
     atomic_write_bytes(out_root / "SHA256SUMS.txt", sums.encode("utf-8"))
     print(sums, end="")
+    print(f"terminal UNLIQUIDATED runs: {len(result['terminal_unliquidated'])}", flush=True)
     print(f"done in {manifest['seconds']} s: {out_root}", flush=True)
     return 0
 

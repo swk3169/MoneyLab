@@ -16,41 +16,57 @@ Strategy (preregistration "전략 정의"; decision for daily bar D at D+1 00:00
   sigma_D     sample sd (n - 1) of the 30 daily log returns r_{D-29} .. r_D (31 contiguous closes) * sqrt(365)
   target      w_D = signal * min(1, sigma* / sigma_D); sigma_D = 0 -> 1. sigma* = 20 % (judged), 40 % (reported)
   missing     signal None, or signal 1 with an incomplete 30-return window -> no weight change that day (counted)
-Rebalancing (decision D3): current weight w = BTC value / equity at the daily close C_D (the last confirmed price
-at the decision; no later price). Trade to the target when the signal turns 0 (sell everything), when entering
-from cash (BTC value below the minimum order counts as cash), or when |target - w| >= 10 %p. A buy spends
-target * E - Q * P (fee included, capped at the cash) at the fill price P with E = cash + Q * P; a sell sells
-(Q * P - target * E) / P. Orders below 5,000 KRW (fee-excluded exchanged amount, order_rules) are refused and
-counted; quantities are floored to QTY_STEP (UNCONFIRMED model assumption, as in EXPLORE-1M-01).
-Fills (preregistration "체결 규칙"): execution.SCENARIOS E0 (judged), E1 and E2 (stress) with the v0.6 6.3
-substitution; an order whose fill bar is missing is dropped (no pending order: the next decision recomputes).
-After the last signal day E the open position is sold at R(E + 1) (virtual exit, v0.6 8.1); the run starts in
-cash at the first signal day F (virtual entry). Costs: execution.prereg_costs (fee f, kappa of the scenario,
-iota(C)); every leg multiplies its traded value by (1 - f)(1 - kappa - iota) (costs.CostModel, "inclusive").
+Interpretation notes (user decision 2026-12-20 on review 1; docs/research_vt_m60_impl_notes.md; the verdict
+rules are unchanged, the reading follows the preregistration's "no future information" intent):
+  1 Decision price. The current weight and the order (buy: KRW amount, sell: BTC quantity) are computed at the
+    decision price C_D, the daily close known at the decision. The fill price p_fill only executes the fixed
+    order (quantity bought, cash, fees). The minimum order is checked at C_D when the order is placed.
+  2 Measurement clock. Every metric of every scenario is measured at the E0 reference time (01:00 UTC of D+1).
+    E1 (02:00) and E2 (D+2 00:00) fills are booked between two measurement times; the virtual exit of every
+    scenario is at the last measurement time M(E + 1) with the E0 fill bar and the scenario's costs.
+  3 Missing fill. With no v0.6 6.3 substitute (next hourly close before the next decision) the order is not
+    dropped: it stays pending and fills at the scenario's next reference close (the next day's scheduled
+    fill bar, again with substitution). A pending order is withdrawn when the next decision wants the current
+    holding or the other side, and at the virtual exit.
+Rebalancing (decision D3): trade to the target when the signal turns 0 (sell everything), when entering from
+cash (BTC value below the minimum order counts as cash), or when |target - w| >= 10 %p, w at the decision
+price. A buy spends target * E - Q * C_D (fee included, capped at the cash) with E = cash + Q * C_D; a sell
+sells (Q * C_D - target * E) / C_D, floored to QTY_STEP (UNCONFIRMED model assumption, as in EXPLORE-1M-01).
+Orders below 5,000 KRW (fee-excluded exchanged amount, order_rules) are refused and counted.
+Fills (preregistration "체결 규칙"): execution.SCENARIOS E0 (judged), E1 and E2 (stress). The run starts in cash
+at the first signal day F (virtual entry) and sells everything at M(E + 1) (virtual exit, v0.6 8.1). A virtual
+exit that order_rules refuses (below the minimum) is not silent: VtRun.terminal is UNLIQUIDATED and every
+report carries it. Costs: execution.prereg_costs (fee f, kappa of the scenario, iota(C)); every leg multiplies
+its traded value by (1 - f)(1 - kappa - iota) (costs.CostModel, "inclusive").
+Day outcomes: no_trade, missing:<reason>, refused:<reason> (at the decision), filled, fill_pending,
+pending_kept, filled_carried, fill_refused:<reason>, virtual_exit, virtual_exit_refused:<reason>.
 
 Benchmarks ("비교 기준과 지표"): B2 hold = fixed weight 1 (one entry, one exit), B3 cash = 0, B5 = fixed weight
 equal to the mean daily weight of the VT-M60 run of the same cell with the same band and costs, M60 = unit
 weight on the same signal (no volatility scaling).
 
 Break-even fee f*: the symmetric one-way fee at which the net log return of the run is 0, with kappa, iota,
-scenario and target weights fixed, found by bisection over full re-runs (cost_analysis.break_even_fee assumes
-whole round trips of a 0/1 position and does not apply to partial rebalancing legs; see break_even_fee_vt).
+scenario and target weights fixed, over full re-runs (cost_analysis.break_even_fee assumes whole round trips of
+a 0/1 position and does not apply to partial rebalancing legs). A 50 bp grid checks sign changes and
+monotonicity, bisection refines the first crossing, and the root is classified (see break_even_fee_curve).
+Quality: ECON-SCREEN-V06-03 Q1..Q7 with locked thresholds and a 60-day warmup (quality_spec).
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
-from moneylab.backtest.costs import BP, PRECISION, CostModel
+from moneylab.backtest.costs import BP, PRECISION, CostModel, LegCost
 from moneylab.backtest.data import CONFIRM_DELAY, AsOfView, BarSeries, DataIntegrityError, LookAheadError
+from moneylab.backtest.econ_screen import LOCKED_SPEC, ScreenSpec
 from moneylab.backtest.execution import SCENARIOS, find_fill, prereg_costs
-from moneylab.backtest.ledger import DailyRow, Ledger
+from moneylab.backtest.ledger import DailyRow, Ledger, UnfilledRow
 from moneylab.backtest.order_rules import (
     DOC_PUBLIC,
     UNCONFIRMED,
@@ -101,7 +117,19 @@ MIN_ORDER_SOURCE = "https://docs.upbit.com/kr/docs/krw-market-info updatedAt 202
 QTY_STEP_SOURCE = "no source string given (UNCONFIRMED model assumption, as in EXPLORE-1M-01)"
 PRICE_TICK_SOURCE = "https://docs.upbit.com/kr/docs/krw-market-info updatedAt 2026-05-04"
 FSTAR_HI_BPS = Decimal(2000)
+FSTAR_GRID_STEP_BPS = Decimal(50)
 FSTAR_ITERATIONS = 24
+FSTAR_MONOTONE_TOL = 1e-6  # net log return may rise this much between grid points (quantity-step noise)
+FSTAR_JUMP_TOL = 1e-4  # |net(lo) - net(hi)| above this at the final bracket is a jump, not a continuous root
+MEASURE = SCENARIOS["E0"]  # common measurement clock (preregistration "E0 기준 시각(01:00 UTC)으로 잰다")
+QUALITY_WARMUP_DAYS = 60  # = M60 lookback; first signal day of VT-M60
+TERMINAL_LIQUIDATED = "LIQUIDATED"
+TERMINAL_UNLIQUIDATED = "UNLIQUIDATED"
+INTERPRETATION_NOTES = (
+    "1 decision price: current weight and order size (buy KRW, sell quantity) at C_D; p_fill only executes",
+    "2 measurement clock: all metrics of E0, E1, E2 at the E0 reference time 01:00 UTC; virtual exit at M(E+1)",
+    "3 missing fill: no 6.3 substitute -> order pending, filled at the scenario's next reference close",
+)
 
 MODES = ("vt", "m60", "fixed")
 LABELS_REAL = ("DEVELOPMENT_SAMPLE_L1", "IMPLEMENTATION_CHECK", "NOT_A_VERDICT", "COSTS_ASSUMED", "FEE_UNCONFIRMED",
@@ -324,14 +352,31 @@ class VtConfig:
 
 
 @dataclass
+class Order:
+    """An order fixed at the decision: a buy spends `krw` (fee included), a sell sells `quantity` BTC.
+    Both come from the decision price (C_D); the fill price only executes them (interpretation note 1)."""
+    day: datetime  # signal day D of the decision
+    side: str
+    signal_time: datetime
+    order_time: datetime
+    decision_price: Decimal
+    krw: Decimal | None = None
+    quantity: Decimal | None = None
+
+
+@dataclass
 class DayRecord:
     day: datetime
-    ref_time: datetime
+    ref_time: datetime  # common measurement time (E0 reference, 01:00 UTC of D+1)
     target: str | None
-    weight_before: str  # at the decision (daily close C_D)
+    weight_before: str  # at the decision, valued at the decision price
     side: str | None
-    outcome: str  # no_trade / filled / refused:<reason> / fill_bar_missing / missing:<reason> / virtual_exit
-    weight_after: str  # at the reference time valuation
+    outcome: str  # see OUTCOMES in the module docstring
+    weight_after: str  # at the measurement time
+    decision_price: str | None = None
+    order_krw: str | None = None  # buy order fixed at the decision
+    order_qty: str | None = None  # sell order fixed at the decision
+    fill_kind: str | None = None
 
 
 @dataclass
@@ -339,6 +384,11 @@ class VtRun:
     config: VtConfig
     ledger: Ledger
     days: list[DayRecord] = field(default_factory=list)
+    terminal: dict[str, Any] = field(default_factory=lambda: {"status": TERMINAL_LIQUIDATED})
+
+    @property
+    def terminal_ok(self) -> bool:
+        return self.terminal.get("status") == TERMINAL_LIQUIDATED
 
 
 def _check_inputs(daily: Any, hourly: Any, permit: Any) -> None:  # BarSeries (untyped slots)
@@ -358,7 +408,7 @@ def _check_inputs(daily: Any, hourly: Any, permit: Any) -> None:  # BarSeries (u
 
 def simulate_vt(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Sequence[Target], *,
                 permit: Any = None, rules: OrderRules | None = None) -> VtRun:
-    """Run one cell over F..E plus the virtual exit at R(E + 1). `targets` from compute_targets(F, E)."""
+    """Run one cell over F..E plus the virtual exit at M(E + 1). `targets` from compute_targets(F, E)."""
     with localcontext() as ctx:
         ctx.prec = PRECISION
         return _simulate(daily, hourly, cfg, targets, permit, rules or order_rules())
@@ -372,7 +422,8 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
         raise VtError("targets must cover first_day..last_day in order")
     spec = SCENARIOS[cfg.scenario]
     g_end = cfg.g_end
-    valuation_end = spec.ref_time(cfg.last_day + DAY)
+    final = cfg.last_day + DAY
+    valuation_end = MEASURE.ref_time(final)
     if valuation_end > g_end or hourly.last_end < valuation_end:
         raise DataIntegrityError(f"hourly bars end at {utc_iso(hourly.last_end)}, before the valuation end "
                                  f"{utc_iso(valuation_end)}")
@@ -380,30 +431,29 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
     run = VtRun(cfg, ledger)
     cash, qty = cfg.initial_cash, Decimal(0)
     last_price: Decimal | None = None
+    pending: Order | None = None
 
     def bounded(t: datetime, what: str) -> None:
         if t > g_end:
             raise LookAheadError(f"{what} at {utc_iso(t)} is after G_end {utc_iso(g_end)}")
 
-    final = cfg.last_day + DAY
+    def book(order: Order, leg: LegCost, fill_time: datetime, bar_start: datetime, kind: str, virtual: bool) -> None:
+        nonlocal cash, qty
+        row = ledger.add_trade(leg=leg, day=order.day, signal_time=order.signal_time,
+                               order_time=min(order.order_time, fill_time - MINUTE), fill_time=fill_time,
+                               fill_bar_start=bar_start, cash_before=cash, qty_before=qty, virtual=virtual,
+                               scenario=spec.name, fill_kind=kind)
+        cash, qty = row.cash_after, row.qty_after
+
     day = cfg.first_day
     while day <= final:
         last_step = day == final
         decided_at = day + DAY + cfg.confirm_delay
         next_decision = decided_at + DAY
-        order_time = spec.order_time(day)
-        ref_time = spec.ref_time(day)
+        val_time = MEASURE.ref_time(day)
         bounded(decided_at, "decision time")
 
-        val_bar = hourly.last_ended_by(ref_time)
-        if val_bar is not None:
-            bounded(val_bar.end_utc, "valuation bar")
-            price: Decimal | None = val_bar.close
-            source = "ref_close" if val_bar.end_utc == ref_time else "last_close"
-        else:
-            price, source = last_price, "carried"
-
-        # Current weight at the decision: daily close of D (confirmed before decided_at), else last valuation.
+        # Decision price: the daily close C_D (confirmed before decided_at), else the last measured price.
         d_bar = daily.at_start(day)
         p_dec = d_bar.close if d_bar is not None and d_bar.end_utc + cfg.confirm_delay <= decided_at else last_price
         if p_dec is None:
@@ -412,68 +462,130 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
             eq = cash + qty * p_dec
             w_cur = qty * p_dec / eq if eq > 0 else Decimal(0)
             in_cash = qty * p_dec < MIN_ORDER_KRW
+        rec = DayRecord(day, val_time, None, str(w_cur), None, "no_trade", "0",
+                        None if p_dec is None else str(p_dec))
+        fills: list[tuple[Order, LegCost, datetime, datetime, str, bool]] = []
 
         if last_step:
-            tgt: Decimal | None = Decimal(0)
-            tgt_obj = None
+            rec.target = "0"
+            if pending is not None:
+                ledger.cancelled.append(UnfilledRow(pending.day, pending.order_time, pending.side, "virtual_exit"))
+                pending = None
+            if qty > 0:
+                rec.side = "sell"
+                exit_order = Order(day, "sell", decided_at, MEASURE.order_time(day),
+                                   p_dec if p_dec is not None else Decimal(0), quantity=qty)
+                found = find_fill(MEASURE, daily, hourly, day, "sell", val_time, "none")
+                exit_fill: tuple[Decimal, datetime, datetime, str] | None = None
+                if found is not None:
+                    exit_fill = (found.price, found.fill_time, found.bar_start, "virtual_exit")
+                else:
+                    vb = hourly.last_ended_by(val_time)
+                    if vb is not None:
+                        exit_fill = (vb.close, val_time, vb.start_utc, "virtual_fallback")
+                splan = None if exit_fill is None else plan_sell(qty, exit_fill[0], cfg.costs, rules)
+                if exit_fill is None or splan is None or splan.leg is None:
+                    reason = "no_price" if splan is None else str(splan.refused)
+                    rec.outcome = f"virtual_exit_refused:{reason}"
+                    mark = exit_fill[0] if exit_fill is not None else last_price
+                    run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": reason, "quantity": str(qty),
+                                    "value_krw": None if mark is None else str(qty * mark),
+                                    "note": "virtual exit refused (minimum order or no price): the final equity "
+                                            "marks this BTC at the measurement price and no exit cost is charged"}
+                else:
+                    fills.append((exit_order, splan.leg, exit_fill[1], exit_fill[2], exit_fill[3], True))
+                    rec.outcome, rec.fill_kind, rec.order_qty = "virtual_exit", exit_fill[3], str(qty)
+                    if splan.remainder > 0:
+                        run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": "remainder_below_qty_step",
+                                        "quantity": str(splan.remainder),
+                                        "value_krw": str(splan.remainder * exit_fill[0]),
+                                        "note": "quantity below QTY_STEP left after the virtual exit"}
         else:
             tgt_obj = targets[(day - cfg.first_day) // DAY]
             tgt = tgt_obj.weight
-        side = None if tgt is None else rebalance_side(tgt, w_cur, in_cash)
-        if last_step and qty > 0:
-            side = "sell"
-        outcome = ("missing:" + str(tgt_obj.reason)) if (tgt is None and tgt_obj is not None) else "no_trade"
-
-        pending_trade: tuple[Any, datetime, datetime, str] | None = None
-        if side is not None and tgt is not None:
-            found = find_fill(spec, daily, hourly, day, side, next_decision, "none" if last_step else FILL_SUBSTITUTION)
-            fill: tuple[Decimal, datetime, datetime, str] | None = None
-            if found is not None:
-                bounded(found.fill_time, "fill bar")
-                fill = (found.price, found.fill_time, found.bar_start, found.kind)
-            elif last_step and price is not None:
-                fill = (price, ref_time, val_bar.start_utc if val_bar is not None else ref_time, "virtual_fallback")
-            if fill is None:
-                outcome = "fill_bar_missing"
-            else:
-                p_fill = fill[0]
-                equity_f = cash + qty * p_fill
+            rec.target = None if tgt is None else str(tgt)
+            side = None if tgt is None or p_dec is None else rebalance_side(tgt, w_cur, in_cash)
+            if tgt is None:
+                rec.outcome = "missing:" + str(tgt_obj.reason)
+            if pending is not None:
+                if tgt is None or side == pending.side:  # still wanted (or no new information): keep it
+                    rec.outcome, rec.side = "pending_kept", pending.side
+                    side = None
+                else:  # the decision now wants the current holding or the other side: withdraw it
+                    ledger.cancelled.append(UnfilledRow(pending.day, pending.order_time, pending.side,
+                                                        "decision_changed"))
+                    pending = None
+            if side is not None and tgt is not None and p_dec is not None:
+                rec.side = side
+                eq = cash + qty * p_dec
                 if side == "buy":
-                    spend = min(cash, tgt * equity_f - qty * p_fill)
-                    bplan = plan_buy(spend if spend > 0 else Decimal(0), p_fill, cfg.costs, rules)
-                    leg, refused = bplan.leg, bplan.refused
+                    krw = min(cash, tgt * eq - qty * p_dec)
+                    bsub = plan_buy(krw if krw > 0 else Decimal(0), p_dec, cfg.costs, rules)
+                    if bsub.leg is None:
+                        rec.outcome = f"refused:{bsub.refused}"
+                    else:
+                        pending = Order(day, "buy", decided_at, spec.order_time(day), p_dec, krw=krw)
+                        rec.order_krw = str(krw)
                 else:
-                    q_sell = qty if tgt == 0 else min(qty, (qty * p_fill - tgt * equity_f) / p_fill)
-                    splan = plan_sell(q_sell if q_sell > 0 else Decimal(0), p_fill, cfg.costs, rules)
-                    leg, refused = splan.leg, splan.refused
-                if leg is None:
-                    outcome = f"refused:{refused}"
+                    q_want = qty if tgt == 0 else min(qty, (qty * p_dec - tgt * eq) / p_dec)
+                    ssub = plan_sell(q_want if q_want > 0 else Decimal(0), p_dec, cfg.costs, rules)
+                    if ssub.leg is None:
+                        rec.outcome = f"refused:{ssub.refused}"
+                    else:
+                        pending = Order(day, "sell", decided_at, spec.order_time(day), p_dec, quantity=ssub.quantity)
+                        rec.order_qty = str(ssub.quantity)
+
+            if pending is not None:
+                carried = pending.day != day
+                found = find_fill(spec, daily, hourly, day, pending.side, next_decision, FILL_SUBSTITUTION)
+                if found is None:
+                    ledger.unfilled.append(UnfilledRow(pending.day, pending.order_time, pending.side,
+                                                       "fill_bar_missing"))
+                    rec.outcome = "fill_pending"
                 else:
-                    pending_trade = (leg, fill[1], fill[2], fill[3])
-                    outcome = "virtual_exit" if last_step else "filled"
+                    bounded(found.fill_time, "fill bar")
+                    kind = ("next_reference_" + found.kind) if carried else found.kind
+                    leg: LegCost | None
+                    if pending.side == "buy":
+                        assert pending.krw is not None
+                        bplan = plan_buy(pending.krw, found.price, cfg.costs, rules)
+                        leg = bplan.leg
+                        refused = bplan.refused
+                    else:
+                        assert pending.quantity is not None
+                        leg, refused = cfg.costs.sell(pending.quantity, found.price), None
+                    if leg is None:
+                        ledger.unfilled.append(UnfilledRow(pending.day, pending.order_time, pending.side,
+                                                           f"fill_refused:{refused}"))
+                        rec.outcome = f"fill_refused:{refused}"
+                    else:
+                        fills.append((pending, leg, found.fill_time, found.bar_start, kind, False))
+                        rec.outcome, rec.fill_kind = ("filled_carried" if carried else "filled"), kind
+                    pending = None
 
-        def book(trade: tuple[Any, datetime, datetime, str]) -> None:
-            nonlocal cash, qty
-            leg, fill_time, bar_start, kind = trade
-            row = ledger.add_trade(leg=leg, day=day, signal_time=decided_at,
-                                   order_time=min(order_time, fill_time - MINUTE), fill_time=fill_time,
-                                   fill_bar_start=bar_start, cash_before=cash, qty_before=qty, virtual=last_step,
-                                   scenario=spec.name, fill_kind=kind)
-            cash, qty = row.cash_after, row.qty_after
-
+        val_bar = hourly.last_ended_by(val_time)
+        price: Decimal | None
+        if val_bar is not None:
+            bounded(val_bar.end_utc, "valuation bar")
+            price = val_bar.close
+            source = "ref_close" if val_bar.end_utc == val_time else "last_close"
+        else:
+            price, source = last_price, "carried"
         equity_before = cash + qty * price if price is not None else cash
-        if pending_trade is not None and pending_trade[1] <= ref_time:
-            book(pending_trade)
-            pending_trade = None
+        for f in sorted(fills, key=lambda x: x[2]):
+            if f[2] <= val_time:
+                book(*f)
         w_after = "0"
         if price is not None:
             equity = cash + qty * price
-            ledger.add_daily(DailyRow(ref_time, price, source, 1 if qty > 0 else 0, cash, qty, equity_before, equity))
+            ledger.add_daily(DailyRow(val_time, price, source, 1 if qty > 0 else 0, cash, qty, equity_before, equity))
             last_price = price
             w_after = str(qty * price / equity) if equity > 0 else "0"
-        if pending_trade is not None:
-            book(pending_trade)  # substituted fill after the reference time
-        run.days.append(DayRecord(day, ref_time, None if tgt is None else str(tgt), str(w_cur), side, outcome, w_after))
+        for f in sorted(fills, key=lambda x: x[2]):
+            if f[2] > val_time:
+                book(*f)  # E1 / E2 or substituted fill after the measurement time, before the next one
+        rec.weight_after = w_after
+        run.days.append(rec)
         day += DAY
 
     ledger.verify()
@@ -483,7 +595,7 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
 # --- metrics --------------------------------------------------------------------------------------------
 
 def equity_path(run: VtRun) -> tuple[list[datetime], list[float]]:
-    """Reference times and equity levels: the initial cash one day before R(F), then each daily valuation."""
+    """Measurement times and equity levels: the initial cash one day before M(F), then each daily valuation."""
     led = run.ledger
     if not led.daily:
         raise VtError("no daily valuation")
@@ -531,24 +643,71 @@ def drawdown_episodes(times: Sequence[datetime], levels: Sequence[float], top: i
 
 
 def intraday_mdd(run: VtRun, hourly: BarSeries) -> float:
-    """Drawdown from the running daily peak to the low of every hourly bar inside a held interval."""
+    """Drawdown from the running daily peak to the low of every hourly bar while BTC is held. Holdings inside
+    a measurement interval follow the ledger fills (a bar uses the holdings after every fill at or before its
+    start), so substituted, E1 and E2 fills between measurement times are reflected (review MAJOR-05)."""
     led = run.ledger
     times, levels = equity_path(run)
+    trades = sorted(led.trades, key=lambda t: t.fill_time)
+    ti = 0
+    cash, qty = run.config.initial_cash, Decimal(0)
     peak = levels[0]
     worst = 0.0
-    for i, d in enumerate(led.daily):
+    prev_time = times[0]
+    for d in led.daily:
         lo_level = float(d.equity)
-        if i > 0:
-            prev = led.daily[i - 1]
-            if prev.quantity > 0:
-                t = prev.ref_time
-                bar = hourly.first_starting_at_or_after(t)
-                while bar is not None and bar.end_utc <= d.ref_time:
-                    lo_level = min(lo_level, float(prev.cash + prev.quantity * bar.low))
-                    bar = hourly.first_starting_at_or_after(bar.end_utc)
+        bar = hourly.first_starting_at_or_after(prev_time)
+        while bar is not None and bar.end_utc <= d.ref_time:
+            while ti < len(trades) and trades[ti].fill_time <= bar.start_utc:
+                cash, qty = trades[ti].cash_after, trades[ti].qty_after
+                ti += 1
+            if qty > 0:
+                lo_level = min(lo_level, float(cash + qty * bar.low))
+            bar = hourly.first_starting_at_or_after(bar.end_utc)
+        while ti < len(trades) and trades[ti].fill_time <= d.ref_time:
+            cash, qty = trades[ti].cash_after, trades[ti].qty_after
+            ti += 1
         worst = max(worst, 1 - lo_level / peak)
         peak = max(peak, float(d.equity))
+        prev_time = d.ref_time
     return worst
+
+
+def daily_weights(run: VtRun) -> list[Decimal]:
+    """BTC value / equity at every measurement time (exact Decimal)."""
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        return [d.quantity * d.price / d.equity if d.equity > 0 else Decimal(0) for d in run.ledger.daily]
+
+
+def mean_weight(run: VtRun) -> Decimal:
+    """Mean daily weight (exact Decimal, no rounding): the B5 fixed weight of the same cell."""
+    w = daily_weights(run)
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        return sum(w, Decimal(0)) / len(w)
+
+
+def weight_distribution(weights: Sequence[Decimal]) -> dict[str, Any]:
+    """Quantiles (nearest rank) and a histogram of the daily weights (plan step 6, "비중 분포")."""
+    s = sorted(float(w) for w in weights)
+    n = len(s)
+
+    def q(p: float) -> float:
+        return s[min(n - 1, max(0, math.ceil(p * n) - 1))]
+
+    bins = {"0": 0}
+    edges = [i / 10 for i in range(11)]
+    for lo, hi in zip(edges, edges[1:]):
+        bins[f"({lo:.1f},{hi:.1f}]"] = 0
+    for w in s:
+        if w <= 0:
+            bins["0"] += 1
+        else:
+            k = min(9, max(0, math.ceil(w * 10) - 1))
+            bins[f"({edges[k]:.1f},{edges[k + 1]:.1f}]"] += 1
+    return {"n_days": n, "quantiles": {f"p{int(p * 100):02d}": q(p) for p in (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)},
+            "histogram": bins, "rule": "nearest-rank quantiles; bins by daily weight at the measurement time"}
 
 
 def describe(run: VtRun, hourly: BarSeries | None = None) -> dict[str, Any]:
@@ -557,7 +716,8 @@ def describe(run: VtRun, hourly: BarSeries | None = None) -> dict[str, Any]:
     r = log_returns(levels)
     t_days = float(len(r))
     scale = ANNUALIZATION_DAYS / t_days
-    weights = [float(d.quantity * d.price / d.equity) if d.equity > 0 else 0.0 for d in led.daily]
+    weights = daily_weights(run)
+    wf = [float(w) for w in weights]
     held = [d.quantity * d.price >= MIN_ORDER_KRW for d in led.daily]
     mean_equity = sum(levels[1:]) / len(levels[1:])
     trades = [t for t in led.trades if not t.virtual]
@@ -569,20 +729,29 @@ def describe(run: VtRun, hourly: BarSeries | None = None) -> dict[str, Any]:
     mdd = max_drawdown_log(r)["value"]
     outcomes: dict[str, int] = {}
     for rec in run.days:
-        outcomes[rec.outcome] = outcomes.get(rec.outcome, 0) + 1
+        key = rec.outcome.split(":")[0] if rec.outcome.startswith("missing:") else rec.outcome
+        outcomes[key] = outcomes.get(key, 0) + 1
+    kinds: dict[str, int] = {}
+    for t in led.trades:
+        kinds[t.fill_kind] = kinds.get(t.fill_kind, 0) + 1
     out: dict[str, Any] = {
         "first_ref": utc_iso(times[1]), "last_ref": utc_iso(times[-1]), "n_returns": len(r),
+        "measurement_clock": "E0 reference time 01:00 UTC (all scenarios)",
         "annualized_net_log_return": value(ann_net),
         "total_return": value(math.expm1(sum(r))),
         "final_equity_krw": str(led.daily[-1].equity),
+        "terminal": dict(run.terminal),
         "daily_mdd": value(mdd),
         "calmar": value(ann_net / mdd) if mdd else value(None, "zero_drawdown"),
         "top_drawdowns": drawdown_episodes(times, levels),
-        "mean_weight": value(sum(weights) / len(weights)),
-        "max_weight": value(max(weights)),
+        "mean_weight": value(float(mean_weight(run))),
+        "max_weight": value(max(wf)),
+        "weight_distribution": weight_distribution(weights),
         "held_day_fraction": value(sum(held) / len(held)),
         "rebalances": len(trades),
         "legs_including_virtual_exit": len(led.trades),
+        "fill_kinds": dict(sorted(kinds.items())),
+        "unfilled_attempts": len(led.unfilled), "cancelled_orders": len(led.cancelled),
         "annual_turnover": value(notional / mean_equity * scale),
         "costs_krw": {"fee": fees, "slippage": slip, "impact": impact},
         "annual_cost_burden": value((fees + slip + impact) / mean_equity * scale),
@@ -603,24 +772,63 @@ def costs_with_fee(base: CostModel, fee_bps: Decimal) -> CostModel:
     return CostModel(fee_bps, fee_bps, base.slippage_bps, impact_bps=base.impact_bps, fee_basis=base.fee_basis)
 
 
-def break_even_fee_vt(rerun: Callable[[CostModel], VtRun], base: CostModel) -> dict[str, Any]:
-    """f*: symmetric one-way fee with net log return 0 (bisection on full re-runs; kappa, iota fixed)."""
-    net0 = net_log_return(rerun(costs_with_fee(base, Decimal(0))))
-    if net0 <= 0:
-        return value(None, "net_nonpositive_at_zero_fee", value_bps=None, net_at_zero_fee=net0)
-    hi = FSTAR_HI_BPS
-    if net_log_return(rerun(costs_with_fee(base, hi))) > 0:
-        return value(None, f"above_{hi}_bp", value_bps=None, net_at_zero_fee=net0)
-    lo = Decimal(0)
+def break_even_fee_curve(net_at: Callable[[Decimal], float]) -> dict[str, Any]:
+    """f* with root checks (review MAJOR-04). `net_at(fee_bps)` is the net log return of a full re-run.
+
+    1. Grid 0, 50, ..., 2000 bp. Net at 0 must be > 0, else no f*.
+    2. Sign changes on the grid (downward: > 0 then <= 0; upward: <= 0 then > 0) and monotonicity
+       (net never rises by more than FSTAR_MONOTONE_TOL between grid points).
+    3. Bisection inside the first downward bracket; the result keeps net(lo) > 0 >= net(hi).
+    4. Continuity at the root: |net(lo) - net(hi)| <= FSTAR_JUMP_TOL, else the root is a jump (for example
+       an order crossing the minimum order or a changed trade path), not a zero of a continuous curve.
+    classification: "root" (verified), "discontinuous", "non_monotone" (grid reported; value = first
+    crossing), "above_2000_bp" or "net_nonpositive_at_zero_fee"."""
+    grid = [FSTAR_GRID_STEP_BPS * i for i in range(int(FSTAR_HI_BPS / FSTAR_GRID_STEP_BPS) + 1)]
+    nets = [net_at(f) for f in grid]
+    curve = [{"fee_bps": float(f), "net": n} for f, n in zip(grid, nets)]
+    down = [i for i in range(1, len(nets)) if nets[i - 1] > 0 >= nets[i]]
+    up = [i for i in range(1, len(nets)) if nets[i - 1] <= 0 < nets[i]]
+    monotone = all(nets[i] <= nets[i - 1] + FSTAR_MONOTONE_TOL for i in range(1, len(nets)))
+    common = {"net_at_zero_fee": nets[0], "grid": curve, "grid_step_bps": float(FSTAR_GRID_STEP_BPS),
+              "downward_crossings": len(down), "upward_crossings": len(up), "monotone_on_grid": monotone}
+    if nets[0] <= 0:
+        return value(None, "net_nonpositive_at_zero_fee", value_bps=None, classification="net_nonpositive_at_zero_fee",
+                     verified_root=False, **common)
+    if not down:
+        return value(None, f"above_{FSTAR_HI_BPS}_bp", value_bps=None, classification=f"above_{FSTAR_HI_BPS}_bp",
+                     verified_root=False, **common)
+    i = down[0]
+    lo, hi, net_lo, net_hi = grid[i - 1], grid[i], nets[i - 1], nets[i]
     for _ in range(FSTAR_ITERATIONS):
         mid = (lo + hi) / 2
-        if net_log_return(rerun(costs_with_fee(base, mid))) > 0:
-            lo = mid
+        n = net_at(mid)
+        if n > 0:
+            lo, net_lo = mid, n
         else:
-            hi = mid
+            hi, net_hi = mid, n
+    jump = net_lo - net_hi
+    sign_ok = net_lo > 0 >= net_hi
+    continuous = jump <= FSTAR_JUMP_TOL
+    if not monotone or len(down) > 1 or up:
+        cls, reason = "non_monotone", "non_monotone_grid_first_crossing_reported"
+    elif not continuous:
+        cls, reason = "discontinuous", "jump_at_boundary"
+    else:
+        cls, reason = "root", None
     f_bps = float((lo + hi) / 2)
-    return value(f_bps / float(BP), value_bps=f_bps, net_at_zero_fee=net0, method="bisection",
-                 iterations=FSTAR_ITERATIONS, kappa_bps=str(base.slippage_bps), impact_bps=str(base.impact_bps))
+    return value(f_bps / float(BP), reason, value_bps=f_bps, classification=cls,
+                 verified_root=cls == "root" and sign_ok, bracket_bps=[float(lo), float(hi)],
+                 net_at_bracket=[net_lo, net_hi], jump=jump, method="grid_then_bisection",
+                 iterations=FSTAR_ITERATIONS, **common)
+
+
+def break_even_fee_vt(rerun: Callable[[CostModel], VtRun], base: CostModel) -> dict[str, Any]:
+    """f*: symmetric one-way fee with net log return 0 over full re-runs (kappa, iota, scenario, targets fixed)."""
+    def net_at(fee_bps: Decimal) -> float:
+        return net_log_return(rerun(costs_with_fee(base, fee_bps)))
+    out = break_even_fee_curve(net_at)
+    out.update(kappa_bps=str(base.slippage_bps), impact_bps=str(base.impact_bps))
+    return out
 
 
 # --- the development-sample run ----------------------------------------------------------------------------
@@ -632,6 +840,12 @@ def sample_days(daily: BarSeries) -> tuple[datetime, datetime]:
     if last < first:
         raise VtError("the development sample is too short")
     return first, last
+
+
+def quality_spec() -> ScreenSpec:
+    """ECON-SCREEN-V06-03 quality checks with their locked thresholds and the VT-M60 warmup (60 days, the M60
+    lookback) instead of the 120 days of the screen, so Q4 covers the VT-M60 evaluation (review MAJOR-06)."""
+    return replace(LOCKED_SPEC, warmup_days=QUALITY_WARMUP_DAYS)
 
 
 def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries (untyped slots)
@@ -670,6 +884,7 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
         reasons[k] = acc
 
     cells = []
+    unliquidated = []
     for vol in TARGET_VOLS:
         for scenario in SCENARIOS_USED:
             for capital in CAPITALS:
@@ -678,18 +893,29 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
                     note(f"sigma*={vol} {scenario} C={capital} fee={fee}")
                     vt_run = cell(costs, scenario, capital, vt_targets[str(vol)])
                     vt_desc = describe(vt_run, hourly)
-                    w_mean = Decimal(repr(vt_desc["mean_weight"]["value"])).quantize(Decimal("0.000001"))
-                    b5 = describe(cell(costs, scenario, capital, targets(f"fixed{w_mean}", "fixed", None, w_mean)))
-                    b2 = describe(cell(costs, scenario, capital, hold_targets))
-                    m60 = describe(cell(costs, scenario, capital, m60_targets))
+                    w_mean = mean_weight(vt_run)  # exact, no rounding (review MINOR-03)
+                    b5_run = cell(costs, scenario, capital, targets(f"fixed{w_mean}", "fixed", None, w_mean))
+                    runs = {"vt_m60": vt_run, "b5_fixed_weight": b5_run,
+                            "b2_hold": cell(costs, scenario, capital, hold_targets),
+                            "m60_unit": cell(costs, scenario, capital, m60_targets)}
+                    for name, rr in runs.items():
+                        if not rr.terminal_ok:
+                            unliquidated.append({"sigma_target": str(vol), "scenario": scenario,
+                                                 "capital_krw": str(capital), "fee_bps": fee, "strategy": name,
+                                                 **rr.terminal})
                     cells.append({
                         "sigma_target": str(vol), "judged_sigma": vol == TARGET_VOL_JUDGED, "scenario": scenario,
                         "capital_krw": str(capital), "fee_bps": fee, "judged_cell": (
                             vol == TARGET_VOL_JUDGED and scenario == SCENARIO_JUDGED and fee == FEE_JUDGED_BPS
                             and capital == CAPITAL_JUDGED),
                         "costs": costs.to_dict(), "capacity_verified": verified,
-                        "vt_m60": vt_desc, "b5_fixed_weight": {"weight": str(w_mean), **b5},
-                        "b2_hold": b2, "b3_cash": {"annualized_net_log_return": value(0.0)}, "m60_unit": m60,
+                        "vt_m60": vt_desc,
+                        "b5_fixed_weight": {"weight": str(w_mean), "weight_source": "mean_weight(vt_m60 run, same cell)",
+                                            **describe(b5_run, hourly)},
+                        "b2_hold": describe(runs["b2_hold"], hourly),
+                        "b3_cash": {"annualized_net_log_return": value(0.0), "total_return": value(0.0),
+                                    "daily_mdd": value(0.0), "mean_weight": value(0.0), "rebalances": 0},
+                        "m60_unit": describe(runs["m60_unit"], hourly),
                     })
     fstar = []
     for vol in TARGET_VOLS:
@@ -705,6 +931,7 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
         "labels": list(LABELS_REAL if real else LABELS_SYNTHETIC),
         "note": "development-sample implementation check (L1, prices already known); not a verdict. "
                 "Return figures are not a reason to change any value or rule.",
+        "interpretation_notes": list(INTERPRETATION_NOTES),
         "sample": {"first_signal_day": utc_iso(first), "last_signal_day": utc_iso(last),
                    "g_end": utc_iso(last + 3 * DAY), "dev_end": utc_iso(DEV_END),
                    "daily_bars": len(daily), "hourly_bars": len(hourly),
@@ -716,7 +943,12 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
                       "min_order_krw": str(MIN_ORDER_KRW), "qty_step": str(QTY_STEP),
                       "fill_substitution": FILL_SUBSTITUTION, "fees_bps": list(FEES_BPS),
                       "capitals_krw": [str(c) for c in CAPITALS], "scenarios": list(SCENARIOS_USED),
-                      "target_vols": [str(v) for v in TARGET_VOLS]},
+                      "target_vols": [str(v) for v in TARGET_VOLS], "measurement_clock": "E0 01:00 UTC",
+                      "quality_warmup_days": QUALITY_WARMUP_DAYS,
+                      "fstar": {"grid_step_bps": float(FSTAR_GRID_STEP_BPS), "hi_bps": float(FSTAR_HI_BPS),
+                                "iterations": FSTAR_ITERATIONS, "monotone_tol": FSTAR_MONOTONE_TOL,
+                                "jump_tol": FSTAR_JUMP_TOL}},
         "missing_target_days": missing, "missing_target_reasons": reasons,
+        "terminal_unliquidated": unliquidated,
         "cells": cells, "break_even_fee": fstar,
     }
