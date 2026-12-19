@@ -1605,3 +1605,30 @@ def test_pathtoken02_t14_junction(root, monkeypatch):
                 os.rmdir(directory)
             except FileNotFoundError:
                 pass
+
+
+@pytest.mark.parametrize("separator", ["=", " "], ids=["equals", "space"])
+@pytest.mark.parametrize("value, expected", [
+    ('"C:/other"/.claude/hooks', PATH_DENY),
+    ('"C:/some path"/.claude/hooks', PATH_DENY),
+    ("'C:/other'/.claude/hooks", PATH_DENY),
+    ("C:/other/docs/.", PATH_DENY),
+    ("C:/other/docs/", PATH_DENY),
+    ("C:/other//docs", PATH_DENY),
+    ("C:/other/./docs", PATH_DENY),
+    ('"C:/mltmp/pytest-bt"/x', BT_ASK),
+    ("C:/other/docs/../x", BT_ASK),
+    ("C:/other/docs/x/..", PATH_DENY),
+], ids=[f"row-{n}" for n in range(1, 11)])
+def test_pathtoken02_t15_values(separator, value, expected):
+    cmd = f"python -m pytest --basetemp{separator}{value}"
+    assert shell("Bash", cmd, REPO) == expected
+
+
+@pytest.mark.parametrize("cmd, expected", [
+    ("python -m pytest --basetemp=C:/mltmp/pytest-bt/a//b", BT_ASK),
+    ('git commit -m "mention --basetemp=.claude"', ("ask", "git-commit")),
+    ('git commit -m "x" && python -m pytest --basetemp=C:/other/.claude/hooks', PATH_DENY),
+], ids=["row-11", "row-12", "row-13"])
+def test_pathtoken02_t15_commands(cmd, expected):
+    assert shell("Bash", cmd, REPO) == expected

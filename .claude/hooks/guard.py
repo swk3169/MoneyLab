@@ -22,6 +22,7 @@ Standard library only. Keep the rules in sync with docs/agent_workflow.md.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -556,6 +557,9 @@ def _basetemp_location(value: str, root: Path | None) -> str:
 
 
 def _allowed_basetemp(value: str) -> bool:
+    # R1 checks original components: plain_text would hide backslashes and //.
+    if "\\" in value or "//" in value:
+        return False
     prefix = BASETEMP_ROOT.as_posix().lower() + "/"
     if not value.lower().startswith(prefix):
         return False
@@ -566,22 +570,71 @@ def _allowed_basetemp(value: str) -> bool:
             and _basetemp_location(value, None) == PASS)
 
 
+def _word_end(text: str, start: int) -> int:
+    # R7: closing a quote does not end the word. Keep the original spelling
+    # for R1, including unmatched quotes, without evaluating substitutions.
+    quote = ""
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'" and i + 1 < len(text):
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch.isspace() or ch in ";&|<>()":
+            break
+        i += 1
+    return i
+
+
+def _basetemp_command(cmd: str) -> str:
+    # R6: reuse normalize's leading git commit and message patterns, not -F.
+    # Limit removal to that command so later programs' -m arguments survive.
+    if not re.match(r"\s*git\s+commit\b", cmd):
+        return cmd
+    i = 0
+    while i < len(cmd):
+        if cmd[i] in ";&|\r\n":
+            break
+        heredoc = _HEREDOC.match(cmd, i)
+        if heredoc:
+            i = heredoc.end()
+        elif cmd[i].isspace() or cmd[i] in "<>()":
+            i += 1
+        else:
+            i = _word_end(cmd, i)
+    return _COMMIT_MSG.sub(" ", _HEREDOC.sub(" ", cmd[:i])) + cmd[i:]
+
+
 def _basetemp_values(text: str) -> list[str]:
     values = []
     for option in _BT_OPTION.finditer(text):
-        rest = text[option.end():]
-        rest = rest[1:] if rest.startswith("=") else rest.lstrip()
-        if rest.startswith(("'", '"')):
-            end = rest.find(rest[0], 1)
-            values.append(rest if end < 0 else rest[:end + 1])
+        start = option.end()
+        if text.startswith("=", start):
+            start += 1
         else:
-            values.append(re.match(r"[^\s;&|<>]*", rest).group())
+            while start < len(text) and text[start].isspace():
+                start += 1
+        values.append(text[start:_word_end(text, start)])
     return values
+
+
+def _protected_basetemp_name(path: str) -> bool:
+    # Prefixes of PROTECTED: settings/hooks/skills, raw, config and test
+    # files, workflow/preregistration and task contracts (one variable ID).
+    # Include .github as required by R3(a2-i).
+    return _protected_word(path) or bool(re.search(
+        r"(?:^|/)(?:\.claude|\.github|configs|tests|data|docs(?:/tasks(?:/[^/]+)?)?)$", path))
 
 
 def _basetemp_decision(cmd: str, root: Path) -> str:
     # Extract before executable shortening and git folding. Keep raw spelling for
     # R1 and quoted paths, and detect options revealed only by plain_text.
+    cmd = _basetemp_command(cmd)
     plain = plain_text(cmd)
     if "--basetemp" not in plain and "--basetemp" not in cmd.lower():
         return PASS
@@ -589,14 +642,17 @@ def _basetemp_decision(cmd: str, root: Path) -> str:
     folded = _basetemp_values(plain)
     result = ASK if not raw or len(raw) != len(folded) else PASS
     for value in raw + (folded if len(raw) != len(folded) else []):
-        path = plain_text(value).rstrip("/")
-        # Prefixes of PROTECTED: settings/hooks/skills, raw, config and test
-        # files, workflow/preregistration and task contracts (one variable ID).
-        # Include .github as required by R3(a2-i).
-        if _protected_word(value) or re.search(
-                r"(?:^|/)(?:\.claude|\.github|configs|tests|data|docs(?:/tasks(?:/[^/]+)?)?)$", path):
+        # V' drops empty and dot components. V" also folds parents lexically
+        # with Windows drive semantics. Neither check resolves filesystem links.
+        spelling = value.replace('"', "").replace("'", "").replace("\\", "/")
+        parts = [p for p in plain_text(value).split("/") if p not in ("", ".")]
+        path = "/".join(parts)
+        if _protected_word(value) or _protected_basetemp_name(path):
             return DENY
-        spelling = value.strip("'\"").replace("\\", "/")
+        if ".." in parts:
+            if _protected_basetemp_name(ntpath.normpath(path).replace("\\", "/")):
+                return DENY
+            result = ASK
         location = _basetemp_location(spelling, root)
         if location == DENY:
             return DENY
