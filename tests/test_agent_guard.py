@@ -1581,7 +1581,7 @@ def test_pathtoken02_t14_junction(root, monkeypatch):
     import _winapi
     import tempfile
 
-    temp = Path(tempfile.mkdtemp())
+    temp = Path(tempfile.mkdtemp()).resolve()
     base = temp / "allowed"
     target = temp / "target"
     try:
