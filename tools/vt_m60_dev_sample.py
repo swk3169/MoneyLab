@@ -128,7 +128,7 @@ def main(argv: list[str]) -> int:
     sums = "".join(f"{sha256_file(out_root / n)}  {n}\n" for n in sorted(files))
     atomic_write_bytes(out_root / "SHA256SUMS.txt", sums.encode("utf-8"))
     print(sums, end="")
-    print(f"terminal UNLIQUIDATED runs: {len(result['terminal_unliquidated'])}", flush=True)
+    print(f"terminal runs not LIQUIDATED: {len(result['terminal_unliquidated'])}", flush=True)
     print(f"done in {manifest['seconds']} s: {out_root}", flush=True)
     return 0
 

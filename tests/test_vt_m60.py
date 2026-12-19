@@ -361,9 +361,10 @@ def test_break_even_fee_root_is_verified_and_jumps_are_classified():
     """MAJOR-04: sign change, continuity and monotonicity are checked; a jump or a second crossing is reported."""
     lin = vt.break_even_fee_curve(lambda f: 1.0 - float(f) / 300)
     assert lin["classification"] == "root" and lin["verified_root"] and lin["reason"] is None
+    assert abs(lin["residual_net_at_value"]) <= vt.FSTAR_RESIDUAL_TOL
     assert lin["value_bps"] == pytest.approx(300, abs=1e-3) and lin["net_at_bracket"][0] > 0 >= lin["net_at_bracket"][1]
     step = vt.break_even_fee_curve(lambda f: 0.5 - float(f) / 10_000 if f < Decimal("909.09") else -0.01)
-    assert step["classification"] == "discontinuous" and not step["verified_root"]
+    assert step["classification"] == "jump" and not step["verified_root"]
     assert step["value_bps"] == pytest.approx(909.09, abs=1e-3) and step["jump"] > vt.FSTAR_JUMP_TOL
     wave = vt.break_even_fee_curve(lambda f: 1.0 - float(f) / 300 if f < 600 else (float(f) - 1000) / 300)
     assert wave["classification"] == "non_monotone" and wave["upward_crossings"] == 1 and not wave["verified_root"]
@@ -445,3 +446,78 @@ def test_weight_distribution_is_reported():
     weights = sorted(float(w) for w in vt.daily_weights(res))
     assert wd["n_days"] == len(weights) == sum(wd["histogram"].values())
     assert wd["quantiles"]["p00"] == weights[0] and wd["quantiles"]["p100"] == weights[-1]
+
+
+# --- review 2 regressions (PR #73: MAJOR-07..09, MINOR-05..06; MAJOR-01/03/04 remaining points) ---------------
+
+def test_buy_minimum_is_checked_once_at_the_decision_price():
+    """MAJOR-07 (MAJOR-01 remaining): a 5,000 KRW buy accepted at C_D = 50.0M fills at 51.0M with its KRW
+    notional kept; the floored quantity is worth 4,999.53 KRW at the fill, and is not refused again."""
+    closes = [50_000_000] * 100
+    first = START + 60 * DAY
+    daily, hourly = series(closes, hour_close={first + DAY: 51_000_000})  # the E0 fill bar of F
+    rules = vt.order_rules()
+    assert rules.min_order_krw is not None and rules.min_order_krw.value == vt.MIN_ORDER_KRW
+    assert vt.plan_buy(Decimal(5000), Decimal(50_000_000), ZERO, rules).leg is not None  # accepted at C_D
+    assert vt.plan_buy(Decimal(5000), Decimal(51_000_000), ZERO, rules).leg is None  # the old second check
+    res, _ = manual(daily, hourly, ["1", None, None], cash=Decimal(5000))
+    assert res.days[0].order_krw == "5000" and res.days[0].outcome == "filled"
+    buy = res.ledger.trades[0]
+    assert buy.side == "buy" and buy.ref_price == Decimal(51_000_000)
+    assert buy.quantity == Decimal("0.00009803")
+    assert buy.cash_before - buy.cash_after == Decimal("0.00009803") * Decimal(51_000_000)  # 4,999.53 KRW
+    assert not res.ledger.unfilled
+    # the minimum still applies at the decision: 4,999 KRW is refused there
+    small, _ = manual(daily, hourly, ["1", None, None], cash=Decimal(4999))
+    assert small.days[0].outcome == "refused:below_min_order" and not small.ledger.trades
+
+
+def test_break_even_fee_is_unavailable_when_a_rerun_is_not_liquidated():
+    """MAJOR-08 (MAJOR-03 remaining): f* never turns an UNLIQUIDATED re-run into a number."""
+    closes = [50_000_000] * 61 + [int(50_000_000 * (1 - 0.02 * i)) for i in range(1, 40)]
+    daily, hourly = series(closes)
+    first = daily.first_start + 60 * DAY
+    tg = [vt.Target(first + i * DAY, None, None, Decimal("0.3") if i == 0 else None, None if i == 0 else "test")
+          for i in range(31)]
+    base, _ = prereg_costs(25, "E0", Decimal(1_000_000))
+
+    def rerun(c):
+        return vt.simulate_vt(daily, hourly, vt.VtConfig(first, first + 30 * DAY, Decimal(20_000), c), tg)
+
+    assert not rerun(base).terminal_ok
+    f = vt.break_even_fee_vt(rerun, base)
+    assert f["value"] is None and f["value_bps"] is None and not f["verified_root"]
+    assert f["classification"] == "unavailable_unliquidated_rerun" and f["reason"] == "unliquidated_rerun"
+    assert f["unliquidated_fees_bps"] and f["unliquidated_reruns"][0]["status"] == vt.TERMINAL_UNLIQUIDATED
+    # one unliquidated evaluation inside the bisection is enough
+    mid = vt.break_even_fee_curve(lambda fee: None if Decimal(250) < fee < Decimal(300) else 1.0 - float(fee) / 275)
+    assert mid["value"] is None and mid["failed_stage"] == "bisection"
+
+
+def test_small_jump_without_a_zero_is_not_a_verified_root():
+    """MAJOR-09 (MAJOR-04 remaining) and MINOR-05: a step of 8e-5 (below FSTAR_JUMP_TOL) has no zero; the
+    residual at the returned fee rejects it, and the reason survives next to the numeric value."""
+    f = vt.break_even_fee_curve(lambda fee: 0.00004 if fee < Decimal(325) else -0.00004)
+    assert f["jump"] < vt.FSTAR_JUMP_TOL and f["downward_crossings"] == 1 and f["monotone_on_grid"]
+    assert abs(f["residual_net_at_value"]) > vt.FSTAR_RESIDUAL_TOL
+    assert f["classification"] == "jump" and not f["verified_root"]
+    assert f["value_bps"] == pytest.approx(325, abs=1e-3)
+    assert f["reason"] is None and f["classification_reason"] == "residual_or_bracket_jump_above_tolerance"
+    assert f["grid_caveat"] == vt.FSTAR_GRID_CAVEAT
+    wave = vt.break_even_fee_curve(lambda fee: 1.0 - float(fee) / 300 if fee < 600 else (float(fee) - 1000) / 300)
+    assert wave["classification_reason"] == "non_monotone_grid_first_crossing_reported"
+
+
+def test_missing_final_e0_bar_fails_closed():
+    """MINOR-06: no final E0 fill bar -> EXIT_BAR_MISSING, no exit at an earlier close."""
+    closes = [50_000_000] * 100
+    first = START + 60 * DAY
+    exit_bar = first + 4 * DAY  # weights F..F+2, final step F+3, its E0 fill bar starts at F+4 00:00
+    daily, hourly = series(closes, skip_hours={exit_bar})
+    res, _ = manual(daily, hourly, ["1", None, None])
+    assert res.days[-1].outcome == "virtual_exit_refused:exit_bar_missing"
+    assert res.terminal["status"] == vt.TERMINAL_EXIT_BAR_MISSING and not res.terminal_ok
+    assert not any(t.virtual for t in res.ledger.trades) and res.ledger.daily[-1].quantity > 0
+    assert res.terminal["mark_bar_end"] == utc_iso(exit_bar)
+    ok, _ = manual(*series(closes), ["1", None, None])
+    assert ok.terminal_ok and ok.ledger.trades[-1].virtual
