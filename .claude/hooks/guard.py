@@ -22,9 +22,11 @@ Standard library only. Keep the rules in sync with docs/agent_workflow.md.
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -351,6 +353,7 @@ SCRIPT_RUN = (r"(^|[\s;&|(])(python[\d.]*|py|bash|sh|node|pwsh|powershell)\s+((-
               r"|(^|[;&|(]\s*)(&\s*)?(?P<direct>[^\s;&|()]+\.(ps1|sh|bat|cmd))(?=[\s;&|)]|$)")
 
 ASK_RULES: list[tuple[str, str]] = [
+    ("basetemp", r"(?<!\S)--basetemp(?==|\s|$)"),
     ("git-commit", r"\bgit\s+commit\b"),
     ("git-push", r"\bgit\s+push\b"),
     ("git-history", r"\bgit\s+(merge|rebase|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash)\b"
@@ -498,6 +501,166 @@ def _protected_word(word: str) -> bool:
                 or re.search(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)", path))
 
 
+BASETEMP_ROOT = Path("C:/mltmp/pytest-bt")
+_BT_OPTION = re.compile(r"(?<![\w-])--basetemp(?==|\s|$)", re.I)
+
+
+def _ordinary(path: Path):
+    # lstat each component before descending. Windows reparse tags include junctions
+    # which are not necessarily symlinks. Missing components need no further probes.
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("indirect path")
+    return info
+
+
+def _basetemp_location(value: str, root: Path | None) -> str:
+    path = Path(os.path.normpath(value))
+    # On POSIX the synthetic Windows drive used by the policy cannot exist.
+    if os.name != "nt" and re.match(r"^[a-z]:/", value, re.I):
+        return PASS
+    if not path.is_absolute() or value.startswith("//"):
+        return ASK
+    if root is not None and (path == root or path in root.parents):
+        return DENY
+    try:
+        for part in (*reversed(path.parents), path):
+            if _ordinary(part) is None:
+                return PASS
+        if root is None:
+            return PASS
+        # Only V/.git and V/child/.git count, including worktree marker files.
+        # Never recurse into grandchildren or traverse an indirect child.
+        def marker(folder):
+            info = _ordinary(folder / ".git")
+            return info and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+
+        if marker(path):
+            return DENY
+        result = PASS
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    child = Path(entry.path)
+                    info = _ordinary(child)
+                    if info and stat.S_ISDIR(info.st_mode) and marker(child):
+                        return DENY
+                except OSError:
+                    result = ASK
+        return result
+    except (OSError, ValueError):
+        return ASK
+
+
+def _allowed_basetemp(value: str) -> bool:
+    # R1 checks original components: plain_text would hide backslashes and //.
+    if "\\" in value or "//" in value:
+        return False
+    prefix = BASETEMP_ROOT.as_posix().lower() + "/"
+    if not value.lower().startswith(prefix):
+        return False
+    parts = value[len(prefix):].removesuffix("/").split("/")
+    return (all(re.fullmatch(r"[a-zA-Z0-9._-]+", part) for part in parts)
+            and not any(part.lower() in (".", "..", ".claude", ".git", ".venv") for part in parts)
+            and not _protected_word(value)
+            and _basetemp_location(value, None) == PASS)
+
+
+def _word_end(text: str, start: int) -> int:
+    # R7: closing a quote does not end the word. Keep the original spelling
+    # for R1, including unmatched quotes, without evaluating substitutions.
+    quote = ""
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'" and i + 1 < len(text):
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch.isspace() or ch in ";&|<>()":
+            break
+        i += 1
+    return i
+
+
+def _basetemp_command(cmd: str) -> str:
+    # R6: reuse normalize's leading git commit and message patterns, not -F.
+    # Limit removal to that command so later programs' -m arguments survive.
+    if not re.match(r"\s*git\s+commit\b", cmd):
+        return cmd
+    i = 0
+    while i < len(cmd):
+        if cmd[i] in ";&|\r\n":
+            break
+        heredoc = _HEREDOC.match(cmd, i)
+        if heredoc:
+            i = heredoc.end()
+        elif cmd[i].isspace() or cmd[i] in "<>()":
+            i += 1
+        else:
+            i = _word_end(cmd, i)
+    return _COMMIT_MSG.sub(" ", _HEREDOC.sub(" ", cmd[:i])) + cmd[i:]
+
+
+def _basetemp_values(text: str) -> list[str]:
+    values = []
+    for option in _BT_OPTION.finditer(text):
+        start = option.end()
+        if text.startswith("=", start):
+            start += 1
+        else:
+            while start < len(text) and text[start].isspace():
+                start += 1
+        values.append(text[start:_word_end(text, start)])
+    return values
+
+
+def _protected_basetemp_name(path: str) -> bool:
+    # Prefixes of PROTECTED: settings/hooks/skills, raw, config and test
+    # files, workflow/preregistration and task contracts (one variable ID).
+    # Include .github as required by R3(a2-i).
+    return _protected_word(path) or bool(re.search(
+        r"(?:^|/)(?:\.claude|\.github|configs|tests|data|docs(?:/tasks(?:/[^/]+)?)?)$", path))
+
+
+def _basetemp_decision(cmd: str, root: Path) -> str:
+    # Extract before executable shortening and git folding. Keep raw spelling for
+    # R1 and quoted paths, and detect options revealed only by plain_text.
+    cmd = _basetemp_command(cmd)
+    plain = plain_text(cmd)
+    if "--basetemp" not in plain and "--basetemp" not in cmd.lower():
+        return PASS
+    raw = _basetemp_values(cmd)
+    folded = _basetemp_values(plain)
+    result = ASK if not raw or len(raw) != len(folded) else PASS
+    for value in raw + (folded if len(raw) != len(folded) else []):
+        # V' drops empty and dot components. V" also folds parents lexically
+        # with Windows drive semantics. Neither check resolves filesystem links.
+        spelling = value.replace('"', "").replace("'", "").replace("\\", "/")
+        parts = [p for p in plain_text(value).split("/") if p not in ("", ".")]
+        path = "/".join(parts)
+        if _protected_word(value) or _protected_basetemp_name(path):
+            return DENY
+        if ".." in parts:
+            if _protected_basetemp_name(ntpath.normpath(path).replace("\\", "/")):
+                return DENY
+            result = ASK
+        location = _basetemp_location(spelling, root)
+        if location == DENY:
+            return DENY
+        if location == ASK or not _allowed_basetemp(value):
+            result = ASK
+    return result
+
+
 def _literal_path(word: str, *, allow_dash: bool = False, allow_colon: bool = False) -> bool:
     return bool(word) and (allow_dash or not word.startswith("-")) and (allow_colon or not word.startswith(":"))
 
@@ -574,6 +737,9 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     controlled = _controlled_read(raw, c, bash)
     if controlled is not None:
         return controlled
+    basetemp = _basetemp_decision(cmd, root)
+    if basetemp == DENY:
+        return Decision(DENY, "protected-path", "basetemp would replace a protected path")
     if re.search(PROTECTED, c):
         # locked/: hashing or listing is allowed, any other access is not
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
@@ -584,7 +750,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     for rule, pattern in ASK_RULES:
-        if re.search(pattern, c):
+        matches = basetemp == ASK if rule == "basetemp" else re.search(pattern, c)
+        if matches:
             return Decision(ASK, rule, f"guard rule '{rule}' needs user approval")
     if re.search(INLINE_CODE, c) and re.search(INLINE_EFFECT, c):
         return Decision(ASK, "inline-code", "inline code that can change files or run other code")
@@ -657,10 +824,6 @@ def _check_command_operation(raw: str, bash: bool) -> str | None:
         elif name == "PYTHONDONTWRITEBYTECODE":
             if value != "1":
                 return None
-        elif name in ("PYTHONPATH", "MYPYPATH"):
-            if not _check_path_token(value) or _protected_word(value):
-                return None
-            replacements[index] = name + "="
         else:
             return None
         env_names.add(name)
@@ -712,7 +875,7 @@ def _check_command_operation(raw: str, bash: bool) -> str | None:
                     index += 1
                 elif key == "--basetemp":
                     path = option[len("--basetemp="):]
-                    if not _check_path_token(path) or _protected_word(path):
+                    if not _allowed_basetemp(path):
                         return None
                     replacements[index] = "--basetemp="
                     index += 1
@@ -752,6 +915,8 @@ def _compound_protected_mutation(raw: str, bash: bool) -> bool:
     if quote:
         return False
     segments.append(raw[start:])
+    if len(segments) > 1 and not segments[-1].strip() and raw.rstrip(" \t").endswith(";"):
+        segments.pop()  # Only the final semicolon gap; internal gaps still fail.
     parsed = [_simple_bash_words(segment, bash, allow_markers=True) for segment in segments]
     if any(words is None for words in parsed):
         return False

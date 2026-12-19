@@ -53,7 +53,7 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 
 - 명령 deny 규칙 (`DENY_RULES`): `clock`, `registry`, `power`, `git`, `trading`, `env`, `exec`, `hooks`
 - 명령 ask 규칙 (`ASK_RULES`): `git-commit`, `git-push`, `git-history`, `git-config`, `github`, `deps`, `schedule`,
-  `recursive-delete`
+  `recursive-delete`, `basetemp`
 - 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script` (ask)
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
   `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)
@@ -95,8 +95,12 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
   전체 문자열에 따옴표, 백슬래시, `$`, 백틱, `;`, 파이프, redirect, 괄호, glob, `~`, `!`, `#`, CR·LF를 허용하지 않는다.
   공백·탭으로 나눈 독립 토큰 `&&`는 최대 하나이고, 앞 구간은 정확히 `cd PATH`여야 한다. 단독 `&`는 허용하지 않는다.
   PATH는 ASCII 드라이브 절대 경로 또는 영숫자·밑줄·점으로 시작하는 상대 경로이며, 구성 문자는 영숫자·밑줄·점·슬래시·
-  하이픈뿐이다. `..` 구성요소와 드라이브 밖 `:`는 허용하지 않는다. cd·환경 경로·basetemp는 보호 단어가 아니어야 한다.
-  환경 할당은 이름마다 한 번씩 `COLUMNS`(1–9999), `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=PATH`, `MYPYPATH=PATH`만 받는다.
+  하이픈뿐이다. `..` 구성요소와 드라이브 밖 `:`는 허용하지 않는다. cd 경로는 보호 단어가 아니어야 한다.
+  basetemp는 정규화 기준 `c:/mltmp/pytest-bt/<성분>(/<성분>)*` 하위 폴더만 허용하며 끝 `/` 하나를 허용한다.
+  각 성분은 `[a-z0-9._-]+`이고 `.`, `..`, `.claude`, `.git`, `.venv`가 아니어야 하며 보호 경로도 아니어야 한다.
+  허용 루트 자체·다른 폴더·상대 경로·다른 드라이브·`/c/mltmp/…`·따옴표·변수·glob 값은 허용하지 않는다.
+  환경 할당은 이름마다 한 번씩 `COLUMNS`(1–9999), `PYTHONDONTWRITEBYTECODE=1`만 받는다.
+  `PYTHONPATH`·`MYPYPATH` 할당이 있으면 N1 변환을 하지 않고 기존 판정을 유지한다.
   PY는 정확히 `python` 또는 `/python.exe`로 끝나는 드라이브 절대 경로(대소문자 무시)다. 허용 명령은 다음 셋뿐이다.
   - `PY [-P] [-B] -m pytest OPT* NODE*`: OPT는 각 한 번의 `-p no:cacheprovider`, `--basetemp=PATH`, `-q`, `-rA`뿐이며
     NODE 앞에서만 쓴다. NODE는 `.py` 경로에 식별자 선택자 `::SEL`을 붙인 형태이고 매개변수 id `[x]`는 받지 않는다.
@@ -107,6 +111,19 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
   경우에만 구간별 G4를 적용한다. 따옴표 밖의 파이프·redirect·괄호·`$`·백틱·백슬래시·CR·LF·단독 `&`는 해석하지 않는다.
   기존의 다른 deny는 유지하고, `protected-path` deny에서는 N1 재판정이 pass일 때만 N2로 진행한다.
   N1·N2는 명령 형태만 판정한다. 검사 코드의 실행 중 효과를 보장하지 않으며 해석 불가는 기존 판정을 유지한다.
+  끝 세미콜론 뒤 마지막 구간만 공백이면 그 구간 하나를 버린다. 가운데 빈 구간은 계속 해석 실패로 둔다.
+- 실행 파일명 축약과 git 옵션 처리 전에 `--basetemp=값`과 `--basetemp 값`을 모두 읽는다. 따옴표 안의 공백을 보존하고
+  앞뒤에 붙은 비인용 부분까지 한 단어로 검사한다. 따옴표 밖의 공백이나 `;`, `&`, `|`, `<`, `>`, `(`, `)`에서 단어가 끝난다.
+  명령이 `git commit`으로 시작하면 기존 정규화에서 제거하는 인용 메시지(`-m`, `--message`)는 검사에서 뺀다.
+  `-F` 파일 이름과 `&&`, `;`, `|` 뒤의 명령은 계속 검사한다.
+  보호 이름을 대조할 때는 파일 시스템 조회 없이 `.` 성분과 빈 성분을 제거한다. `..`가 있으면 그대로 둔 경로와
+  앞 성분을 접은 경로를 모두 검사한다. 어느 쪽이든 보호 대상이면 deny하고, 다른 deny 사유가 없으면 ask한다.
+  기존 DENY_RULES 뒤, ASK_RULES 앞에서 보호 경로와 그 상위 성분
+  (`.claude`, `docs/tasks/<ID>` 등), guard 루트와 그 상위, 자신 또는 직속 하위 폴더에 `.git` 파일이나 폴더가
+  있는 경로는 변경 동사가 없어도 `protected-path` deny다. 더 깊은 폴더는 탐색하지 않는다.
+  원문 값에 역슬래시나 연속한 `/`가 있으면 N1 안팎 모두 허용하지 않는다. 허용 루트부터 대상까지 기존 성분을 링크를 따라가지 않고
+  검사한다. reparse point, 조회 오류, 따옴표(짝 없는 경우 포함), 변수·치환, 옵션 수 불일치 등 비허용·불확정 값은
+  deny가 우선하며 그 밖에는 `basetemp` ask다. N1에서도 같은 검사를 통과해야 기존 deny를 해제할 수 있다.
 
 제한 읽기 CLI `moneylab.controlled_read` (AUTO-08-CONTROLLED-READ D3, D13, ERRATA-001 E3·E5·E6):
 

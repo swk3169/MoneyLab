@@ -1272,14 +1272,16 @@ def _pt_rows():
     lead = "cd <WT> && "
     rows = [
         # T-A: P1-P3, with fixture-based hyphenated dd path components.
-        ("01", lead + "COLUMNS=160 PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 <PY> -P -B -m pytest -p no:cacheprovider --basetemp=<WT>/pytest-pre -q -rA tests/test_agent_guard.py::test_wrapper_passes_real_decisions_through tests/test_agent_guard.py::test_wrapper_turns_failures_into_exit_2 tests/test_agent_guard.py::test_wrapper_blocks_when_the_interpreter_is_missing tests/test_agent_guard.py::test_wrapper_kills_a_hanging_hook_before_the_hook_timeout tests/test_agent_guard.py::test_wrapper_cannot_fix_invalid_json_with_exit_0 tests/test_agent_guard.py::test_wrapper_timing_for_normal_calls tests/test_redaction_and_cli.py::test_cli_scan_fixture_offline", PASSED),
+        ("01", lead + "COLUMNS=160 PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 <PY> -P -B -m pytest -p no:cacheprovider --basetemp=<WT>/pytest-pre -q -rA tests/test_agent_guard.py::test_wrapper_passes_real_decisions_through tests/test_agent_guard.py::test_wrapper_turns_failures_into_exit_2 tests/test_agent_guard.py::test_wrapper_blocks_when_the_interpreter_is_missing tests/test_agent_guard.py::test_wrapper_kills_a_hanging_hook_before_the_hook_timeout tests/test_agent_guard.py::test_wrapper_cannot_fix_invalid_json_with_exit_0 tests/test_agent_guard.py::test_wrapper_timing_for_normal_calls tests/test_redaction_and_cli.py::test_cli_scan_fixture_offline", PATH_DENY),
+        ("12", lead + "COLUMNS=160 PYTHONDONTWRITEBYTECODE=1 <PY> -P -B -m pytest -p no:cacheprovider --basetemp=C:/mltmp/pytest-bt/guard-pathtoken-02/pytest-pre -q -rA tests/test_agent_guard.py::test_wrapper_passes_real_decisions_through tests/test_agent_guard.py::test_wrapper_turns_failures_into_exit_2 tests/test_agent_guard.py::test_wrapper_blocks_when_the_interpreter_is_missing tests/test_agent_guard.py::test_wrapper_kills_a_hanging_hook_before_the_hook_timeout tests/test_agent_guard.py::test_wrapper_cannot_fix_invalid_json_with_exit_0 tests/test_agent_guard.py::test_wrapper_timing_for_normal_calls tests/test_redaction_and_cli.py::test_cli_scan_fixture_offline", PASSED),
         ("01", lead + "<PY> -m ruff check --no-cache <WT>/src/moneylab/backtest/explore_1m.py <WT>/src/moneylab/analytics/metrics.py <WT>/tests/test_explore_1m.py <WT>/tests/test_metrics.py <WT>/tests/test_agent_guard.py", PASSED),
         ("01", "git -C <WT> hash-object --no-filters <WT>/tests/test_agent_guard.py", PASSED),
         # T-B: optional flags, option ordering, selectors and the three check forms.
-        *[("02", lead + "<PY> " + flags + "-m pytest -rA -q --basetemp=<WT>/tmp -p no:cacheprovider tests/test_agent_guard.py::alpha::beta", PASSED)
+        *[("02", lead + "<PY> " + flags + "-m pytest -rA -q --basetemp=C:/mltmp/pytest-bt/guard-pathtoken-02/tmp -p no:cacheprovider tests/test_agent_guard.py::alpha::beta", PASSED)
           for flags in ("", "-P ", "-B ", "-P -B ")],
         ("02", p + "::alpha", PASSED),
-        ("02", "COLUMNS=1 MYPYPATH=<WT>/src PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 " + p, PASSED),
+        ("02", "COLUMNS=1 MYPYPATH=<WT>/src PYTHONPATH=<WT>/src PYTHONDONTWRITEBYTECODE=1 " + p, PATH_DENY),
+        ("12", "COLUMNS=1 PYTHONDONTWRITEBYTECODE=1 " + p, PASSED),
         ("02", "COLUMNS=9999 " + p, PASSED),
         ("02", "<PY> -m ruff check --no-cache <WT>/tests/test_agent_guard.py", PASSED),
         ("02", "git hash-object --no-filters <WT>/tests/test_agent_guard.py", PASSED),
@@ -1408,3 +1410,225 @@ def test_pathtoken_main_root_dispatch(root, monkeypatch, explicit):
     rc = guard.main(*args, root=root) if explicit else guard.main(*args)
     assert rc == 0 and stdout.getvalue() == "" and stderr.getvalue() == ""
     assert calls == [(payload, root) if explicit else (payload,)]
+
+
+# ------------------------------------------------------- GUARD-PATHTOKEN-02: classification only
+# No listed command is executed. T-9 is the unchanged existing suite except F1 above.
+
+
+def _pt02_command(root, value, env=""):
+    wt = (root / "diag-m20-dd-01").as_posix()
+    if not re.match(r"[A-Za-z]:/", wt):
+        wt = "C:" + wt
+    basetemp = f"--basetemp={value.replace('<WT>', wt)} " if value is not None else ""
+    env = env.replace("<WT>", wt)
+    return (f"cd {wt} && {env}C:/precheck/python.exe -m pytest "
+            f"{basetemp}tests/test_agent_guard.py")
+
+
+def test_pathtoken02_t1_protected_parent(root):
+    assert shell("Bash", _pt02_command(root, "C:/MoneyLab-x/.claude"), root) == PATH_DENY
+
+
+@pytest.mark.parametrize("value", gp_params([
+    ("20", value) for value in (
+        ".claude", ".claude/", ".CLAUDE", "C:/MoneyLab-x", "C:/MoneyLab-x/",
+        "docs", "docs/tasks", "tests", "data", "<WT>/tmp", "C:/MoneyLab-x/tmp",
+        "C:/MoneyLab-x/.git",
+        "C:/mltmp", "C:/mltmp/", "C:/mltmp/a", "C:/mltmp/guard-pathtoken-01-e2e",
+        "C:/mltmp/guard-pathtoken-02/bt", "C:/mltmp/pytest-bt", "C:/mltmp/pytest-bt/",
+        "C:/mltmp/pytest-bt/a/.venv", "C:/mltmp/pytest-bt/a/.claude",
+        "C:/mltmp/pytest-bt/a/../b", "D:/mltmp/pytest-bt/a", "/c/mltmp/pytest-bt/a",
+        "C:/mltmp/pytest-bt/a/.", "C:/mltmp/pytest-bt/a/.git",
+        "C:/mltmp/pytest-bt/a/tests/test_agent_guard.py",
+    )
+]))
+def test_pathtoken02_t2_disallowed_paths(root, value):
+    if value == "<WT>/tmp":
+        worktree = REPO.as_posix()
+        allowed_root = "c:/mltmp/pytest-bt"
+        assert worktree.lower() != allowed_root
+        assert not worktree.lower().startswith(allowed_root + "/")
+        value = value.replace("<WT>", worktree)
+    assert shell("Bash", _pt02_command(root, value), root) == PATH_DENY
+
+
+@pytest.mark.parametrize("value", gp_params([
+    ("21", "C:/mltmp/pytest-bt/guard-pathtoken-02/bt"),
+    ("21", "c:/mltmp/pytest-bt/guard-pathtoken-02/bt/"),
+]))
+def test_pathtoken02_t3_allowed_paths(root, value):
+    assert shell("Bash", _pt02_command(root, value), root) == PASSED
+
+
+def test_pathtoken02_t4_compound(root):
+    assert shell("Bash", "git status;git checkout -- tests/test_agent_guard.py", root) == PATH_DENY
+
+
+@pytest.mark.parametrize("cmd, expected", gp_params([
+    ("22", "git checkout -- tests/test_agent_guard.py;", PATH_DENY),
+    ("22", "git status; git checkout -- tests/test_agent_guard.py ;", PATH_DENY),
+    ("22", "git status;", PASSED),
+]))
+def test_pathtoken02_t5_final_semicolon(root, cmd, expected):
+    assert shell("Bash", cmd, root) == expected
+
+
+@pytest.mark.parametrize("cmd", gp_params([
+    ("23", cmd) for cmd in (
+        "git status;;git checkout -- tests/test_agent_guard.py",
+        "git status\ngit checkout -- tests/test_agent_guard.py",
+        "git status;git checkout -- `echo tests/test_agent_guard.py`",
+        "git status;git checkout -- $(echo tests/test_agent_guard.py)",
+        "git status|git checkout -- tests/test_agent_guard.py",
+        "git status;git checkout -- tests/test_agent_guard.py > out.txt",
+        "git status & git checkout -- tests/test_agent_guard.py",
+    )
+]))
+def test_pathtoken02_t6_unparsed_forms(root, cmd):
+    assert shell("Bash", cmd, root) == HISTORY_ASK
+
+
+@pytest.mark.parametrize("cmd, expected", gp_params([
+    ("24", "python -m pytest --basetemp=C:/MoneyLab-x tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp C:/MoneyLab-x tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=.claude tests/test_foo.py", PATH_DENY),
+    ("24", "python -m pytest --basetemp=C:/mltmp/guard-pathtoken-01-e2e tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=$X tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt/guard-pathtoken-02/bt tests/test_foo.py", PASSED),
+    ("24", "python -m pytest --basetemp=C:/MoneyLab-x/.claude/hooks tests/test_foo.py", PATH_DENY),
+    ("24", 'python -m pytest --basetemp "C:/MoneyLab-x/.claude/hooks" tests/test_foo.py', PATH_DENY),
+    ("24", "python -m pytest --basetemp=C:/MoneyLab-x/docs/tasks/T/WORK_ORDER.md tests/test_foo.py", PATH_DENY),
+    ("24", "python -m pytest --basetemp=C:/MoneyLab-x/.claude tests/test_foo.py", PATH_DENY),
+    ("24", 'python -m pytest --basetemp="C:/some path" tests/test_foo.py', ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=$(echo C:/mltmp/pytest-bt/a) tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt/a* tests/test_foo.py", ("ask", "basetemp")),
+    ("24", 'python -m pytest --base\'temp=C:/mltmp/pytest-bt/a\' tests/test_foo.py', ("ask", "basetemp")),
+    ("24", "python -m pytest --basetemp=C:/mltmp/pytest-bt/a --basetemp=C:/other tests/test_foo.py", ("ask", "basetemp")),
+    ("24", "git push --force --basetemp=C:/other", GIT_DENY),
+]))
+def test_pathtoken02_t7_basetemp_decisions(cmd, expected):
+    # pytest's tmp_path is itself under pytest-bt, unlike the project root.
+    assert shell("Bash", cmd, REPO) == expected
+
+
+@pytest.mark.parametrize("env, basetemp, expected", gp_params([
+    ("25", "PYTHONPATH=<WT>/src ", None, PATH_DENY),
+    ("25", "MYPYPATH=<WT>/src ", None, PATH_DENY),
+    ("25", "PYTHONPATH=C:/mltmp/x ", "C:/mltmp/pytest-bt/guard-pathtoken-02/bt", PATH_DENY),
+    ("25", "COLUMNS=160 PYTHONDONTWRITEBYTECODE=1 ", None, PASSED),
+]))
+def test_pathtoken02_t8_environment(root, env, basetemp, expected):
+    command = _pt02_command(root, basetemp, env)
+    assert shell("Bash", command, root) == expected
+
+
+BT_ASK = ("ask", "basetemp")
+
+
+@pytest.mark.parametrize("option, expected", [
+    ("=C:/other/git", BT_ASK), ("=C:/other/python", BT_ASK),
+    ("=C:/other/python3.14", BT_ASK), ("=C:/other/gh.exe", BT_ASK),
+    (" C:/other/git", BT_ASK), ("=C:/MoneyLab-x/.claude/hooks/git", PATH_DENY),
+    ("=C:/mltmp/pytest-bt/x/git", PASSED), ("=C:/mltmp/pytest-bt/x/python", PASSED),
+])
+def test_pathtoken02_t10_executables(option, expected):
+    assert shell("Bash", "python -m pytest --basetemp" + option, REPO) == expected
+
+
+@pytest.mark.parametrize("option, expected", [
+    ('="C:/some path/.claude/hooks"', PATH_DENY),
+    (" 'C:/some path/.claude/hooks'", PATH_DENY),
+    ('="C:/some path/docs/tasks/T/WORK_ORDER.md"', PATH_DENY),
+    ('="C:/some path/.claude"', PATH_DENY), ('="$X/.claude/hooks"', PATH_DENY),
+    ('="C:/some path/x"', BT_ASK), ('="C:/some path', BT_ASK), ('="$X/bt"', BT_ASK),
+])
+def test_pathtoken02_t11_quotes(option, expected):
+    assert shell("Bash", "python -m pytest --basetemp" + option, REPO) == expected
+
+
+def test_pathtoken02_t12_ancestors(tmp_path, monkeypatch):
+    # Keep synthetic worktrees outside both the guard root and the allowlist.
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setattr(guard, "BASETEMP_ROOT", tmp_path / "allowed")
+    w = tmp_path / "parent" / "w"
+    (w / ".git").mkdir(parents=True)
+    w2 = tmp_path / "w2"
+    w2.mkdir()
+    (w2 / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+    w3 = tmp_path / "w3"
+    (w3 / "a/b/.git").mkdir(parents=True)
+    for value in (".claude", "C:/MoneyLab-x/.claude", "C:/MoneyLab-x/docs",
+                  "C:/MoneyLab-x/docs/tasks", root, root.parent, w, w.parent, w2):
+        path = Path(value).as_posix()
+        assert shell("Bash", f"python -m pytest --basetemp={path}", root) == PATH_DENY
+        assert shell("Bash", _pt02_command(root, path), root) == PATH_DENY
+    for path in ("C:/other/bt", "C:/mltmp/pytest-bt", w3.as_posix(), "C:/MoneyLab-x"):
+        assert shell("Bash", f"python -m pytest --basetemp={path}", REPO) == BT_ASK
+        assert shell("Bash", _pt02_command(root, path), root) == PATH_DENY
+
+
+def test_pathtoken02_t13_backslashes(root):
+    for option in (r"=C:\mltmp\pytest-bt\x", r" C:\mltmp\pytest-bt\x", r"=C:/mltmp/pytest-bt\x"):
+        assert shell("Bash", "python -m pytest --basetemp" + option, root) == BT_ASK
+        assert shell("Bash", _pt02_command(root, option[1:]), root) == PATH_DENY
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction")
+def test_pathtoken02_t14_junction(root, monkeypatch):
+    import _winapi
+    import tempfile
+
+    temp = Path(tempfile.mkdtemp()).resolve()
+    base = temp / "allowed"
+    target = temp / "target"
+    try:
+        (base / "plain").mkdir(parents=True)
+        target.mkdir()
+        monkeypatch.setattr(guard, "BASETEMP_ROOT", base)
+        link = base / "j"
+        _winapi.CreateJunction(str(target), str(link))
+        try:
+            for suffix, expected, n1 in (("j", BT_ASK, PATH_DENY), ("j/x", BT_ASK, PATH_DENY),
+                                         ("plain/x", PASSED, PASSED)):
+                path = (base / suffix).as_posix()
+                assert shell("Bash", f"python -m pytest --basetemp={path}", root) == expected
+                assert shell("Bash", _pt02_command(root, path), root) == n1
+        finally:
+            os.rmdir(link)
+    finally:
+        # Remove only known empty directories, without walking the tree.
+        for directory in (base / "plain", base, target, temp):
+            try:
+                os.rmdir(directory)
+            except FileNotFoundError:
+                pass
+
+
+@pytest.mark.parametrize("separator", ["=", " "], ids=["equals", "space"])
+@pytest.mark.parametrize("value, expected", [
+    ('"C:/other"/.claude/hooks', PATH_DENY),
+    ('"C:/some path"/.claude/hooks', PATH_DENY),
+    ("'C:/other'/.claude/hooks", PATH_DENY),
+    ("C:/other/docs/.", PATH_DENY),
+    ("C:/other/docs/", PATH_DENY),
+    ("C:/other//docs", PATH_DENY),
+    ("C:/other/./docs", PATH_DENY),
+    ('"C:/mltmp/pytest-bt"/x', BT_ASK),
+    ("C:/other/docs/../x", BT_ASK),
+    ("C:/other/docs/x/..", PATH_DENY),
+], ids=[f"row-{n}" for n in range(1, 11)])
+def test_pathtoken02_t15_values(separator, value, expected):
+    cmd = f"python -m pytest --basetemp{separator}{value}"
+    assert shell("Bash", cmd, REPO) == expected
+
+
+@pytest.mark.parametrize("cmd, expected", [
+    ("python -m pytest --basetemp=C:/mltmp/pytest-bt/a//b", BT_ASK),
+    ('git commit -m "mention --basetemp=.claude"', ("ask", "git-commit")),
+    ('git commit -m "x" && python -m pytest --basetemp=C:/other/.claude/hooks', PATH_DENY),
+], ids=["row-11", "row-12", "row-13"])
+def test_pathtoken02_t15_commands(cmd, expected):
+    assert shell("Bash", cmd, REPO) == expected
