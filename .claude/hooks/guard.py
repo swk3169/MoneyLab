@@ -16,6 +16,12 @@ verb from it (string concatenation, variables, scripts written to disk first). T
 the permission rules in .claude/settings.json and tests/test_repo_hygiene.py, which pins the frozen
 study hashes. Known gaps are kept as strict xfail tests in tests/test_agent_guard.py.
 
+Operating rules v3 (CLAUDE.md): routine `git add`/`git commit`, `git push origin agent/<name>` and
+`gh pr create|edit|comment|ready` pass when the command is a plain chain of those steps; a direct merge
+(`gh pr merge`, the merge API) is denied, because only the merge gate (`python -m moneylab.ops.agent_merge`)
+merges; a preregistration file is frozen once origin/main has it; C:/MoneyLab-state (one-run markers, ops
+log) is written only by the runners and the gate.
+
 Standard library only. Keep the rules in sync with docs/agent_workflow.md.
 """
 
@@ -48,6 +54,8 @@ DENY_WRITE_PREFIXES = ("data/raw/", ".git/")
 TASK_CONTRACT = re.compile(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)")
 PREREG_ONCE_EXISTS = re.compile(r"docs/research_[^/]*_preregistration\.md|configs/(research|bt4)_[^/]*\.toml")
 PREREG_DRAFT = re.compile(r"docs/research_[^/]*_preregistration_draft\.md")
+# One-run markers and the ops log (operating rules v3): written only by the runners and the merge gate.
+STATE_DIR = re.compile(r"(^|/)moneylab-state(/|$)")
 
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "Grep"}
@@ -99,6 +107,8 @@ def check_path(tool: str, path: str, root: Path) -> Decision:
         return Decision(DENY, "env", ".env files hold secrets and are never read or written by the agent")
     if tool not in WRITE_TOOLS:
         return Decision(PASS)
+    if STATE_DIR.search(full):
+        return Decision(DENY, "run-state", "one-run markers and the ops log are written only by the runners and the merge gate")
     rel = _relative(path, root)
     if rel is None:
         # Claude Code settings outside this project (user-wide ~/.claude, other projects) can switch
@@ -153,11 +163,37 @@ def _check_relative(rel: str, path: str) -> Decision:
         return Decision(DENY, "task-contract", f"{rel} is an immutable contract file once it exists")
     if rel.startswith("docs/tasks/"):
         return Decision(ASK, "task-contract", f"{rel} is a task contract path and needs user approval")
-    if PREREG_ONCE_EXISTS.fullmatch(rel) and _exists(path):
-        return Decision(DENY, "prereg-protected", f"{rel} is a preregistration file and is fixed once it exists")
-    if PREREG_ONCE_EXISTS.fullmatch(rel) or PREREG_DRAFT.fullmatch(rel):
+    if PREREG_ONCE_EXISTS.fullmatch(rel):
+        on_main = _on_origin_main(rel, path)
+        if on_main:
+            return Decision(DENY, "prereg-protected", f"{rel} is frozen: origin/main has it (a change is a new study)")
+        if on_main is False:
+            return Decision(PASS)  # a draft on a work branch; merging it into main is the freeze
+        if _exists(path):
+            return Decision(DENY, "prereg-protected", f"{rel} is a preregistration file and is fixed once it exists")
+        return Decision(ASK, "prereg-protected", f"{rel} is a preregistration path and needs user approval")
+    if PREREG_DRAFT.fullmatch(rel):
         return Decision(ASK, "prereg-protected", f"{rel} is a preregistration path and needs user approval")
     return Decision(PASS)
+
+
+def _on_origin_main(rel: str, path: str) -> bool | None:
+    """True if origin/main of path's worktree has rel, False if it has not, None if git cannot tell
+    (no origin/main, not a repository, git failure): the caller then keeps the pre-v3 decision."""
+    full = _resolved(path).replace("\\", "/")
+    if not full.lower().endswith("/" + rel):
+        return None
+    root, git_rel = full[:len(full) - len(rel) - 1], full[len(full) - len(rel):]
+    try:
+        ref = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
+                             capture_output=True, timeout=5)
+        if ref.returncode != 0:
+            return None
+        r = subprocess.run(["git", "-C", root, "cat-file", "-e", "origin/main:" + git_rel],
+                           capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.returncode == 0
 
 
 # -------------------------------------------------------------------------------------- commands
@@ -297,7 +333,8 @@ PROTECTED = (r"(data/raw\b|/locked\b|locked/|research_v04\.toml|research_v04_pre
              r"|research_v05\.toml|research_v05_preregistration\.md|\.claude/settings|\.claude/hooks"
              r"|docs/tasks/[^/\s]+/(work_order\.md|errata-[^/\s]*\.md)"
              r"|docs/research_[^/\s]*_preregistration(_draft)?\.md|configs/(research|bt4)_[^/\s]*\.toml"
-             r"|tests/test_(agent_guard|skills|repo_hygiene)\.py|docs/agent_workflow\.md|\.claude/skills)")
+             r"|tests/test_(agent_guard|skills|repo_hygiene)\.py|docs/agent_workflow\.md|\.claude/skills"
+             r"|moneylab-state\b)")
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
           r"|attrib|icacls|takeown|chmod|chown|ln|mklink|sed|perl|dd|unlink|rmtree|gunzip)\b"
           r"|\b(remove|move|rename|copy|set|clear|new)-item\b|\b(set|add|clear)-content\b|\bout-file\b"
@@ -335,6 +372,8 @@ DENY_RULES: list[tuple[str, str]] = [
     ("exec", r"\b(invoke-expression|iex)\b|\s-enc(odedcommand)?\s"
              r"|\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|pwsh|powershell|python|py)\b"),
     ("hooks", r"disableallhooks"),
+    # operating rules v3: only the merge gate merges
+    ("merge-direct", r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|]*/pulls/\d+/merge\b"),
 ]
 
 # Inline code (python -c, python - <<EOF) is opaque to path matching. Read-only analysis passes;
@@ -366,6 +405,70 @@ ASK_RULES: list[tuple[str, str]] = [
     ("schedule", r"\b(schtasks|register-scheduledtask|crontab)\b"),
     ("recursive-delete", RECURSIVE_DELETE),
 ]
+
+
+_ROUTINE_FLAGS = {"-q", "--quiet", "-u", "--set-upstream"}
+_AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
+
+
+def _routine_segment(words: list[str]) -> str | None:
+    """'gh-pr' or 'git' for one allowed v3 routine step (words are unquoted), else None."""
+    if words[:1] == ["cd"] and len(words) == 2:
+        return "cd"
+    if words[:2] == ["git", "add"] and len(words) > 2 and all(not w.startswith("-") or w == "--" for w in words[2:]):
+        return "git"
+    if words[:2] == ["git", "commit"]:
+        for w in words[2:]:  # no "commit everything" (-a, -am, --all) and no amend
+            if w in ("--all", "--amend") or (re.fullmatch(r"-[A-Za-z]+", w) and "a" in w[1:]):
+                return None
+        return "git"
+    if words[:2] == ["git", "push"]:
+        rest = [w for w in words[2:] if w not in _ROUTINE_FLAGS]
+        if len(rest) == 2 and rest[0] == "origin" and _AGENT_BRANCH.fullmatch(rest[1]) and ".." not in rest[1]:
+            return "git"
+        return None
+    if words[:2] == ["gh", "pr"] and len(words) > 2 and words[2] in ("create", "edit", "comment", "ready"):
+        return "gh-pr"
+    return None
+
+
+def _routine_chain(text: str) -> list[str] | None:
+    """Kinds of the steps in text, a plain `a && b && c` chain of v3 routine steps; None otherwise."""
+    bare = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "", text)
+    if re.search(r"[;|<>`$\n\r\\()]", bare) or re.search(r"(?<!&)&(?!&)", bare):
+        return None
+    try:
+        words = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    kinds, segment = [], []
+    for word in words + ["&&"]:
+        if word != "&&":
+            segment.append(word)
+            continue
+        kind = _routine_segment(segment) if segment else None
+        if kind is None:
+            return None
+        kinds.append(kind)
+        segment = []
+    return kinds
+
+
+def _routine_v3(raw: str, split: tuple[str, str] | None, bash: bool) -> bool:
+    """True for a plain chain of routine v3 steps (see the module docstring); such a command skips the
+    git-commit, git-push and github approval rules. Every DENY and protected-path check still applies."""
+    if not bash:
+        return False
+    if split is None:
+        kinds = _routine_chain(raw)
+        return bool(kinds) and any(k != "cd" for k in kinds)
+    op_text = split[0]
+    head, _, rest = op_text.partition("<<")
+    lines = rest.rstrip("\n").split("\n")
+    if len(lines) != 2:  # the `'EOF'` line and the closing word line, nothing after it
+        return False
+    kinds = _routine_chain(head.rstrip())
+    return bool(kinds) and kinds[-1] == "gh-pr"
 
 
 def _moneylab(c: str) -> Decision:
@@ -749,7 +852,10 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
             return Decision(DENY, "protected-path", "command would change a protected path")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
+    routine = _routine_v3(raw, split, bash)
     for rule, pattern in ASK_RULES:
+        if routine and rule in ("git-commit", "git-push", "github"):
+            continue
         matches = basetemp == ASK if rule == "basetemp" else re.search(pattern, c)
         if matches:
             return Decision(ASK, rule, f"guard rule '{rule}' needs user approval")

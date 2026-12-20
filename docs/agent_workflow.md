@@ -24,10 +24,10 @@ guard는 명령을 텍스트로 매칭하는 한 계층이다. 실행 중에 조
 
 | 태그 | 이름 | guard 판정 | 실행 방식 | 예 |
 |---|---|---|---|---|
-| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | 승인 없이 실행 | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a` |
-| `[B]` | 승인 (강제) | ask, 또는 pass지만 권한 규칙 ask | 승인 창에서 사용자가 승인 | live `record`, fixture `record --provider upbit` (권한 규칙 ask), 정식 `research-build`, `research-final`, `git commit`, `git push`, `gh pr create`, `git reset --soft`, `git revert`, `pip install`, `.claude/`·`.github/`·`CLAUDE.md` 수정 |
+| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | 승인 없이 실행 | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a`, 운영 규칙 v3의 일상 단계(`git commit`, `git push origin agent/<name>`, `gh pr create/edit/comment/ready`, 아래 §3a), merge 게이트 `python -m moneylab.ops.agent_merge` |
+| `[B]` | 승인 (강제) | ask, 또는 pass지만 권한 규칙 ask | 승인 창에서 사용자가 승인 | live `record`, fixture `record --provider upbit` (권한 규칙 ask), 정식 `research-build`, `research-final`, `agent/` 밖 branch로의 push, heredoc·명령 치환이 든 commit, `git reset --soft`, `git revert`, `pip install`, `.claude/`·`.github/`·`CLAUDE.md` 수정 |
 | `[B-skill]` | 승인 (절차) | pass, 권한 규칙 ask/deny 없음 | 에이전트가 먼저 묻고 사용자가 대화로 승인 | `git add -- <경로>` (index만 바뀌고 되돌릴 수 있음) |
-| C | 금지 | deny | 실행하지 않음. Skill에 넣지 않음 | force push, main 직접 push, `git add -A`/`.`, `--no-verify`, `git clean`, `reset --hard`, 시계·레지스트리·전원 변경, raw·locked·frozen 파일 변경, 키·주문 관련 문자열 |
+| C | 금지 | deny | 실행하지 않음. Skill에 넣지 않음 | force push, main 직접 push, `git add -A`/`.`, `--no-verify`, `git clean`, `reset --hard`, 직접 merge(`gh pr merge`, merge API), `C:/MoneyLab-state` 쓰기, 시계·레지스트리·전원 변경, raw·locked·frozen 파일 변경, 키·주문 관련 문자열 |
 
 C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도 있으면 테스트가 실패한다.
 
@@ -41,23 +41,65 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
    정책 변경은 사용자가 결정한다.
 6. `research-final`은 run당 한 번이다. 실행 전에 manifest로 test가 열리지 않았는지 확인하고, 실패해도 자동 재시도하지 않는다.
 7. 사전등록(`docs/research_v04_preregistration.md`, `configs/research_v04.toml`)을 바꾸면 새 study다. Skill은 이를 바꾸지 않는다.
-8. PR 생성(`gh pr create`)과 merge(`gh pr merge`)는 `github` ask 규칙의 `[B]`다. v1.2 Work Order에서 Gate Authorization이
-   `PR_CREATE: YES` 또는 `MERGE_EXECUTE: YES`를 명시한 경우에만 실행하고, 승인 창에서 다시 승인받는다. merge는
-   `--merge --match-head-commit <SHA>`로만 하며 `--admin`·`--auto`·`--squash`·`--rebase`·`--delete-branch`·`--force`를 쓰지
-   않는다. 조건과 사전 검증은 `docs/tasks/README.md` §13을 따른다.
+8. 운영 규칙 v3부터 PR 생성·수정·댓글은 `[A]`이고, merge는 아래 §3a의 merge 게이트로만 한다. 에이전트의 직접
+   merge(`gh pr merge`, `gh api …/pulls/<N>/merge`)는 `merge-direct` deny다. 이전 작업 기록의 v1.2 Work Order 절차
+   (`docs/tasks/README.md` §13)는 그 기록에만 남는다.
 9. v1.3 `BUNDLE_AUTHORIZATION`(docs/tasks/README.md §14) 안에서도 `[B]` 명령은 gate당 1회이고 승인 창에서 다시 승인받는다. BGA는 settings·guard 승인 창을 대신하지 않는다. 묶음 안에서 재실행할 수 있는 것은 `[A]` 명령뿐이다.
+
+## 3a. 운영 규칙 v3: 일상 단계, merge 게이트, 동결, 판정 실행
+
+일상 단계(guard pass). 다음 형태를 `&&`로만 이은 Bash 명령은 `git-commit`·`git-push`·`github` 승인 규칙을 건너뛴다.
+다른 deny와 보호 경로 검사는 그대로 적용된다.
+
+- `cd <dir>`, `git add <경로>…`(옵션 없음), `git commit …`(`-a`·`--all`·`--amend` 제외), `git push [-q] [-u] origin agent/<name>`
+  (refspec·여러 branch 없음), `gh pr create|edit|comment|ready …`(bare `gh`만)
+- 따옴표 밖에 `;`·파이프·redirect·`$`·백틱·백슬래시·괄호·단독 `&`·줄바꿈이 있으면 일상 단계가 아니다. 즉 heredoc이나
+  명령 치환이 든 commit은 계속 `git-commit` ask다. 예외는 마지막 단계가 `gh pr …`이고 그 인용 heredoc 본문 하나만 붙은
+  경우다(아래 "GitHub CLI"의 게시 본문 분리 조건을 그대로 쓴다).
+- PowerShell 도구 호출과 `gh.exe`·절대 경로 gh 표기는 일상 단계로 보지 않는다.
+
+merge 게이트(`python -m moneylab.ops.agent_merge --pr <N> --head <40자 SHA> --codex-output <파일>`):
+
+1. G1: origin/main과 같은 깨끗한 checkout에서 실행한다(추적 파일 변경 없음, HEAD = origin/main, 게이트 코드가 그 checkout 안).
+2. G2: PR이 OPEN, main 대상, draft 아님, `mergeable == MERGEABLE`, head SHA가 `--head`와 같다.
+3. G3: 그 head의 필수 check `pytest` 중 가장 최근 것이 `completed`/`success`다.
+4. G4: `--codex-output` 파일이 head SHA를 담고, 마지막 판정 줄이 `APPROVE` 또는 `APPROVE_FOR_USER_REVIEW`다. PR의 가장 최근
+   `CODEX-REVIEW v1 head=<SHA> sha256=<파일 SHA-256> verdict=<판정>` 댓글이 같은 head·해시·승인 판정이어야 한다.
+5. G5: PR(merge-base 기준 diff)이 규칙 파일(`.claude/`, `.github/`, `CLAUDE.md`, `AGENTS.md`, `docs/agent_workflow.md`,
+   `docs/tasks/`, `src/moneylab/ops/`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, `requirements*.txt`,
+   `.gitignore`, `.gitattributes`), raw·locked·`.env*` 경로, origin/main에 이미 있는 사전등록을 건드리지 않는다. 새 사전등록
+   추가(상태 `A`, main에 없음)는 허용된다. 목록은 `src/moneylab/ops/policy.py`가 정한다.
+6. 모두 통과하면 `gh pr merge <N> --merge --match-head-commit <SHA>`로 merge하고, MERGED 상태와 merge commit을 확인한 뒤
+   `C:/MoneyLab-state/ops_log.jsonl`에 한 줄을 더하고 PR에 `AGENT-MERGE v1` 댓글을 단다. `--dry-run`은 검사만 한다.
+   하나라도 실패하면 merge하지 않고 이유를 출력한다(종료 코드 1, 내부 오류는 2).
+
+동결: 새 사전등록을 추가한 PR을 게이트가 merge하면 그 파일은 동결된다(기록의 `freeze` 필드). 이후 guard는
+origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 막고, CI 필수 job `pytest`의 freeze check 단계
+(`python -m moneylab.ops.freeze_check --base <PR base SHA>`)는 base에 있던 사전등록의 수정·삭제·이름 변경을 실패로 만든다.
+
+판정 실행: 사전등록이 정한 구간만 `--dry-run`으로 먼저 보이고 `--max-pages`를 지정해 수집한다. 판정은
+`C:/MoneyLab-state/<study>/`의 run-once 표식 아래 한 번만 실행하고, 산출물을 봉인(읽기 전용, SHA256SUMS)한 뒤 읽어
+보고하며, PR에 `JUDGMENT-RUN v1` 댓글을 단다. 실패한 판정은 재실행하지 않고 사용자에게 넘긴다. `C:/MoneyLab-state`는
+러너와 게이트만 쓴다(파일 도구 쓰기는 `run-state` deny, 명령은 `protected-path` 대상).
+
+사용자만 하는 일: 규칙·guard·CI·ops 파일을 바꾸는 PR의 merge, 데이터 삭제, 판정 재실행, 동결된 사전등록 변경,
+페이퍼·실거래 전환. 실제 주문, API 키, 실거래 자금, 지갑 연결은 어떤 승인으로도 하지 않는다.
+
+맞바꾼 것(trade-off): 사전등록 보장은 이제 사용자의 merge가 아니라 Codex 리뷰의 독립성과 기록(PR 댓글, ops log, CI)에
+기댄다. 게이트는 Codex 출력 파일과 PR 댓글의 일치만 확인하며, 위조된 Codex 리뷰(파일과 댓글을 함께 꾸민 경우)는 감지하지
+못한다. G1–G5는 merge 시점의 상태 검사이고, 검사와 merge 사이의 변경은 `--match-head-commit`과 필수 CI가 좁힐 뿐 없애지 않는다.
 
 ## 4. Guard 규칙 목록
 
 이름은 guard 거부·승인 메시지의 `[rule]`에 나온다.
 
-- 명령 deny 규칙 (`DENY_RULES`): `clock`, `registry`, `power`, `git`, `trading`, `env`, `exec`, `hooks`
+- 명령 deny 규칙 (`DENY_RULES`): `clock`, `registry`, `power`, `git`, `trading`, `env`, `exec`, `hooks`, `merge-direct`
 - 명령 ask 규칙 (`ASK_RULES`): `git-commit`, `git-push`, `git-history`, `git-config`, `github`, `deps`, `schedule`,
   `recursive-delete`, `basetemp`
 - 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script` (ask)
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
   `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)
-- 파일 도구: `locked`, `env`, `frozen`, `raw-or-git`, `claude-settings` (deny), `protected-edit` (ask),
+- 파일 도구: `locked`, `env`, `frozen`, `raw-or-git`, `claude-settings`, `run-state` (deny), `protected-edit` (ask),
   `task-contract`, `prereg-protected`, `worktree-detect` (deny 또는 ask)
 - 입력 오류: `malformed` (deny)
 
@@ -65,8 +107,11 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 
 - `task-contract`: `docs/tasks/<id>/WORK_ORDER.md`, `docs/tasks/<id>/ERRATA-*.md`는 작업 트리에 있으면 deny, 없으면 ask다. 그 밖의
   `docs/tasks/**`는 ask다. guard는 승인 여부를 판단하지 않고 파일 존재만 본다. 승인은 Gate Authorization과 승인 창이 맡는다.
-- `prereg-protected`: `docs/research_*_preregistration.md`, `configs/research_*.toml`, `configs/bt4_*.toml`은 있으면 deny, 없으면
-  ask다. `docs/research_*_preregistration_draft.md`는 ask다. `*`는 경로 구분자를 넘지 않는다. `frozen`과 `protected-edit`로 이미
+- `prereg-protected`: `docs/research_*_preregistration.md`, `configs/research_*.toml`, `configs/bt4_*.toml`은 그 worktree의
+  origin/main에 있으면 deny(동결), origin/main에 없으면 pass다(작업 branch의 초안; 게이트 merge가 동결이다). git으로
+  origin/main을 확인할 수 없으면(ref 없음, 저장소 아님, git 실패) 이전 규칙대로 작업 트리에 있으면 deny, 없으면 ask다.
+  `docs/research_*_preregistration_draft.md`는 ask다.
+- `run-state`: `C:/MoneyLab-state` 아래 파일(run-once 표식, ops log)에 대한 쓰기 도구 호출은 deny다. 읽기는 pass다. `*`는 경로 구분자를 넘지 않는다. `frozen`과 `protected-edit`로 이미
   판정되는 v04·v05 파일은 그 판정과 규칙명을 유지한다. `configs/backtest_costs.toml`은 대상이 아니다.
 - `protected-edit` 추가 대상: `tests/test_agent_guard.py`, `tests/test_skills.py`, `tests/test_repo_hygiene.py`,
   `docs/agent_workflow.md`.
@@ -78,7 +123,7 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 계약·사전등록·자기 보호 (명령):
 
 - `protected-path` 경로 텍스트에 계약 파일, 사전등록 패턴(v05 초안 포함), `tests/test_agent_guard.py`, `tests/test_skills.py`,
-  `tests/test_repo_hygiene.py`, `docs/agent_workflow.md`, `.claude/skills`를 포함한다. 변경 동사나 그 경로로의 redirect가 함께 있으면
+  `tests/test_repo_hygiene.py`, `docs/agent_workflow.md`, `.claude/skills`, `moneylab-state`를 포함한다. 변경 동사나 그 경로로의 redirect가 함께 있으면
   deny다. `cat`, `grep`, `sha256sum`, `git show`, `git diff`, `git add -- <경로>`, pytest 실행은 pass다.
 - 단일 Bash 명령의 읽기 예외는 `sha256sum [--] PATH`, `wc -c [--] PATH`, `cmp [--] PATH PATH`,
   `git [-C PATH] status`, `git [-C PATH] diff|log -- PATH`, `git [-C PATH] show REV:PATH`,
@@ -255,7 +300,8 @@ GitHub CLI:
   gh부터 `<<`까지 `;` `&` `|` `(` `)` backtick `$(` 줄바꿈 없음, 따옴표·주석·줄 이어짐이 모호하지 않음, `WORD`와 정확히 같은
   닫는 줄(CRLF `\r`이면 닫힘으로 보지 않음)이 있음. 하나라도 어긋나면 분리하지 않고 명령 전체를 검사한다.
 - 게시 본문도 `env`와 `trading`으로 검사한다. 본문은 텍스트를 지우는 정규화(`git commit` 메시지 제거, 실행 파일 축약 등)를
-  거치지 않는다. 본문 밖의 모든 텍스트(체인, redirect, 닫는 줄 이후)는 명령으로 검사되고, gh mutation은 여전히 `github` ask다.
+  거치지 않는다. 본문 밖의 모든 텍스트(체인, redirect, 닫는 줄 이후)는 명령으로 검사된다. `gh pr create|edit|comment|ready`가
+  §3a 일상 단계 조건을 만족하면 pass이고, 그 밖의 gh mutation(`issue`, `release`, 다른 gh 표기 등)은 여전히 `github` ask다.
 - 비인용·부분 인용 heredoc(`<<EOF`, `<<\EOF`, `<<E"O"F`), gh 이외 명령(bash, python, cat, 읽기 전용 gh 등)의 heredoc,
   PowerShell here-string(`@'…'@`), `--body-file=-`는 전체를 검사한다.
 
@@ -275,8 +321,9 @@ GitHub CLI:
 
 알려진 한계:
 
-- `.claude/settings.json`의 `Bash(gh pr *)` 권한 규칙은 전체 경로 gh 표기와 매치되지 않는다(defense in depth 한계).
-  전체 경로 표기는 guard의 `github` 규칙으로만 ask된다.
+- `.claude/settings.json`의 `Bash(gh pr merge *)` deny 규칙은 전체 경로 gh 표기와 매치되지 않는다(defense in depth 한계).
+  전체 경로 표기의 merge는 guard의 `merge-direct` 규칙으로만 deny된다. 일상 단계 pass는 guard 판정이며, 권한 규칙에는
+  commit·push·`gh pr` ask 항목이 없다.
 - `git commit`의 비인용 heredoc 본문은 검사 전에 제거되어, 본문의 `$(…)`가 deny 대신 `git-commit` ask로 내려간다.
   후속 작업으로 미뤘다(`tests/test_agent_guard.py`의 strict xfail).
 - 다른 worktree를 대상으로 한 명령은 문자열 규칙으로만 판정하며, 파일 도구와 동등한 보호를 보장하지 않는다. 상대 경로, `cd` 이후
@@ -284,6 +331,8 @@ GitHub CLI:
   전체를 하나로 보지 못한다. 반대로 문자열 규칙은 저장소를 구분하지 않아서 다른 저장소의 같은 경로 문자열도 같은 판정을 받을 수 있다.
 - 명령 판정 함수는 PowerShell 명령도 같은 문자열 규칙으로 처리하지만, PowerShell 도구 호출에 hook이 실제로 적용되는지는 직접 관측하지
   않았다.
+- `prereg-protected`의 동결 판정은 로컬 `origin/main` ref를 본다. fetch하지 않아 ref가 오래되었으면 최근 동결된 파일이
+  pass로 판정될 수 있다. 그 변경은 CI 필수 job의 freeze check(PR base 기준)가 막는다.
 - `configs/backtest_costs.toml`은 guard가 보호하지 않는다. 변경 제한은 Work Order와 gate가 맡는다.
 
 ## 5. Skill 작성 규칙

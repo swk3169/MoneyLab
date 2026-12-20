@@ -3,14 +3,21 @@
   "permissions": {
     "allow": [
       "Bash(.venv/Scripts/python.exe -m pytest *)",
-      "Bash(./.venv/Scripts/python.exe -m pytest *)"
+      "Bash(./.venv/Scripts/python.exe -m pytest *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git fetch *)",
+      "Bash(gh pr view *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh pr list *)",
+      "Bash(gh run view *)",
+      "Bash(gh run list *)"
     ],
     "ask": [
-      "Bash(git commit *)",
-      "Bash(git push *)",
       "Bash(git merge *)",
       "Bash(git rebase *)",
-      "Bash(gh pr *)",
       "Bash(* research-final *)",
       "Bash(* record --provider upbit *)",
       "Edit(/.claude/**)",
@@ -34,6 +41,7 @@
       "Bash(git push -f *)",
       "Bash(git clean *)",
       "Bash(git reset --hard *)",
+      "Bash(gh pr merge *)",
       "Bash(w32tm /resync *)",
       "Bash(w32tm /config *)",
       "Bash(reg add *)",

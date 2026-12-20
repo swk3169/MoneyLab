@@ -201,7 +201,8 @@ git status --short  # [A]
 ./.venv/Scripts/python.exe -m moneylab research-final <run>  # [B]
 ./.venv/Scripts/python.exe -m moneylab record --provider upbit --source fixture --out <dir>  # [B]
 git add -- docs/agent_workflow.md  # [B-skill]
-git commit -m "<message>"  # [B]
+git commit -m "<message>"  # [A]
+git rebase main  # [B]
 ```
 
 ## 검증 기준
@@ -242,7 +243,9 @@ def test_valid_skill_passes(subcommands, rules):
     ("git status --short  # [A]", "git status --short", "command without tier tag"),
     ("git status --short  # [A]", "git status --short  # [C]", "unknown tier"),
     ("git status --short  # [A]", "git status --short  # [B]", "nothing enforces a prompt"),
-    ('git commit -m "<message>"  # [B]', 'git commit -m "<message>"  # [A]', "guard prompts"),
+    # operating rules v3: a plain commit passes the guard, so it is [A]; rebase still prompts
+    ('git commit -m "<message>"  # [A]', 'git commit -m "<message>"  # [B]', "nothing enforces a prompt"),
+    ("git rebase main  # [B]", "git rebase main  # [A]", "guard prompts"),
     ("git add -- docs/agent_workflow.md  # [B-skill]", "git push origin <branch>  # [B-skill]",
      "guard prompts"),
     ("--source fixture --out <dir>  # [B]", "--source fixture --out <dir>  # [A]", "permission ask"),
@@ -252,7 +255,8 @@ def test_valid_skill_passes(subcommands, rules):
     ("git status --short  # [A]", "bash -c git status  # [A]", "bypass pattern (shell -c)"),
     ("git status --short  # [A]", "cat $(echo data)/raw/x  # [A]", "bypass pattern (command substitution)"),
     ("git status --short  # [A]", "cat ${ROOT}/x  # [A]", "bypass pattern (variable-built path)"),
-    ('git commit -m "<message>"  # [B]', 'git commit --no-verify -m "<message>"  # [B]', "guard denies"),
+    ('git commit -m "<message>"  # [A]', 'git commit --no-verify -m "<message>"  # [A]', "guard denies"),
+    ("git status --short  # [A]", "gh pr merge 3  # [B]", "guard denies"),
     ("record-verify data", "record-publish data", "unknown moneylab subcommand 'record-publish'"),
     ("## 입력\n", "## 입력\nset disableAllHooks\n", "forbidden text (hook switch)"),
 ])
