@@ -13,7 +13,8 @@ value or a rule (preregistration).
 
 Judgment run (preregistration step 6, `run_judgment`): the validation window 2024-04-01 .. 2026-10-02. Every
 series must end by JUDGMENT_END = 2026-10-03 00:00 UTC (the excluded window is refused). Signal days
-JUDGMENT_FIRST_DAY = 2024-03-31 (decision 2024-04-01 00:00, first fill in the window; lookback from the
+JUDGMENT_FIRST_DAY = 2024-03-31 (daily candle closes 2024-04-01 00:00, confirmed decision 00:02, E0 order 00:59,
+fill/reference 01:00: the first fill is in the window; lookback from the
 development pull, preregistration "구간 경계") .. JUDGMENT_LAST_DAY = 2026-09-30 (virtual exit at the E0 time of
 2026-10-02, G_end = JUDGMENT_END). `judgment_verdict` applies P1..P4 and NOT_EVALUABLE ("통과·실패 기준").
 
@@ -103,7 +104,7 @@ MARKET = "KRW-BTC"
 DEV_END = datetime(2024, 4, 1, tzinfo=UTC)  # first instant outside the development sample (validation start)
 PULL_RANGE = ("2017-01-01T00:00:00Z", "2024-04-01T00:00:00Z")
 JUDGMENT_END = datetime(2026, 10, 3, tzinfo=UTC)  # exclusive end of the validation window (excluded window starts)
-JUDGMENT_FIRST_DAY = datetime(2024, 3, 31, tzinfo=UTC)  # decision 2024-04-01 00:00 UTC, first fill in the window
+JUDGMENT_FIRST_DAY = datetime(2024, 3, 31, tzinfo=UTC)  # decided 2024-04-01 00:02 UTC, first fill in the window
 JUDGMENT_LAST_DAY = datetime(2026, 9, 30, tzinfo=UTC)  # = JUDGMENT_END - 3 days (G_end = JUDGMENT_END)
 JUDGMENT_RANGE = ("2024-04-01T00:00:00Z", "2026-10-03T00:00:00Z")  # requested range of the two step-5 pulls
 SAMPLE_ENDS = (DEV_END, JUDGMENT_END)
@@ -998,7 +999,10 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
             lo, net_lo = mid, e.net
         else:
             hi, net_hi = mid, e.net
-    f_ret = (lo + hi) / 2
+    # An evaluated fee with net exactly 0 is the crossing itself (first fee with net <= 0, every lower bracket
+    # evaluation > 0): return it, not the bracket midpoint just below it (PR #74 review 1 MAJOR-01, e.g. an exact
+    # 50 bp break-even reported as 49.9999985 bp). No tolerance is added.
+    f_ret = hi if net_hi == 0 else (lo + hi) / 2
     e_res = ev(f_ret)
     if e_res.terminal is not None:
         records.append(record(f_ret, "residual", e_res, True))

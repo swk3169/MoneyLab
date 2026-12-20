@@ -7,6 +7,12 @@ Usage (from the repository root, committed clean code):
   pull_root  directory holding the four approved pulls (data/raw/upbit/candles_v06)
   out_root   new directory (must not exist, and no sibling may hold an earlier judgment result)
 
+One-run guard (PR #74 review 1 BLOCKER-01): before run_judgment is entered, the marker
+<data>/processed/vt_m60_judgment/RUN_STARTED.json is created exclusively (pull_root must be
+<data>/raw/upbit/candles_v06, so the marker does not depend on out_root). It is never removed, also not after a
+failure: an existing marker stops every later attempt, including concurrent ones and an interrupted run. A
+finished run adds RUN_FINISHED.json with the output hashes.
+
 Steps: preregistration hash -> code state (commit, clean tree) -> candles-verify and pull.json SHA-256 of the two
 development pulls (APPROVED_PULLS, daily lookback) and the two step-5 pulls (JUDGMENT_PULLS) -> ECON-SCREEN-V06-03
 Q1..Q7 on the step-5 pulls (as in tools/vt_m60_judgment_quality.py; a failed required check stops before any
@@ -47,6 +53,10 @@ from moneylab.storage.atomic import atomic_write_bytes, sha256_file  # noqa: E40
 assert Path(moneylab.__file__).resolve().is_relative_to(REPO / "src"), moneylab.__file__
 
 RESULT_FILE = "result.json"
+PULL_ROOT_TAIL = ("data", "raw", "upbit", "candles_v06")
+MARKER_DIR = ("processed", "vt_m60_judgment")
+MARKER_STARTED = "RUN_STARTED.json"
+MARKER_FINISHED = "RUN_FINISHED.json"
 
 
 def git(*args: str) -> str:
@@ -85,11 +95,48 @@ def make_read_only(path: Path) -> None:
     os.chmod(path, stat.S_IREAD)
 
 
+class RunClaimedError(RuntimeError):
+    """The judgment run was already started (marker present)."""
+
+
+def marker_dir(pull_root: Path) -> Path:
+    """<data>/processed/vt_m60_judgment for pull_root = <data>/raw/upbit/candles_v06 (fixed, not from out_root)."""
+    pull_root = Path(pull_root).resolve()
+    if tuple(p.lower() for p in pull_root.parts[-4:]) != PULL_ROOT_TAIL:
+        raise RunClaimedError(f"pull_root must end with {'/'.join(PULL_ROOT_TAIL)}: {pull_root}")
+    return pull_root.parents[2].joinpath(*MARKER_DIR)
+
+
+def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
+    """Create RUN_STARTED.json exclusively (open mode "xb"); raise RunClaimedError if it exists. Never removed."""
+    marker_root.mkdir(parents=True, exist_ok=True)
+    path = marker_root / MARKER_STARTED
+    try:
+        with open(path, "xb") as fh:
+            fh.write(json_bytes(info))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except FileExistsError:
+        raise RunClaimedError(f"the judgment run was already started: {path}") from None
+    make_read_only(path)
+    return path
+
+
+def check_unclaimed(marker_root: Path) -> None:
+    if (marker_root / MARKER_STARTED).exists():
+        raise RunClaimedError(f"the judgment run was already started: {marker_root / MARKER_STARTED}")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(__doc__)
         return 2
     pull_root, out_root = Path(argv[0]).resolve(), Path(argv[1]).resolve()
+    try:
+        markers = marker_dir(pull_root)
+        check_unclaimed(markers)
+    except RunClaimedError as exc:
+        stop(str(exc))
     if out_root.exists():
         stop(f"{out_root} already exists")
     if out_root.parent.exists():
@@ -137,15 +184,20 @@ def main(argv: list[str]) -> int:
         vt.require_sample_end(s, vt.JUDGMENT_END)
 
     quality = judgment_quality(jdg_checks, jdg_daily, jdg_hourly)
+    # the quality window and both series start exactly at the validation start (review 1 MINOR-02)
+    boundary = utc_iso(vt.DEV_END)
+    if quality["bars"]["d0"] != boundary or quality["bars"]["g_start"] != boundary:
+        quality["required_all_pass"] = False
+        quality["window_start_error"] = {"d0": quality["bars"]["d0"], "g_start": quality["bars"]["g_start"]}
     if not quality["required_all_pass"]:
         atomic_write_bytes(out_root / "quality.json", json_bytes(quality))
         stop("required quality checks not all PASS (see quality.json); no return computed")
-    print("quality Q1..Q7 PASS", flush=True)
+    print("required quality checks PASS (Q1, Q2, Q3, Q4, Q6, Q7; Q5 and volume report only)", flush=True)
 
     jdg_first = min(b.start_utc for b in jdg_daily.bars)
     dev_last = max(b.start_utc for b in dev_daily.bars)
-    if not dev_last < vt.DEV_END <= jdg_first:
-        stop("development and step-5 daily bars overlap or leave the boundary")
+    if not (dev_last == vt.DEV_END - vt.DAY and jdg_first == vt.DEV_END and jdg_hourly.first_start == vt.DEV_END):
+        stop("development and step-5 bars do not meet exactly at 2024-04-01 00:00 UTC")
     day_bars = [*dev_daily.bars, *jdg_daily.bars]
     daily: Any = BarSeries.build(day_bars, provenance_for(
         day_bars, "real", f"VT-M60 judgment daily: {vt.APPROVED_PULLS[0][1]} + {vt.JUDGMENT_PULLS[0][1]}"))
@@ -160,6 +212,16 @@ def main(argv: list[str]) -> int:
           f"{len(hourly)} hourly bars ({utc_iso(hourly.first_start)} .. {utc_iso(hourly.last_end)}); running",
           flush=True)
 
+    try:
+        started = claim_run(markers, {
+            "study_id": vt.STUDY_ID, "status": "STARTED", "code_commit": commit, "out_root": str(out_root),
+            "prereg_sha256": prereg_blob, "pulls": [list(p) for p in run_permit.pulls],
+            "run_inputs": {"daily_bars_sha256": daily.provenance.bars_sha256,
+                           "hourly_bars_sha256": hourly.provenance.bars_sha256},
+            "note": "never removed; an existing marker stops every later judgment run"})
+    except RunClaimedError as exc:
+        stop(str(exc))
+    print(f"run claimed: {started}", flush=True)
     result = vt.run_judgment(daily, hourly, permit=run_permit)
     manifest = {"schema": vt.SCHEMA_JUDGMENT, "study_id": vt.STUDY_ID, "code_state": state,
                 "prereg": {"path": vt.PREREG_PATH, "file_lf_sha256": prereg_file, "head_blob_sha256": prereg_blob},
@@ -178,6 +240,11 @@ def main(argv: list[str]) -> int:
     atomic_write_bytes(out_root / "SHA256SUMS.txt", sums.encode("utf-8"))
     for name in (*files, "SHA256SUMS.txt"):
         make_read_only(out_root / name)
+    finished = markers / MARKER_FINISHED
+    with open(finished, "xb") as fh:
+        fh.write(json_bytes({"study_id": vt.STUDY_ID, "status": "FINISHED", "out_root": str(out_root),
+                             "sha256": {n: sha256_file(out_root / n) for n in (*sorted(files), "SHA256SUMS.txt")}}))
+    make_read_only(finished)
     print(sums, end="")
     print(f"done in {manifest['seconds']} s: {out_root} (result not printed; viewing needs separate approval)",
           flush=True)

@@ -711,7 +711,7 @@ def _judgment_checks():
 
 
 def test_judgment_window_constants_follow_the_preregistration():
-    assert vt.JUDGMENT_FIRST_DAY + vt.DAY == vt.DEV_END  # first decision 2024-04-01 00:00, first fill in the window
+    assert vt.JUDGMENT_FIRST_DAY + vt.DAY == vt.DEV_END  # decided 2024-04-01 00:02 (confirm delay), first fill in the window
     assert vt.JUDGMENT_LAST_DAY + 3 * vt.DAY == vt.JUDGMENT_END == datetime(2026, 10, 3, tzinfo=UTC)
     # the virtual exit (E0 time of LAST + 2 days) lies inside the window
     assert vt.MEASURE.ref_time(vt.JUDGMENT_LAST_DAY + vt.DAY) <= vt.JUDGMENT_END
@@ -850,3 +850,83 @@ def test_run_judgment_refuses_the_excluded_window():
                                    label="vt-m60-x")
     with pytest.raises(LookAheadError):
         vt.run_judgment(daily, hourly)
+
+
+# --- PR #74 review 1 ---------------------------------------------------------------------------------------------
+
+def _fstar_cells(curve_result):
+    cells, fstar = _verdict_inputs()
+    for f in fstar:
+        f["break_even_fee"] = curve_result
+    return cells, fstar
+
+
+@pytest.mark.parametrize("zero_bps, p4", [(50, True), (49.999, False), (50.001, True), (100, True)])
+def test_break_even_fee_at_the_50_bp_boundary_reaches_p4(zero_bps, p4):
+    """MAJOR-01: an exact 50 bp crossing (a grid point with net exactly 0) is returned as 50, not the bracket
+    midpoint 49.9999985; crossings just below or above 50 bp stay on their side."""
+    curve = vt.break_even_fee_curve(lambda f: 1.0 - float(f) / zero_bps)
+    assert curve["value_bps"] == pytest.approx(zero_bps, abs=1e-5)
+    if zero_bps in (50, 100):
+        assert curve["value_bps"] == zero_bps and curve["classification"] == "root"
+    out = vt.judgment_verdict(*_fstar_cells(curve))
+    assert out["conditions"]["P4"]["pass"] is p4
+    assert out["verdict"] == ("PAPER_CANDIDATE" if p4 else "NOT_MET")
+
+
+def _runner():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "tools" / "vt_m60_judgment_run.py"
+    spec = importlib.util.spec_from_file_location("vt_m60_judgment_run_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_run_marker_lives_beside_the_data_store_not_the_output(tmp_path):
+    """BLOCKER-01: the marker is fixed by pull_root (<data>/raw/upbit/candles_v06), not by out_root."""
+    r = _runner()
+    pull_root = tmp_path / "data" / "raw" / "upbit" / "candles_v06"
+    assert r.marker_dir(pull_root) == (tmp_path / "data" / "processed" / "vt_m60_judgment").resolve()
+    with pytest.raises(r.RunClaimedError):
+        r.marker_dir(tmp_path / "elsewhere")
+
+
+def test_run_can_be_claimed_once_and_the_claim_survives_failure(tmp_path):
+    r = _runner()
+    markers = tmp_path / "processed" / "vt_m60_judgment"
+    r.check_unclaimed(markers)
+    path = r.claim_run(markers, {"out_root": "parent-A/run-1"})
+    with pytest.raises(r.RunClaimedError):
+        r.check_unclaimed(markers)
+    with pytest.raises(r.RunClaimedError):  # another output parent does not help
+        r.claim_run(markers, {"out_root": "parent-B/run-2"})
+    try:  # an interrupted run leaves the marker in place
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        pass
+    assert path.exists() and '"parent-A/run-1"' in path.read_text(encoding="utf-8")
+
+
+def test_concurrent_claims_admit_exactly_one_run(tmp_path):
+    import threading
+    r = _runner()
+    markers = tmp_path / "m"
+    wins, losses = [], []
+    barrier = threading.Barrier(8)
+
+    def attempt(i):
+        barrier.wait()
+        try:
+            r.claim_run(markers, {"attempt": i})
+            wins.append(i)
+        except r.RunClaimedError:
+            losses.append(i)
+
+    threads = [threading.Thread(target=attempt, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(wins) == 1 and len(losses) == 7
