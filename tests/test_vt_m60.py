@@ -904,7 +904,8 @@ def test_runner_uses_one_study_wide_marker_directory():
     import inspect
     r = _runner()
     assert str(r.STATE_DIR).replace("\\", "/") == "C:/MoneyLab-state/vt_m60_judgment"
-    assert inspect.signature(r.main).parameters["marker_root"].default == r.STATE_DIR
+    assert inspect.signature(r.main).parameters["marker_root"].default is None  # None = STATE_DIR at call time
+    assert "pull_root" not in inspect.signature(r.claim_run).parameters
     assert "pull_root" not in inspect.signature(r.execute).parameters
 
 
@@ -931,24 +932,102 @@ def test_runner_claims_after_preflight_and_runs_the_engine_once(tmp_path, monkey
     assert calls == [1]
 
 
-@pytest.mark.parametrize("case", ["excluded_window", "short_hourly", "no_lookback"])
+@pytest.mark.parametrize("case", ["excluded_window", "real_without_permit"])
 def test_runner_preflight_failure_does_not_consume_the_run(tmp_path, monkeypatch, case):
-    """review 2 MAJOR-02: every deterministic engine input check runs before the claim."""
+    """review 2 MAJOR-02: the engine's own input checks run before the claim."""
     _short_window(monkeypatch)
     r = _runner()
     markers, calls = tmp_path / "state", []
     if case == "excluded_window":
         prep = _prepared(r, end=vt.JUDGMENT_END + DAY)
-    elif case == "short_hourly":
-        good = _prepared(r)
-        hours = [b for b in good.hourly.bars if b.end_utc <= vt.JUDGMENT_END - DAY]
-        prep = r.Prepared(good.daily, BarSeries.build(hours, provenance_for(hours, "synthetic", "t")), None, {}, {})
     else:
-        prep = _prepared(r, start=datetime(2026, 7, 1, tzinfo=UTC))
+        d, h = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=5, label="x", kind="real")
+        prep = r.Prepared(d, h, None, {}, {})
     with pytest.raises(r.StopRun, match="preflight"):
         r.execute(prep, tmp_path / "out", markers, lambda *a, **k: calls.append(1))
     assert calls == [] and not (markers / r.MARKER_STARTED).exists()
     r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: {"ok": True})  # the run is still available
+
+
+def _drop_hours(hourly, keep):
+    hours = [b for b in hourly.bars if keep(b)]
+    return BarSeries.build(hours, provenance_for(hours, "synthetic", "t"))
+
+
+def test_missing_final_e0_bar_ends_not_evaluable_with_or_without_later_hours(monkeypatch):
+    """review 3 MAJOR-03: no pre-run STOP for a missing final E0 bar; the engine's EXIT_BAR_MISSING ->
+    NOT_EVALUABLE applies whether or not hourly bars follow the gap."""
+    _short_window(monkeypatch)
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=5, label="vt-m60-runner")
+    final_bar = vt.MEASURE.ref_time(vt.JUDGMENT_LAST_DAY + DAY) - timedelta(hours=1)
+    gap_only = _drop_hours(hourly, lambda b: b.start_utc != final_bar)
+    truncated = _drop_hours(hourly, lambda b: b.start_utc < final_bar)
+    for h in (gap_only, truncated):
+        vt.judgment_preflight(daily, h)  # no STOP
+        out = vt.run_judgment(daily, h)
+        e0 = [c for c in out["cells"] if c["judged_cell"]][0]
+        assert e0["vt_m60"]["terminal"]["status"] == vt.TERMINAL_EXIT_BAR_MISSING
+        assert out["verdict"]["verdict"] == "NOT_EVALUABLE"
+
+
+def test_claim_write_failures_leave_the_run_unused(tmp_path, monkeypatch):
+    """review 3 MAJOR-02: a failed write, sync or link publishes nothing."""
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    for name in ("fsync", "link"):
+        with monkeypatch.context() as m:
+            m.setattr(r.os, name, boom)
+            with pytest.raises(OSError):
+                r.claim_run(markers, {"attempt": name})
+        assert not (markers / r.MARKER_STARTED).exists()
+        assert list(markers.iterdir()) == []  # no temporary file left
+    r.claim_run(markers, {"attempt": "ok"})
+    assert (markers / r.MARKER_STARTED).exists()
+
+
+def test_execute_reports_a_failed_claim_without_consuming_the_run(tmp_path, monkeypatch):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(r.os, "link", boom)
+        with pytest.raises(r.StopRun, match="not used"):
+            r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1))
+    assert calls == [] and not (markers / r.MARKER_STARTED).exists()
+
+
+def test_main_twice_with_two_pull_roots_runs_once(tmp_path, monkeypatch, capsys):
+    """review 3 MINOR-05: main() with two distinct pull roots and unrelated output parents shares STATE_DIR."""
+    _short_window(monkeypatch)
+    r = _runner()
+    monkeypatch.setattr(r, "STATE_DIR", tmp_path / "state")
+    prepared, engine_calls = [], []
+
+    def fake_prepare(pull_root, out_root, marker_root):
+        prepared.append(pull_root)
+        assert marker_root == tmp_path / "state"
+        return _prepared(r)
+
+    def fake_engine(daily, hourly, *, permit):
+        engine_calls.append(1)
+        return {"value": SENTINEL}
+
+    monkeypatch.setattr(r, "prepare", fake_prepare)
+    monkeypatch.setattr(vt, "run_judgment", fake_engine)
+    assert r.main([str(tmp_path / "A" / "data" / "raw" / "upbit" / "candles_v06"), str(tmp_path / "X" / "run")]) == 0
+    assert r.main([str(tmp_path / "B" / "data" / "raw" / "upbit" / "candles_v06"), str(tmp_path / "Y" / "run")]) == 2
+    assert len(prepared) == 1 and engine_calls == [1]
+    out = capsys.readouterr().out
+    assert "already started" in out and SENTINEL not in out
 
 
 def test_an_engine_failure_keeps_the_claim(tmp_path, monkeypatch):
@@ -1022,3 +1101,23 @@ def test_boundary_problems_flag_each_window_start_mismatch(bars, series_kw, n):
     """review 1 MINOR-02 / review 2 test gap 3: each boundary condition on its own."""
     r = _runner()
     assert len(r.boundary_problems(bars, *_boundary_series(**series_kw))) == n
+
+
+@pytest.mark.parametrize("name, curve, cls, value", [
+    ("zero_at_zero_fee", lambda f: -float(f) / 100, "net_nonpositive_at_zero_fee", None),
+    ("jump_onto_zero", lambda f: 1.0 if f < 100 else 0.0, "jump", 100.0),
+    ("non_monotone_exact_zero", lambda f: 1 - float(f) / 100 if f <= 100 else (float(f) - 100) / 200,
+     "non_monotone", 100.0),
+])
+def test_exact_zero_crossings_keep_their_classification(name, curve, cls, value):
+    """review 3 MINOR-06: an exact zero is not automatically a verified root."""
+    out = vt.break_even_fee_curve(curve)
+    assert out["classification"] == cls
+    assert out["value_bps"] == value
+    assert out["verified_root"] is False
+
+
+def test_exact_zero_at_an_unliquidated_bracket_point_is_unavailable():
+    out = vt.break_even_fee_curve(lambda f: _unliq(0.0) if f == 100 else 1 - float(f) / 100)
+    assert out["classification"] == "unavailable_unliquidated_rerun" and out["value_bps"] is None
+

@@ -15,17 +15,21 @@ Order (no return is computed before step 6):
   4 ECON-SCREEN-V06-03 Q1..Q7 on the step-5 pulls (Q5, volume and reached_earliest report only) and the boundary
     checks (quality window and both series start at 2024-04-01 00:00 UTC; development daily bars end there)
   5 daily series = development daily bars + step-5 daily bars, hourly series = step-5 hourly bars;
-    backtest.vt_m60.judgment_preflight (every deterministic engine input check)
+    backtest.vt_m60.judgment_preflight (the input checks the engine itself rejects on)
   6 claim the run (exclusive marker), then backtest.vt_m60.run_judgment
   7 result.json, quality.json, manifest.json, SHA256SUMS.txt (read-only), RUN_FINISHED.json
 
 One-run guard (PR #74 reviews 1 and 2, BLOCKER-01, MAJOR-02): STATE_DIR = C:/MoneyLab-state/vt_m60_judgment, a
-fixed directory outside every worktree and independent of pull_root and out_root. RUN_STARTED.json is created
-there with an exclusive open ("xb") only after steps 1..5 have passed; between its creation and run_judgment the
-script only writes and syncs that file. It is never removed by this script, also not after a failure.
-Recovery: a RUN_STARTED.json without RUN_FINISHED.json means the one run was used without a result (interrupted
-or failed). The script never retries; any further step is a user decision (preregistration: a retry needs a new
-preregistration).
+fixed directory outside every worktree and independent of pull_root and out_root. RUN_STARTED.json is published
+there only after steps 1..5 have passed, and run_judgment follows directly. It is never removed by this script,
+also not after a failure. The marker is written and synced to a temporary file and then published with an exclusive hard link, so a failed
+write, sync or link leaves the run unused (review 3 MAJOR-02).
+Recovery: a RUN_STARTED.json without RUN_FINISHED.json means the one run was used and its completion is
+unconfirmed (interrupted, failed, or failed after some output files were written). Any output files stay as they
+are and unopened until the separate viewing decision. The script never retries; any further step is a user
+decision (preregistration: a retry needs a new preregistration).
+Scope: the guarantee holds for this script run as documented on this Windows PC. A caller passing another
+marker_root, a direct engine call, a non-Windows path reading, or removing the marker by hand is outside it.
 
 Output discipline: this script prints no result (no return, drawdown, f* or verdict). It prints the steps, file
 names, SHA-256 values and the run time only. Viewing the result is a separate user approval.
@@ -40,6 +44,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -98,17 +103,27 @@ def check_unclaimed(marker_root: Path) -> None:
 
 
 def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
-    """Create RUN_STARTED.json exclusively; raise RunClaimedError if it exists. marker_root must already exist
-    (created during the checks), so the claim is a single exclusive create, a write and a sync. Never removed."""
-    path = Path(marker_root) / MARKER_STARTED
-    body = json_bytes(info)
+    """Publish RUN_STARTED.json atomically and exclusively (PR #74 review 3 MAJOR-02): the full marker is written
+    and synced to a unique temporary file first, then hard-linked to RUN_STARTED.json. os.link fails if the name
+    exists (RunClaimedError) and creates nothing on any other failure, so a write, flush, sync or link error
+    leaves the run unclaimed. marker_root must already exist. The published marker is never removed."""
+    marker_root = Path(marker_root)
+    path = marker_root / MARKER_STARTED
+    tmp = marker_root / f".{MARKER_STARTED}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        with open(path, "xb") as fh:
-            fh.write(body)
+        with open(tmp, "xb") as fh:
+            fh.write(json_bytes(info))
             fh.flush()
             os.fsync(fh.fileno())
-    except FileExistsError:
-        raise RunClaimedError(f"the judgment run was already started: {path}") from None
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise RunClaimedError(f"the judgment run was already started: {path}") from None
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
     return path
 
 
@@ -232,7 +247,7 @@ def prepare(pull_root: Path, out_root: Path, marker_root: Path) -> Prepared:
 # --- the one run ---------------------------------------------------------------------------------------------
 
 def execute(prep: Prepared, out_root: Path, marker_root: Path,
-            engine: Callable[..., dict[str, Any]] = vt.run_judgment) -> dict[str, str]:
+            engine: Callable[..., dict[str, Any]] | None = None) -> dict[str, str]:
     """Steps 5 (engine preflight), 6 and 7. Returns {file name: SHA-256}. Prints no result."""
     t0 = time.monotonic()
     try:
@@ -243,14 +258,17 @@ def execute(prep: Prepared, out_root: Path, marker_root: Path,
     marker_root.mkdir(parents=True, exist_ok=True)
     out_root.mkdir(parents=True, exist_ok=True)
     check_unclaimed(marker_root)
-    info = {"study_id": vt.STUDY_ID, "status": "STARTED", "out_root": str(out_root),
+    info: dict[str, Any] = {"study_id": vt.STUDY_ID, "status": "STARTED", "out_root": str(out_root),
             "code_commit": (prep.manifest.get("code_state") or {}).get("commit"),
             "prereg": prep.manifest.get("prereg"), "pulls": [list(p) for p in getattr(prep.permit, "pulls", ())],
             "run_inputs": {"daily_bars_sha256": prep.daily.provenance.bars_sha256,
                            "hourly_bars_sha256": prep.hourly.provenance.bars_sha256},
             "note": "never removed; RUN_STARTED without RUN_FINISHED = the one run was used without a result"}
-    started = claim_run(marker_root, info)
-    result = engine(prep.daily, prep.hourly, permit=prep.permit)
+    try:
+        started = claim_run(marker_root, info)
+    except OSError as exc:  # nothing was published: the run is still available
+        raise StopRun(f"claiming the run failed before publication ({exc}); the run was not used") from None
+    result = (engine or vt.run_judgment)(prep.daily, prep.hourly, permit=prep.permit)
     print(f"run claimed and computed: {started}", flush=True)
     manifest = {**prep.manifest, "seconds_run": round(time.monotonic() - t0, 1)}
     files = {"manifest.json": json_bytes(manifest), "quality.json": json_bytes(prep.quality),
@@ -271,10 +289,12 @@ def execute(prep: Prepared, out_root: Path, marker_root: Path,
     return sums
 
 
-def main(argv: list[str], marker_root: Path = STATE_DIR) -> int:
+def main(argv: list[str], marker_root: Path | None = None) -> int:
+    """marker_root None = STATE_DIR (looked up at call time); never derived from pull_root or out_root."""
     if len(argv) != 2:
         print(__doc__)
         return 2
+    marker_root = STATE_DIR if marker_root is None else marker_root
     pull_root, out_root = Path(argv[0]).resolve(), Path(argv[1]).resolve()
     t0 = time.monotonic()
     try:
