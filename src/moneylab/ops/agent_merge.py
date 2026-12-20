@@ -6,14 +6,16 @@ Run from a clean checkout of origin/main, with -I (the current directory and PYT
 not reach the import path). The gate merges only when every check holds; any failure
 or anything it cannot decide stops without merging.
 
-  G1  this code runs from a clean checkout (no tracked or untracked changes) whose origin is the
+  G1  this code runs from a clean checkout (no tracked or untracked changes, no git replacement
+      refs; every git call runs with --no-replace-objects) whose origin is the
       GitHub repository (https or ssh form only) and whose HEAD is refs/remotes/origin/main, which
       equals GitHub's main; the gate modules are that checkout's src/moneylab/ops files. That
       commit is the base every later check uses.
   G2  the PR is open, targets main, is not a draft, GitHub reports it mergeable, head = --head
   G3  the newest run of the `ci-tests` workflow (.github/workflows/ci-tests.yml) for that head,
       triggered by this pull request while it targeted main, completed; its `pytest` job and that
-      job's freeze-check step succeeded
+      job's freeze-check step succeeded. The run may have tested an older main than the base (its
+      base SHA is recorded); G5 checks the merge into the current base, CI does not rerun on it.
   G4  the newest `CODEX-REVIEW v1` comment on the PR is exactly
       `CODEX-REVIEW v1 head=<head> sha256=<SHA-256 of --codex-output> verdict=APPROVE`;
       the file has exactly one `Reviewed head: <head>` line and its last non-empty line is `APPROVE`
@@ -62,6 +64,9 @@ REVIEW_PREFIX = "CODEX-REVIEW"
 REVIEW_RE = re.compile(r"CODEX-REVIEW v1 head=([0-9a-f]{40}) sha256=([0-9a-f]{64}) verdict=([A-Z_]+)")
 GATE_MODULES = ("agent_merge.py", "policy.py", "freeze_check.py")
 MAIN_REF = "refs/remotes/origin/main"
+# Replacement objects (refs/replace/*) would let local git see other objects under the same SHAs
+# than GitHub merges; every gate git call turns them off, and G1 refuses a checkout that has any.
+GIT = ("git", "--no-replace-objects")
 FREEZE_STEP_PREFIX = "Freeze check"
 ORIGIN_FORMS = ("https://github.com/{r}", "git@github.com:{r}", "ssh://git@github.com/{r}")
 REVIEWED_HEAD_RE = re.compile(r"reviewed head:\s*([0-9a-f]{40})", re.IGNORECASE)
@@ -114,6 +119,7 @@ class Gate:
     log_path: Path = DEFAULT_LOG
     passed: list[str] = field(default_factory=list)
     base: str = ""
+    ci_base: str = ""  # the main commit the accepted CI run was triggered against (recorded, see G3)
     merge_attempted: bool = False
 
     # ------------------------------------------------------------------ helpers
@@ -124,10 +130,10 @@ class Gate:
         return r.stdout
 
     def _git(self, *args: str) -> str:
-        return self._ok(["git", "-C", str(self.root), *args], "git " + args[0]).strip()
+        return self._ok([*GIT, "-C", str(self.root), *args], "git " + args[0]).strip()
 
     def _gitrun(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return self.run(["git", "-C", str(self.root), *args])
+        return self.run([*GIT, "-C", str(self.root), *args])
 
     def _json(self, args: Sequence[str], what: str) -> object:
         try:
@@ -153,6 +159,8 @@ class Gate:
         main = self._main_sha("G1")
         if self._git("status", "--porcelain", "--untracked-files=all"):
             raise GateError("G1: the gate checkout has uncommitted or untracked files")
+        if self._git("for-each-ref", "--format=%(refname)", "refs/replace/"):
+            raise GateError("G1: the gate checkout has git replacement refs (refs/replace/)")
         head = self._git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
         if head != main:
             raise GateError(f"G1: checkout HEAD {head[:12]} is not origin/main {main[:12]}")
@@ -199,6 +207,8 @@ class Gate:
             raise GateError(f"G3: no {WORKFLOW_PATH} pull_request run for PR #{self.pr} into main on {self.head}")
         latest = max(mine, key=lambda r: (str(r.get("created_at") or ""), int(r.get("run_attempt") or 0),
                                           int(r.get("id") or 0)))
+        self.ci_base = next(str((p.get("base") or {}).get("sha") or "") for p in latest.get("pull_requests") or []
+                            if isinstance(p, dict) and p.get("number") == self.pr)
         if latest.get("status") != "completed":
             raise GateError(f"G3: the newest ci-tests run is {latest.get('status')}")
         jobs_data = self._json(["gh", "api", f"repos/{self.repo}/actions/runs/{latest.get('id')}/attempts/"
@@ -271,7 +281,7 @@ class Gate:
         tree = merged.stdout.split("\n", 1)[0].strip()
         if merged.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree):
             raise GateError(f"G5: the PR does not merge cleanly into {self.base[:12]}")
-        out = self._ok(["git", "-C", str(self.root), *freeze_check.diff_args(self.base, tree)], "G5 git diff")
+        out = self._ok([*GIT, "-C", str(self.root), *freeze_check.diff_args(self.base, tree)], "G5 git diff")
         try:
             changes = parse_raw(out)
         except ValueError as exc:
@@ -327,7 +337,8 @@ class Gate:
         prereg_added = [f[2:] for f in files if f.startswith("A ") and classify(f[2:]) == PREREG]
         record = {"event": "AGENT-MERGE v1", "time_utc": datetime.now(UTC).isoformat(timespec="seconds"),
                   "pr": self.pr, "head": self.head, "base": self.base, "merge_commit": merge_sha,
-                  "ci_run": ci_run, "codex_output": str(self.codex_output), "codex_sha256": digest,
+                  "ci_run": ci_run, "ci_base": self.ci_base, "codex_output": str(self.codex_output),
+                  "codex_sha256": digest,
                   "checks": list(self.passed), "freeze": prereg_added}
         body = ("AGENT-MERGE v1\n" + "\n".join(f"- {k}: {v}" for k, v in record.items() if k != "event"))
         try:

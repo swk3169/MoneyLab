@@ -51,11 +51,14 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 일상 단계(guard pass). 다음 형태를 `&&`로만 이은 Bash 명령은 `git-commit`·`git-push`·`github` 승인 규칙을 건너뛴다.
 다른 deny와 보호 경로 검사는 그대로 적용된다.
 
-- `cd <dir>`, `git add <경로>…`(글자 그대로의 경로만: 옵션, `:`로 시작하는 pathspec, `.`·`./`·`..` 성분, glob 없음),
+- `cd <dir>`, `git add [--] <경로>…`(글자 그대로의 경로만: 옵션, `:`로 시작하는 pathspec, `.`·`..`·빈 경로 성분, glob 없음),
   `git commit [-q|--quiet] [-m <msg>|-F <file>|--message=…|--file=…]…`
   (닫힌 문법: 그 밖의 옵션·결합 옵션·pathspec이 있으면 일상 단계가 아니다), `git push [-q] [-u] origin agent/<name>`
-  (refspec·여러 branch 없음), `gh pr create|edit|comment|ready …`(bare `gh`만. `--repo`·`-R`, 댓글의 `--edit-last`·
-  `--delete-last`·`--yes`, `gh pr edit`의 `--base`·`-B`가 있으면 일상 단계가 아니다)
+  (refspec·여러 branch 없음), `gh pr create|edit|comment|ready …`(bare `gh`만, 허용 목록 문법: create는 `--title`·`--body`·
+  `--body-file`·`--base`·`--head`·`--label`(짧은 형태 포함)과 `--draft`, edit는 `--title`·`--body`·`--body-file`·
+  `--add-label`·`--remove-label`, comment는 `--body`·`--body-file`, ready는 옵션 없음. 값은 다음 단어나 `--긴이름=값`으로만
+  받고, PR 번호는 하나까지(create는 없음). `-Bmain`처럼 붙인 짧은 값, `--repo`, `--edit-last`·`--delete-last`, 그 밖의
+  옵션이 있으면 일상 단계가 아니다)
 - `&&`는 앞뒤가 공백인 독립 토큰만 연산자로 본다. `a&&b`처럼 붙은 `&&`, 따옴표 안의 `&&`, 그 밖의 `&`가 있으면 일상
   단계가 아니다.
 - 따옴표 밖에 `;`·파이프·redirect·`$`·백틱·백슬래시·괄호·중괄호·`*`·`?`·`[`·`]`·`~`·줄바꿈이 있으면 일상 단계가 아니다. 즉 heredoc이나
@@ -67,7 +70,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 디렉터리와 `PYTHON*` 환경 변수가 import 경로에 끼지 않게 한다. 게이트는 `git`·`gh`를 PATH의 절대 경로로 실행하고 현재
 디렉터리의 실행 파일은 쓰지 않는다):
 
-1. G1: 깨끗한 checkout에서 실행한다(추적 변경·미추적 파일 없음). `origin`은 GitHub 저장소의 정해진 형태
+1. G1: 깨끗한 checkout에서 실행한다(추적 변경·미추적 파일 없음, git 대체 ref `refs/replace/*` 없음. 게이트의 모든 git
+   호출은 `--no-replace-objects`로 대체 객체를 끈다). `origin`은 GitHub 저장소의 정해진 형태
    (`https://github.com/swk3169/MoneyLab`, `git@github.com:swk3169/MoneyLab`, `ssh://git@github.com/swk3169/MoneyLab`,
    `.git` 생략 가능)여야 한다. main을 `refs/remotes/origin/main`으로 받아 그 SHA가 GitHub API의 main과 같아야 하고, HEAD가
    그 SHA여야 한다. 실행 중인 게이트 모듈 3개(`agent_merge.py`, `policy.py`, `freeze_check.py`)가 그 checkout의
@@ -77,7 +81,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    실행된 `.github/workflows/ci-tests.yml` run 중 가장 최근 것(생성 시각, 재시도 번호 순)이 완료되었고, 그 run의 `pytest`
    job이 정확히 하나이며 `success`이고, 그 job의 `Freeze check`로 시작하는 단계가 정확히 하나이며 `success`다. 진행 중이면
    실패다. run이나 job 목록이 한 페이지(100개)를 넘으면 다 볼 수 없으므로 실패다. 대상을 다른 branch에서 main으로 바꾼 PR은
-   main 대상 run이 새로 있어야 한다.
+   main 대상 run이 새로 있어야 한다. 한계: 그 run은 base보다 오래된 main commit에 대해 돌았을 수 있다(run의 base SHA는
+   ops log의 `ci_base`에 남긴다). G5는 현재 base와의 merge 결과를 보지만, 그 결과에 대해 CI를 다시 돌리지는 않는다.
 4. G4: `--codex-output` 파일에 `Reviewed head: <40자 SHA>` 줄이 정확히 하나 있고(Markdown `*`·백틱은 무시) 그 SHA가
    head이며, 마지막 비어 있지 않은 줄이 앞뒤 공백을 뺀 그대로 `APPROVE`다(`**APPROVE**` 같은 꾸밈은 실패). 본문의 다른 곳에
    나온 SHA(비교 대상 commit 등)는 검토한 head로 보지 않는다. PR 댓글 중 본문이 `CODEX-REVIEW`로 시작하는 것을 생성 시각 순으로 보아 가장 최근 것이 정확히
@@ -87,7 +92,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
-   `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일), raw(`data/raw`)·`locked` 경로 성분·
+   `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일, Python이 시작할 때 스스로 읽는
+   `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
    어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든), base에 이미 있는
    사전등록(대소문자 무시)을 건드리지 않는다. 보호
    디렉터리는 그 이름의 항목 자체도 보호된다. 새 사전등록 추가(상태 `A`, 일반 파일, base에 없음)는 허용된다. 깨끗하게
@@ -125,7 +131,9 @@ git은 checkout 밖 PATH의 절대 경로, 저장소는 `--repo`로 지정). bas
 
 guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … pr merge`(전역 옵션 포함), REST `…/pulls/<번호>/merge`·
 `…/merges`, GraphQL `mergePullRequest`·`enablePullRequestAutoMerge`·`mergeBranch` 문자열을 `gh api`와 HTTP 클라이언트
-(`curl`, `wget`, `http`, `Invoke-WebRequest`·`iwr`, `Invoke-RestMethod`·`irm`) 모두에서 막는다. 질의를 파일로 넘기는
+(`curl`, `wget`, `http`, `Invoke-WebRequest`·`iwr`, `Invoke-RestMethod`·`irm`) 모두에서 막는다. main ref 쓰기
+(`…/git/refs/heads/main`), GraphQL `enqueuePullRequest`·`updateRef`·`updateRefs`·`deleteRef`·`createRef`도 같다. `gh … pr merge`는
+`gh`와 `pr merge` 사이에 저장소 옵션(`-R`·`--repo`)만 있을 때로 본다(제목·본문 안의 "PR merge"라는 말은 해당하지 않는다). 질의를 파일로 넘기는
 `gh api graphql -F query=@file`처럼 명령 텍스트에 mutation 이름이 없는 형태는 `github` ask로만 남는다.
 
 ## 4. Guard 규칙 목록
@@ -135,8 +143,14 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
 - 명령 deny 규칙 (`DENY_RULES`): `clock`, `registry`, `power`, `git`, `trading`, `env`, `exec`, `hooks`, `merge-direct`
 - 명령 ask 규칙 (`ASK_RULES`): `git-commit`, `git-push`, `git-history`, `git-config`, `git-add-broad`, `git-write`,
   `github`, `deps`, `schedule`, `recursive-delete`, `basetemp`
-  - `git-add-broad`: `git add`에 `./`·`..` 성분, `:`로 시작하는 pathspec, glob이 있는 경우.
-  - `git-write`: 읽기처럼 보이지만 쓰는 git 명령. `--output` 파일 지정과 로컬 ref로 받는 `git fetch <원격> <a>:<b>`(URL 제외).
+  - `git-add-broad`: `git add`에 옵션(`-u`, `-p`, `--update` 등), `.`·`..` 경로 성분(`./`, `././`, `x/..`), `:`로 시작하는
+    pathspec, glob이 있는 경우. `git add .`·`-A`·`--all`은 그대로 `git` deny다.
+  - `git-write`: 읽기처럼 보이지만 쓰거나 프로그램을 실행하는 git 명령. `git -c <설정>`, `--upload-pack`·`--receive-pack`·
+    `--exec`·`--ext-diff`·`--textconv`·`--prune`·`--prune-tags`, 로컬 ref로 받는 `git fetch <원격> <a>:<b>`(URL 제외).
+    `git … --output`(git이 파일을 직접 씀)은 `git` deny다.
+  - `git-history`에 `git replace`가 들어간다.
+  - `env`(명령): 경로 구분자·`=`·`:`(예: `HEAD:.env`)·따옴표 뒤의 `.env*` 이름. 정확히 `.env.example`만 제외한다. 파일
+    도구의 `env`는 경로의 어느 성분이든 `.env*`이면(정확히 `.env.example` 제외) deny다.
 - 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script` (ask)
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
   `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)

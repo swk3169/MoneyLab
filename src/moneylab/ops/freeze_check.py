@@ -56,7 +56,8 @@ def trusted_executable(name: str, untrusted: Sequence[Path] = ()) -> str:
 def run_git(args: Sequence[str], repo: Path | None = None) -> subprocess.CompletedProcess[str]:
     exe = trusted_executable("git", [repo] if repo else [])
     prefix = ["-C", str(repo)] if repo else []
-    return subprocess.run([exe, *prefix, *args], capture_output=True, text=True,
+    # replacement objects off: compare the real objects, not what refs/replace/* maps them to
+    return subprocess.run([exe, "--no-replace-objects", *prefix, *args], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=60)
 
 

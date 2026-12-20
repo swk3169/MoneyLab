@@ -63,6 +63,8 @@ def action(payload, root):
     (".env", "Write", "deny"),
     (".env.production", "Read", "deny"),
     (".env.example", "Read", "pass"),
+    (".envrc", "Read", "deny"), (".env.local/key", "Read", "deny"), ("cfg/.env.prod/x.json", "Write", "deny"),
+    (".env.example.local", "Read", "deny"),
     (".git/config", "Write", "deny"),
     ("docs/research_v05_preregistration_draft.md", "Edit", "ask"),
     (".claude/hooks/guard.py", "Edit", "ask"),
@@ -180,6 +182,15 @@ DENY_COMMANDS = [
     "Invoke-RestMethod -Method Put https://api.github.com/repos/o/r/pulls/3/merge",
     "irm -Method Post https://api.github.com/repos/o/r/merges", "wget --method=PUT https://api.github.com/repos/o/r/pulls/3/merge",
     "git add .envrc", "cat .envrc", "type cfg/.env.local/key",
+    # PR #76 review 3: git --output writes anywhere; main-ref writes and merge-queue/ref mutations;
+    # env operands in git revision syntax and near-miss example names
+    "git diff --output=C:/MoneyLab-state/ops_log.jsonl", "git log --output x.txt -1",
+    "git diff --output=.claude/hooks/guard.py",
+    "curl -X PATCH https://api.github.com/repos/o/r/git/refs/heads/main -d '{\"sha\":\"x\"}'",
+    "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=x",
+    "curl https://api.github.com/graphql -d '{\"query\":\"mutation { enqueuePullRequest(input: {}) { x } }\"}'",
+    "gh api graphql -f query='mutation { updateRef(input: {}) { x } }'",
+    "git show HEAD:.env", "cat .env.example.local", "git show 'HEAD:.envrc'",
 ]
 
 ASK_COMMANDS = [
@@ -198,12 +209,19 @@ ASK_COMMANDS = [
     "git commit -s -m x", "git commit -m x src/a.py", "git commit --no-edit",
     "git commit -m x && find . -name y", "gh api graphql -f query='query { viewer { login } }'",
     # PR #76 review 2: read-looking git that writes, broad staging, shell expansion, PR retarget, comment removal
-    "git diff --output=C:/MoneyLab-state/ops_log.jsonl", "git log --output x.txt -1",
     "git fetch origin main:main", "git fetch origin +agent/x:refs/heads/main",
     "git add ./", "git add :/", "git add ../x.py", "git add src/..", "git add ':!docs'", "git commit -m *",
     "git add src/*.py", "git commit -m x ~/y", "git add docs/x.md && git commit -m a? ",
     "gh pr comment 1 --delete-last --yes", "gh pr comment 1 --edit-last --body x", "gh pr edit 3 --base release",
     "gh pr edit 3 -B release", "gh pr edit 3 --base=release", "gh pr create --repo o/r --title x",
+    # PR #76 review 3: attached short values, boolean assignments, unknown options, more staging and
+    # read-looking git that writes or runs programs, git replace
+    "gh pr edit 3 -Bmain", "gh pr edit 1 -Ro/r --title hi", "gh pr comment 1 --delete-last=true --yes=true",
+    "gh pr comment 3 --body x --editor", "gh pr create --fill", "gh pr edit 3 4 --title x",
+    "git add -u", "git add --update", "git add -p src/a.py", "git add ./.", "git add ././", "git add src/./a.py",
+    "git fetch --upload-pack=tool origin", "git fetch --prune origin", "git diff --ext-diff",
+    "git -c core.pager=x log", "git --no-pager -c diff.external=x diff", "git replace " + "a" * 40 + " " + "b" * 40,
+    "gh api repos/o/r/git/ref/heads/main",  # a read, but gh api stays `github` ask
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -242,6 +260,11 @@ PASS_COMMANDS = [
     "gh pr edit 3 --body-file C:/mltmp/b.md", "gh pr comment 3 --body-file C:/mltmp/c.md",
     "python -I -m moneylab.ops.agent_merge --pr 3 --head " + "a" * 40 + " --codex-output C:/mltmp/c.txt --dry-run",
     "curl -s https://api.github.com/repos/o/r/pulls/3",
+    # PR #76 review 3: the words "pr merge" in a title or body are prose, not the command
+    "gh pr create --title 'PR merge guard' --body x", "gh pr comment 1 --body 'PR merge ready'",
+    "gh pr create --title x --body-file C:/mltmp/b.md --base main --head agent/x --draft",
+    "gh pr edit 3 --title=x --add-label docs", "git log -p -1", "git show HEAD:README.md",
+    "cat .env.example",
 ]
 
 

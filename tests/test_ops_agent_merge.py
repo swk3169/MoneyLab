@@ -55,6 +55,9 @@ def ls_tree(paths: set[str]) -> str:
     (".env.local/key", policy.RAW), ("cfg/.envs/a.txt", policy.RAW),
     ("src/moneylab/__init__.py", policy.RULES), ("git.exe", policy.RULES), ("tools/x.CMD", policy.RULES),
     ("lib/evil.pth", policy.RULES), ("bin/a.dll", policy.RULES),
+    ("src/sitecustomize.py", policy.RULES), ("src/usercustomize/__init__.py", policy.RULES),
+    ("tools/sitecustomize.py", policy.RULES), ("src/other.py", policy.RULES), ("src/evilpkg/x.py", policy.RULES),
+    ("src/moneylab/cli.py", policy.ORDINARY),
     ("docs/research_lowturn_preregistration.md", policy.PREREG),
     ("docs/research_v06_preregistration_draft.md", policy.PREREG), ("configs/research_v04.toml", policy.PREREG),
     ("configs/bt4_x.toml", policy.PREREG), ("DOCS/Research_X_Preregistration.md", policy.PREREG),
@@ -176,6 +179,28 @@ def test_freeze_on_real_repo(tmp_path):
         freeze_check.path_in_tree("f" * 40, "docs/research_x_preregistration.md", run)
 
 
+def test_freeze_on_real_repo_ignores_replacement_objects(tmp_path):
+    def git(*a: str) -> str:
+        return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / "docs").mkdir()
+    prereg = tmp_path / "docs" / "research_x_preregistration.md"
+    prereg.write_text("v1\n", encoding="utf-8")
+    git("add", "docs/research_x_preregistration.md")
+    git("commit", "-q", "-m", "freeze")
+    base = git("rev-parse", "HEAD")
+    prereg.write_text("v2\n", encoding="utf-8")
+    git("add", "docs/research_x_preregistration.md")
+    git("commit", "-q", "-m", "edit")
+    head = git("rev-parse", "HEAD")
+    git("replace", head, base)  # plain git now sees no change between base and head
+    assert git("diff", "--name-only", base, head) == ""
+    run = lambda args: freeze_check.run_git(args, repo=tmp_path)  # noqa: E731
+    assert len(freeze_check.check(base, head, run)) == 1
+
+
 def test_freeze_main_passes_repo(monkeypatch):
     seen = {}
     monkeypatch.setattr(freeze_check, "check", lambda base, head, git=None, repo=None: seen.update(repo=repo) or [])
@@ -228,6 +253,7 @@ class FakeWorld:
         self.modules = [ops / name for name in agent_merge.GATE_MODULES]
         self.origin = "https://github.com/swk3169/MoneyLab.git"
         self.status = ""
+        self.replace_refs = ""
         self.head_rev = MAIN
         self.main_revs = [MAIN]  # successive answers for refs/remotes/origin/main; the last one repeats
         self.last_main = MAIN
@@ -262,7 +288,7 @@ class FakeWorld:
     def wf_run(self, rid: int, created: str, **kw) -> dict:
         r = {"id": rid, "path": agent_merge.WORKFLOW_PATH, "head_sha": HEAD, "event": "pull_request",
              "repository": {"full_name": "swk3169/MoneyLab"},
-             "pull_requests": [{"number": 77, "base": {"ref": "main"}}],
+             "pull_requests": [{"number": 77, "base": {"ref": "main", "sha": MAIN}}],
              "status": "completed", "conclusion": "success", "created_at": created, "run_attempt": 1}
         r.update(kw)
         return r
@@ -280,13 +306,16 @@ class FakeWorld:
         a = list(args)
         self.calls.append(a)
         if a[0] == "git":
-            sub = a[3:]
+            assert a[1:3] == ["--no-replace-objects", "-C"], a
+            sub = a[4:]
             if sub[:2] == ["remote", "get-url"]:
                 return done(self.origin + "\n")
             if sub[0] == "fetch":
                 return done()
             if sub[:1] == ["status"]:
                 return done(self.status)
+            if sub[:1] == ["for-each-ref"]:
+                return done(self.replace_refs)
             if sub[:1] == ["rev-parse"]:
                 if sub[-1] == agent_merge.MAIN_REF + "^{commit}":
                     self.last_main = self.main_revs.pop(0) if len(self.main_revs) > 1 else self.main_revs[0]
@@ -342,11 +371,11 @@ def test_gate_merges_when_all_checks_pass(world, capsys):
     assert merge_call == ["gh", "pr", "merge", "77", "-R", agent_merge.REPO, "--merge", "--match-head-commit", HEAD]
     record = json.loads(world.log.read_text(encoding="utf-8").splitlines()[-1])
     assert record["merge_commit"] == MERGE and record["codex_sha256"] == world.digest()
-    assert record["base"] == MAIN and record["ci_run"] == 9
+    assert record["base"] == MAIN and record["ci_run"] == 9 and record["ci_base"] == MAIN
     assert record["checks"] == ["G1", "G2", "G3", "G4", "G5"] and record["freeze"] == []
     comment = next(c for c in world.calls if c[:3] == ["gh", "pr", "comment"])
     assert comment[-1].startswith("AGENT-MERGE v1")
-    assert ["git", "-C", str(world.root), "merge-tree", "--write-tree", MAIN, HEAD] in world.calls
+    assert ["git", "--no-replace-objects", "-C", str(world.root), "merge-tree", "--write-tree", MAIN, HEAD] in world.calls
     assert "merged PR #77" in capsys.readouterr().out
 
 
@@ -388,6 +417,7 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "gh_main", "e" * 40), "is not GitHub's main"),
     (lambda w: setattr(w, "status", " M src/x.py\n"), "G1: the gate checkout has uncommitted"),
     (lambda w: setattr(w, "status", "?? src/moneylab/ops/evil.py\n"), "G1: the gate checkout has uncommitted"),
+    (lambda w: setattr(w, "replace_refs", "refs/replace/" + HEAD + "\n"), "G1: the gate checkout has git replacement"),
     (lambda w: setattr(w, "head_rev", "e" * 40), "G1: checkout HEAD"),
     (lambda w: setattr(w, "modules", [w.root.parent / "elsewhere" / "agent_merge.py", *w.modules[1:]]),
      "G1: the gate code"),
@@ -428,6 +458,7 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "diff", raw(("A", "requirements-extra.txt"))), "rule/guard/CI/ops"),
     (lambda w: setattr(w, "diff", raw(("M", "src/moneylab/__init__.py"))), "rule/guard/CI/ops"),
     (lambda w: setattr(w, "diff", raw(("A", "git.exe"))), "rule/guard/CI/ops"),
+    (lambda w: setattr(w, "diff", raw(("A", "src/sitecustomize.py"))), "rule/guard/CI/ops"),
     (lambda w: setattr(w, "diff", raw(("A", ".env.local/key"))), "raw, locked or secret"),
     (lambda w: setattr(w, "diff", raw(("T", "docs/link.md", "100644", "120000"))), "changes or removes a link"),
     (lambda w: setattr(w, "diff", raw(("D", "vendor/lib", "000000", "160000"))), "changes or removes a link"),

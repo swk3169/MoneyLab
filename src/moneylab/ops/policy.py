@@ -35,6 +35,9 @@ RULE_PATTERN = re.compile(r"requirements[^/]*\.txt")  # every pinned requirement
 # Files Windows or Python can run from a checkout without being asked by name (a git.exe or .pth
 # planted in a working copy). Wherever they are, the user merges them.
 EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd", ".dll", ".pth")
+# Python imports these by itself at startup (site), from anywhere on the import path, before the
+# gate runs; and everything directly under src/ besides the moneylab package is on that path.
+STARTUP_NAMES = frozenset({"sitecustomize.py", "usercustomize.py", "sitecustomize", "usercustomize"})
 
 RAW_DIRS = ("data/raw",)
 PREREG_PATTERN = re.compile(
@@ -63,7 +66,9 @@ def classify(path: str) -> str:
     parts = p.split("/")
     if _in_dir(p, RAW_DIRS) or "locked" in parts or any(_is_env(part) for part in parts):
         return RAW
-    if p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p) or p.endswith(EXEC_SUFFIXES):
+    if (p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p) or p.endswith(EXEC_SUFFIXES)
+            or any(part in STARTUP_NAMES for part in parts)
+            or (p.startswith("src/") and not p.startswith("src/moneylab/"))):
         return RULES
     if PREREG_PATTERN.fullmatch(p):
         return PREREG

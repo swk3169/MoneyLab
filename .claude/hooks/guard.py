@@ -95,15 +95,15 @@ def _relative(path: str, root: Path) -> str | None:
 
 
 def _is_env_file(name: str) -> bool:
-    return name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    """`.env` and every `.env*` name (`.env.local`, `.envrc`, ...) except exactly `.env.example`."""
+    return name.startswith(".env") and name != ".env.example"
 
 
 def check_path(tool: str, path: str, root: Path) -> Decision:
     full = _real(path)
-    name = full.rsplit("/", 1)[-1]
     if "/locked/" in full + "/":
         return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-    if _is_env_file(name):
+    if any(_is_env_file(part) for part in full.split("/")):
         return Decision(DENY, "env", ".env files hold secrets and are never read or written by the agent")
     if tool not in WRITE_TOOLS:
         return Decision(PASS)
@@ -185,14 +185,17 @@ def _on_origin_main(rel: str, path: str) -> bool | None:
         return None
     root, git_rel = full[:len(full) - len(rel) - 1], full[len(full) - len(rel):]
     try:
-        ref = subprocess.run(["git", "-C", root, "rev-parse", "--verify", "--quiet", "origin/main^{commit}"],
-                             capture_output=True, timeout=5)
-        if ref.returncode != 0:
+        # the full remote-tracking ref (a local branch or tag named origin/main cannot shadow it),
+        # resolved once; replacement objects off, so the listing is of the real commit
+        ref = subprocess.run(["git", "--no-replace-objects", "-C", root, "rev-parse", "--verify", "--quiet",
+                              "--end-of-options", "refs/remotes/origin/main^{commit}"], capture_output=True, timeout=5)
+        sha = ref.stdout.decode("ascii", "replace").strip()
+        if ref.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):
             return None
         # list the whole tree and compare without case: absence must be shown by a successful
         # listing (an unreadable object is "cannot tell", not "absent"), and NTFS ignores case
-        r = subprocess.run(["git", "-C", root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "origin/main"],
-                           capture_output=True, timeout=5)
+        r = subprocess.run(["git", "--no-replace-objects", "-C", root, "ls-tree", "-r", "-z", "--name-only",
+                            "--full-tree", sha], capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0 or not r.stdout:
@@ -370,21 +373,26 @@ DENY_RULES: list[tuple[str, str]] = [
     ("git", r"\bgit\s+commit\b.*(--no-verify|\s-n\b|--no-gpg-sign)"
             r"|\bgit\s+commit\b[^;&|\n]*\s-(?!-)[a-z]*n[a-z]*(\s|$)"),  # -n inside a short option cluster
     ("git", r"\bgit\s+commit\b.*\s--amend\b"),
+    ("git", r"\bgit\b[^;&|\n]*\s--output(=|\s)"),  # git writes a file of its choosing; use a redirect
     # trading, keys, secrets (the project is read-only; see CLAUDE.md absolute rules)
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
                 r"|\bprivate_key\b|\bseed[_ ]?phrase\b|\bmnemonic\b"),
-    ("env", r"(^|[\s/=<>])\.env(?!\.example\b)"),  # .env, .env.local, .envrc, ... but not .env.example
+    # .env, .env.local, .envrc, rev:.env, ... but not exactly .env.example
+    ("env", r"(^|[\s/=<>:'\"])\.env(?!\.example(?![\w.-]))"),
     # remote code and obfuscation
     ("exec", r"\b(invoke-expression|iex)\b|\s-enc(odedcommand)?\s"
              r"|\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|pwsh|powershell|python|py)\b"),
     ("hooks", r"disableallhooks"),
     # operating rules v3: only the merge gate merges
-    ("merge-direct", r"\bgh\b[^;&|\n]*\bpr\s+merge\b|\bgh\s+api\b[^;&|\n]*/pulls/[^/\s]+/merge\b"
-                     r"|\bgh\s+api\b[^;&|\n]*/merges\b"
-                     r"|\bgh\s+api\b[^;&|\n]*\b(mergepullrequest|enablepullrequestautomerge|mergebranch)\b"
-                     # the same endpoints and mutations through any HTTP client
-                     r"|\b(curl|wget|http|https|invoke-webrequest|invoke-restmethod|iwr|irm)\b[^;&|\n]*"
-                     r"(/pulls/[^/\s]+/merge\b|/merges\b|\bmergepullrequest\b|\benablepullrequestautomerge\b|\bmergebranch\b)"),
+    # `gh [-R x] pr merge` as the command itself (only gh's repository option may come between), not
+    # the words "pr merge" inside a title or body
+    ("merge-direct", r"\bgh(\.exe)?(\s+(-r|--repo)(\s+|=)\S+)*\s+pr\s+merge\b"
+                     # REST merge endpoints, a write to the main ref, GraphQL merge, queue and ref mutations,
+                     # through gh api or any HTTP client
+                     r"|\b(gh\s+api|curl|wget|http|https|invoke-webrequest|invoke-restmethod|iwr|irm)\b[^;&|\n]*"
+                     r"(/pulls/[^/\s]+/merge\b|/merges\b|/git/refs/heads/(main|master)\b"
+                     r"|\b(mergepullrequest|enablepullrequestautomerge|mergebranch|enqueuepullrequest"
+                     r"|updaterefs?|deleteref|createref)\b)"),
 ]
 
 # Inline code (python -c, python - <<EOF) is opaque to path matching. Read-only analysis passes;
@@ -406,15 +414,20 @@ ASK_RULES: list[tuple[str, str]] = [
     ("basetemp", r"(?<!\S)--basetemp(?==|\s|$)"),
     ("git-commit", r"\bgit\s+commit\b"),
     ("git-push", r"\bgit\s+push\b"),
-    ("git-history", r"\bgit\s+(merge|rebase|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash)\b"
+    ("git-history", r"\bgit\s+(merge|rebase|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash|replace)\b"
                     r"|\bgit\s+checkout\s+(--|\.)|\bgit\s+branch\s+(-d|-m|--delete|--move)\b"
                     r"|\bgit\s+checkout\s+[^;&|]*\s--(\s|$)|\bgit\s+worktree\s+(remove|move|prune)\b"
                     r"|\bgit\s+branch\s+([^;&|]*\s)?(-f|--force)\b|\bgit\s+(update-ref|symbolic-ref)\b"),
     ("git-config", r"\bgit\s+(config|remote\s+(add|set-url|remove|rm))\b"),
-    # read-looking git commands that write: an output file, or a fetch into a named local ref
-    # staging beyond literal paths: ./ ../ x/.. pathspec magic (:/ :!x) or globs
-    ("git-add-broad", r"\bgit\s+add\b[^;&|\n]*\s['\"]?(:|\.\.?[/\\]*['\"]?(\s|$)|\S*[*?\[]|\S*\.\.([/\\]|['\"]?(\s|$)))"),
-    ("git-write",r"\bgit\b[^;&|\n]*\s--output(=|\s)|\bgit\s+fetch\b[^;&|\n]*\s\+?[^\s:]*:(?![/\\])\S"),  # a URL (scheme:/...) is not a refspec
+    # staging beyond literal paths: any option (-u, -p, --update, ...), a `.` or `..` path component
+    # (./  ././  x/..), pathspec magic (:/ :!x) or a glob
+    ("git-add-broad", r"\bgit\s+add\b[^;&|\n]*\s['\"]?(-(?!-(\s|$))|:|\S*[*?\[]"
+                      r"|(\S*[/\\])?\.\.?([/\\]\S*)?['\"]?(\s|$))"),
+    # read-looking git that writes or runs programs: config overrides, transport programs, external
+    # diff/textconv, pruning refs, a fetch into a named local ref (a URL scheme:/... is not a refspec)
+    ("git-write", r"\bgit\s+-c\s|\bgit\b[^;&|\n]*\s(--upload-pack|--receive-pack|--exec|--ext-diff|--textconv"
+                  r"|--prune|--prune-tags)(=|\s|$)"
+                  r"|\bgit\s+fetch\b[^;&|\n]*\s\+?[^\s:]*:(?![/\\])\S"),
     ("github", r"\bgh\s+(?!(--version|auth\s+status|pr\s+(view|list|status|diff|checks)|run\s+(view|list))\b)"),
     ("deps", r"\b(pip|pip3|uv)\s+(install|uninstall)\b|-m\s+pip\s+(install|uninstall)\b"),
     ("schedule", r"\b(schtasks|register-scheduledtask|crontab)\b"),
@@ -431,10 +444,12 @@ def _routine_segment(words: list[str]) -> str | None:
     if words[:1] == ["cd"] and len(words) == 2:
         return "cd"
     if words[:2] == ["git", "add"] and len(words) > 2:
-        paths = [w for w in words[2:] if w != "--"]
-        # literal paths only: no options, no pathspec magic (:/ :!), no whole-tree spellings (. ./ ..)
-        if paths and all(not w.startswith(("-", ":")) and w.rstrip("/\\") not in ("", ".", "..")
-                         and ".." not in w.replace("\\", "/").split("/") for w in paths):
+        rest = words[2:]
+        paths = rest[1:] if rest[0] == "--" else rest
+        # literal paths only: no options, no pathspec magic (:/ :!), no `.`/`..`/empty component
+        if paths and all(not w.startswith(("-", ":"))
+                         and all(part not in ("", ".", "..") for part in w.replace("\\", "/").rstrip("/").split("/"))
+                         for w in paths):
             return "git"
         return None
     if words[:2] == ["git", "commit"]:
@@ -458,19 +473,42 @@ def _routine_segment(words: list[str]) -> str | None:
         if len(rest) == 2 and rest[0] == "origin" and _AGENT_BRANCH.fullmatch(rest[1]) and ".." not in rest[1]:
             return "git"
         return None
-    if words[:2] == ["gh", "pr"] and len(words) > 2 and words[2] in ("create", "edit", "comment", "ready"):
-        # not routine: another repository, retargeting an existing PR, replacing or deleting a
-        # comment (review evidence). `gh pr create --base main` stays routine.
-        rest = words[3:]
-        if any(w in _GH_PR_NOT_ROUTINE or w.startswith("--repo=") for w in rest):
-            return None
-        if words[2] == "edit" and any(w in ("--base", "-B") or w.startswith("--base=") for w in rest):
-            return None
-        return "gh-pr"
+    if words[:2] == ["gh", "pr"] and len(words) > 2 and words[2] in _GH_PR_OPTIONS:
+        return "gh-pr" if _gh_pr_args_ok(words[2], words[3:]) else None
     return None
 
 
-_GH_PR_NOT_ROUTINE = {"--edit-last", "--delete-last", "--yes", "--repo", "-R"}
+# Positive option grammar of the routine `gh pr` steps: an option and its value as two words or as
+# `--long=value`; flags alone; at most one PR number (not for create). Anything else (another
+# repository, retargeting with `gh pr edit --base`, editing or deleting a comment, attached short
+# values such as `-Bmain`, unknown options) is not routine.
+_GH_PR_OPTIONS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "create": (frozenset({"--title", "-t", "--body", "-b", "--body-file", "-F", "--base", "-B", "--head", "-H",
+                          "--label", "-l"}), frozenset({"--draft", "-d"})),
+    "edit": (frozenset({"--title", "-t", "--body", "-b", "--body-file", "-F", "--add-label", "--remove-label"}),
+             frozenset()),
+    "comment": (frozenset({"--body", "-b", "--body-file", "-F"}), frozenset()),
+    "ready": (frozenset(), frozenset()),
+}
+
+
+def _gh_pr_args_ok(verb: str, rest: list[str]) -> bool:
+    valued, flags = _GH_PR_OPTIONS[verb]
+    numbers, i = 0, 0
+    while i < len(rest):
+        w = rest[i]
+        if w in valued and i + 1 < len(rest):
+            i += 2
+        elif w.startswith("--") and "=" in w and w.split("=", 1)[0] in valued:
+            i += 1
+        elif w in flags:
+            i += 1
+        elif verb != "create" and re.fullmatch(r"\d+", w) and numbers == 0:
+            numbers += 1
+            i += 1
+        else:
+            return False
+    return True
 
 
 def _routine_chain(text: str) -> list[str] | None:
@@ -904,6 +942,12 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if routine and rule in ("git-commit", "git-push", "github"):
             continue
         matches = basetemp == ASK if rule == "basetemp" else re.search(pattern, c)
+        if rule == "git-write" and not matches:
+            # normalize() folds `git -c key=value` away so that the rules see the subcommand; a config
+            # override can still name a program (core.pager, diff.external, ...)
+            # case matters here: `-C <dir>` is not `-c`
+            matches = re.search(r"\b[gG][iI][tT](\.exe)?(\s+(-C\s+\S+|--?[\w-]+(=\S+)?))*\s+-c\s",
+                                re.sub(r"[\"'`^]", "", raw.replace("\\", "/")))
         if matches:
             return Decision(ASK, rule, f"guard rule '{rule}' needs user approval")
     if re.search(INLINE_CODE, c) and re.search(INLINE_EFFECT, c):
