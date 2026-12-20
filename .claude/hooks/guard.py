@@ -208,6 +208,26 @@ def _on_origin_main(rel: str, path: str) -> bool | None:
 
 _HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?\n.*?\n\s*\1\b", re.S)
 _COMMIT_MSG = re.compile(r"(-m|--message)\s*(\"[^\"]*\"|'[^']*')")
+_SEGMENT_COMMIT_MSG = re.compile(r"(\bgit\s+commit\b(?:[^;&|\n\"']|\"[^\"]*\"|'[^']*')*?\s)(?:-m|--message)\s*"
+                                 r"(?:\"[^\"$`]*\"|'[^']*')")
+
+
+def _strip_commit_messages(cmd: str) -> str:
+    """Drop `-m <quoted message>` that belongs to a `git commit` in the same segment."""
+    while True:
+        new = _SEGMENT_COMMIT_MSG.sub(lambda m: m.group(1) + " ", cmd, count=1)
+        if new == cmd:
+            return cmd
+        cmd = new
+
+
+def _blank_prose(cmd: str) -> str:
+    """Quoted strings that contain whitespace (a title, a body, a message) replaced by a blank token.
+    A quoted single word is kept, so `gh pr "merge"` is still the merge command."""
+    def blank(m: re.Match[str]) -> str:
+        # a quoted executable path ("C:\Program Files\GitHub CLI\gh.exe") is the command, not prose
+        return m.group(0) if re.search(r"[/\\]gh(\.exe)?['\"]$", m.group(0), re.I) else " _ "
+    return re.sub(r"'[^']*\s[^']*'|\"[^\"]*\s[^\"]*\"", blank, cmd)
 
 
 def normalize(cmd: str) -> str:
@@ -215,6 +235,7 @@ def normalize(cmd: str) -> str:
     joins split spellings such as "data"/"raw" or d'a'ta/raw back into one token."""
     if re.match(r"\s*git\s+commit\b", cmd):  # the message text is not a command
         cmd = _COMMIT_MSG.sub(" ", _HEREDOC.sub(" ", cmd))
+    cmd = _strip_commit_messages(cmd)
     c = short_executables(plain_text(cmd))
     # git global options before the subcommand (git -C . push, git -c k=v push, git --git-dir=x push)
     return re.sub(r"\bgit((\s+(-c\s+\S+|--git-dir(=|\s+)\S+|--work-tree(=|\s+)\S+|--namespace(=|\s+)\S+"
@@ -365,8 +386,8 @@ DENY_RULES: list[tuple[str, str]] = [
     ("power", r"\bpowercfg(\.exe)?\b(?!\s+[-/](q|query|a|availablesleepstates|requests|getactivescheme|l|list)\b)"),
     ("power", r"\b(shutdown|restart-computer|stop-computer|bcdedit|diskpart)\b|\bformat\s+[a-z]:"),
     # git history and working-tree destruction
-    ("git", r"\bgit\s+push\b.*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S)"),
-    ("git", r"\bgit\s+push\b.*(\s(origin\s+)?(head:)?|:)(refs/heads/)?(main|master)\b"),
+    ("git", r"\bgit\s+push\b[^;&|\n]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S)"),
+    ("git", r"\bgit\s+push\b[^;&|\n]*(\s(origin\s+)?(head:)?|:)(refs/heads/)?(main|master)\b"),
     ("git", r"\bgit\s+add\s+(.*\s)?(-a|--all|\.|\*)(\s|$)"),
     ("git", r"\bgit\s+(clean|filter-branch|filter-repo)\b|\bgit\s+reset\s+.*--hard\b|\bgit\s+reset\s+--hard\b"),
     ("git", r"\bgit\s+stash\s+(drop|clear)\b|\bgit\s+branch\s+.*--delete\s+--force\b|\bgit\s+update-ref\s+-d\b"),
@@ -378,22 +399,24 @@ DENY_RULES: list[tuple[str, str]] = [
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
                 r"|\bprivate_key\b|\bseed[_ ]?phrase\b|\bmnemonic\b"),
     # .env, .env.local, .envrc, rev:.env, ... but not exactly .env.example
-    ("env", r"(^|[\s/=<>:'\"])\.env(?!\.example(?![\w.-]))"),
+    ("env", r"(^|[\s/=<>:'\"])\.env(?!\.example(?=$|[\s/'\";&|<>)]))"),
     # remote code and obfuscation
     ("exec", r"\b(invoke-expression|iex)\b|\s-enc(odedcommand)?\s"
              r"|\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|pwsh|powershell|python|py)\b"),
     ("hooks", r"disableallhooks"),
     # operating rules v3: only the merge gate merges
-    # `gh [-R x] pr merge` as the command itself (only gh's repository option may come between), not
-    # the words "pr merge" inside a title or body
-    ("merge-direct", r"\bgh(\.exe)?(\s+(-r|--repo)(\s+|=)\S+)*\s+pr\s+merge\b"
-                     # REST merge endpoints, a write to the main ref, GraphQL merge, queue and ref mutations,
+    # (the `gh pr merge` command form is MERGE_CLI, checked separately)
+    ("merge-direct", # REST merge endpoints, a write to the main ref, GraphQL merge, queue and ref mutations,
                      # through gh api or any HTTP client
-                     r"|\b(gh\s+api|curl|wget|http|https|invoke-webrequest|invoke-restmethod|iwr|irm)\b[^;&|\n]*"
+                     r"\b(gh\s+api|curl|wget|http|https|invoke-webrequest|invoke-restmethod|iwr|irm)\b[^;&|\n]*"
                      r"(/pulls/[^/\s]+/merge\b|/merges\b|/git/refs/heads/(main|master)\b"
                      r"|\b(mergepullrequest|enablepullrequestautomerge|mergebranch|enqueuepullrequest"
-                     r"|updaterefs?|deleteref|createref)\b)"),
+                     r"|updaterefs?|deleteref|createref|createcommitonbranch)\b)"),
 ]
+
+# `gh [-R x | -Rx | --repo x] pr merge` as the command itself: only gh's repository option may stand
+# between gh and `pr merge`.
+MERGE_CLI = r"\bgh(\s+(-r\S+|(-r|--repo)(\s+|=)\S+))*\s+pr\s+merge\b"
 
 # Inline code (python -c, python - <<EOF) is opaque to path matching. Read-only analysis passes;
 # anything that can change files, start processes or run generated code needs approval.
@@ -427,7 +450,10 @@ ASK_RULES: list[tuple[str, str]] = [
     # diff/textconv, pruning refs, a fetch into a named local ref (a URL scheme:/... is not a refspec)
     ("git-write", r"\bgit\s+-c\s|\bgit\b[^;&|\n]*\s(--upload-pack|--receive-pack|--exec|--ext-diff|--textconv"
                   r"|--prune|--prune-tags)(=|\s|$)"
-                  r"|\bgit\s+fetch\b[^;&|\n]*\s\+?[^\s:]*:(?![/\\])\S"),
+                  r"|\bgit\s+fetch\b[^;&|\n]*\s\+?[^\s:]*:(?![/\\])\S"
+                  # short fetch options (lower-cased): -p/-P prune, -f force, -u update the checked-out branch
+                  r"|\bgit\s+fetch\b[^;&|\n]*\s-[a-z]*[pfu][a-z]*(\s|$)"
+                  r"|\bgit\s+fetch\b[^;&|\n]*\s--(force|update-head-ok|refmap|recurse-submodules)\b"),
     ("github", r"\bgh\s+(?!(--version|auth\s+status|pr\s+(view|list|status|diff|checks)|run\s+(view|list))\b)"),
     ("deps", r"\b(pip|pip3|uv)\s+(install|uninstall)\b|-m\s+pip\s+(install|uninstall)\b"),
     ("schedule", r"\b(schtasks|register-scheduledtask|crontab)\b"),
@@ -914,6 +940,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if re.search(r"\bgit\s+branch\s+(.*\s)?-[a-zA-Z]*D", cmd):  # case matters: -D force-deletes, -d does not
         return Decision(DENY, "git", "blocked by guard rule 'git' (force branch delete)")
     c = normalize(cmd)
+    if re.search(MERGE_CLI, normalize(_blank_prose(cmd))):
+        return Decision(DENY, "merge-direct", "blocked by guard rule 'merge-direct'")
     for rule, pattern in DENY_RULES:
         if re.search(pattern, c):
             return Decision(DENY, rule, f"blocked by guard rule '{rule}'")

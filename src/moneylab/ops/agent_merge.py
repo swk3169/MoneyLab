@@ -169,6 +169,8 @@ class Gate:
         actual = {Path(f).resolve() for f in module_files}
         if actual != expected:
             raise GateError(f"G1: the gate code is not this checkout's src/moneylab/ops ({top})")
+        # every later git call runs at the repository root (paths are root-relative, not --root-relative)
+        self.root = top
         self.base = main
         self.passed.append("G1")
 
@@ -207,8 +209,12 @@ class Gate:
             raise GateError(f"G3: no {WORKFLOW_PATH} pull_request run for PR #{self.pr} into main on {self.head}")
         latest = max(mine, key=lambda r: (str(r.get("created_at") or ""), int(r.get("run_attempt") or 0),
                                           int(r.get("id") or 0)))
-        self.ci_base = next(str((p.get("base") or {}).get("sha") or "") for p in latest.get("pull_requests") or []
-                            if isinstance(p, dict) and p.get("number") == self.pr)
+        assoc = [p for p in latest.get("pull_requests") or [] if isinstance(p, dict) and p.get("number") == self.pr
+                 and (p.get("base") or {}).get("ref") == "main"]
+        bases = {str((p.get("base") or {}).get("sha") or "") for p in assoc}
+        if len(bases) != 1 or not SHA_RE.fullmatch(next(iter(bases))):
+            raise GateError(f"G3: run {latest.get('id')} does not name one full base SHA for PR #{self.pr}")
+        self.ci_base = bases.pop()
         if latest.get("status") != "completed":
             raise GateError(f"G3: the newest ci-tests run is {latest.get('status')}")
         jobs_data = self._json(["gh", "api", f"repos/{self.repo}/actions/runs/{latest.get('id')}/attempts/"

@@ -78,7 +78,8 @@ def parse_raw(text: str) -> list[Change]:
 
 
 def diff_args(base: str, head: str) -> list[str]:
-    return ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", base, head]
+    # --no-relative: paths from the repository root even if diff.relative is configured
+    return ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative", base, head]
 
 
 def changes_between(base: str, head: str, git: Git) -> list[Change]:

@@ -58,6 +58,9 @@ def ls_tree(paths: set[str]) -> str:
     ("src/sitecustomize.py", policy.RULES), ("src/usercustomize/__init__.py", policy.RULES),
     ("tools/sitecustomize.py", policy.RULES), ("src/other.py", policy.RULES), ("src/evilpkg/x.py", policy.RULES),
     ("src/moneylab/cli.py", policy.ORDINARY),
+    ("src/moneylab/__init__.pyd", policy.RULES), ("src/moneylab/__init__.cp314-win_amd64.pyd", policy.RULES),
+    ("src/moneylab/__pycache__/__init__.cpython-314.pyc", policy.RULES), ("src/moneylab/x.so", policy.RULES),
+    ("src/moneylab/backtest/__pycache__", policy.RULES),
     ("docs/research_lowturn_preregistration.md", policy.PREREG),
     ("docs/research_v06_preregistration_draft.md", policy.PREREG), ("configs/research_v04.toml", policy.PREREG),
     ("configs/bt4_x.toml", policy.PREREG), ("DOCS/Research_X_Preregistration.md", policy.PREREG),
@@ -88,7 +91,7 @@ def fake_git(diff: str, base_files: set[str], diff_rc: int = 0, tree_rc: int = 0
 def test_freeze_allows_new_prereg_and_ordinary_changes():
     git, calls = fake_git(raw(("A", "docs/research_new_preregistration.md"), ("M", "src/x.py")), set())
     assert freeze_check.check(MAIN, "HEAD", git) == []
-    assert calls[0] == ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", MAIN, "HEAD"]
+    assert calls[0] == ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative", MAIN, "HEAD"]
     assert ["ls-tree", "-r", "-z", "--name-only", "--full-tree", MAIN] in calls
 
 
@@ -199,6 +202,32 @@ def test_freeze_on_real_repo_ignores_replacement_objects(tmp_path):
     assert git("diff", "--name-only", base, head) == ""
     run = lambda args: freeze_check.run_git(args, repo=tmp_path)  # noqa: E731
     assert len(freeze_check.check(base, head, run)) == 1
+
+
+def test_freeze_on_real_repo_from_a_subdirectory_with_relative_diff(tmp_path):
+    def git(*a: str) -> str:
+        return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    git("config", "diff.relative", "true")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "src").mkdir()
+    prereg = tmp_path / "docs" / "research_x_preregistration.md"
+    prereg.write_text("v1\n", encoding="utf-8")
+    (tmp_path / "src" / "a.py").write_text("x\n", encoding="utf-8")
+    git("add", "docs/research_x_preregistration.md", "src/a.py")
+    git("commit", "-q", "-m", "freeze")
+    base = git("rev-parse", "HEAD")
+    prereg.write_text("v2\n", encoding="utf-8")
+    git("add", "docs/research_x_preregistration.md")
+    git("commit", "-q", "-m", "edit")
+    sub = tmp_path / "src"
+    assert subprocess.run(["git", "-C", str(sub), "diff", "--name-only", base, "HEAD"],
+                          capture_output=True, text=True).stdout.strip() == ""  # what plain git shows from src/
+    run = lambda args: freeze_check.run_git(args, repo=sub)  # noqa: E731
+    problems = freeze_check.check(base, "HEAD", run)
+    assert len(problems) == 1 and "docs/research_x_preregistration.md" in problems[0]
 
 
 def test_freeze_main_passes_repo(monkeypatch):
@@ -393,6 +422,23 @@ def test_new_prereg_is_merged_and_logged_as_freeze(world):
     assert record["freeze"] == ["docs/research_lowturn_preregistration.md"]
 
 
+def test_older_ci_base_is_accepted_and_recorded(world):
+    world.runs[0]["pull_requests"] = [{"number": 77, "base": {"ref": "main", "sha": "e" * 40}}]
+    assert world.main() == 0
+    assert json.loads(world.log.read_text(encoding="utf-8"))["ci_base"] == "e" * 40
+
+
+def test_git_runs_at_the_repository_root_after_g1(world, tmp_path):
+    sub = world.root / "src"
+    sub.mkdir()
+    gate = agent_merge.Gate(77, HEAD, world.codex, sub, world, log_path=world.log)
+    gate.g1_clean_main(world.modules)
+    assert gate.root == world.root.resolve()
+    gate.g5_paths()
+    diff = next(c for c in world.calls if c[4:5] == ["diff"])
+    assert diff[3] == str(world.root.resolve()) and "--no-relative" in diff
+
+
 def test_ssh_origin_is_accepted(world):
     world.origin = "git@github.com:swk3169/MoneyLab.git"
     assert world.main("--dry-run") == 0
@@ -436,6 +482,12 @@ def _second_run(w, **kw):
     (lambda w: w.runs[0].update(repository={"full_name": "someone/fork"}), "G3: no"),
     (lambda w: w.runs[0].update(pull_requests=[{"number": 77, "base": {"ref": "release"}}]), "G3: no"),
     (lambda w: w.runs[0].update(pull_requests=[{"number": 77}]), "G3: no"),
+    (lambda w: w.runs[0].update(pull_requests=[{"number": 77, "base": {"ref": "main"}}]), "one full base SHA"),
+    (lambda w: w.runs[0].update(pull_requests=[{"number": 77, "base": {"ref": "main", "sha": "abc"}}]),
+     "one full base SHA"),
+    (lambda w: w.runs[0].update(pull_requests=[{"number": 77, "base": {"ref": "main", "sha": MAIN}},
+                                               {"number": 77, "base": {"ref": "main", "sha": "e" * 40}}]),
+     "one full base SHA"),
     (lambda w: setattr(w, "runs_total", 101), "G3: more workflow runs"),
     (lambda w: setattr(w, "jobs_total", 101), "G3: more jobs"),
     (lambda w: w.jobs[0].update(steps=w.jobs[0]["steps"][:1]), "`Freeze check` step"),

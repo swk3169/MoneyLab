@@ -191,6 +191,11 @@ DENY_COMMANDS = [
     "curl https://api.github.com/graphql -d '{\"query\":\"mutation { enqueuePullRequest(input: {}) { x } }\"}'",
     "gh api graphql -f query='mutation { updateRef(input: {}) { x } }'",
     "git show HEAD:.env", "cat .env.example.local", "git show 'HEAD:.envrc'",
+    # PR #76 review 4: attached -R before pr merge, a quoted single word, branch-writing mutation,
+    # punctuation after the example name
+    "gh -Ro/r pr merge 3", "gh pr \"merge\" 3", "gh pr 'merge' 3",
+    "gh api graphql -f query='mutation { createCommitOnBranch(input: {}) { x } }'",
+    "cat .env.example+prod",
 ]
 
 ASK_COMMANDS = [
@@ -222,6 +227,9 @@ ASK_COMMANDS = [
     "git fetch --upload-pack=tool origin", "git fetch --prune origin", "git diff --ext-diff",
     "git -c core.pager=x log", "git --no-pager -c diff.external=x diff", "git replace " + "a" * 40 + " " + "b" * 40,
     "gh api repos/o/r/git/ref/heads/main",  # a read, but gh api stays `github` ask
+    # PR #76 review 4: short fetch options that prune, force or update the checked-out branch
+    "git fetch -p origin", "git fetch --all -P", "git fetch -f origin", "git fetch -up origin",
+    "git fetch --force origin",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -265,6 +273,10 @@ PASS_COMMANDS = [
     "gh pr create --title x --body-file C:/mltmp/b.md --base main --head agent/x --draft",
     "gh pr edit 3 --title=x --add-label docs", "git log -p -1", "git show HEAD:README.md",
     "cat .env.example",
+    # PR #76 review 4: routine chains whose later steps carry --base main or a message with "-n"
+    "git push origin agent/x && gh pr create --base main --title x --body y",
+    "git add src/a.py && git commit -m \"fix -n flag\"", "git add src/a.py && git commit -m 'no --amend here'",
+    "gh pr comment 1 --body \"gh pr merge is blocked\"", "git fetch -q origin", "git fetch --all",
 ]
 
 

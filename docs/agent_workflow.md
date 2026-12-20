@@ -24,7 +24,7 @@ guard는 명령을 텍스트로 매칭하는 한 계층이다. 실행 중에 조
 
 | 태그 | 이름 | guard 판정 | 실행 방식 | 예 |
 |---|---|---|---|---|
-| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | 승인 없이 실행 | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a`, 운영 규칙 v3의 일상 단계(`git commit`, `git push origin agent/<name>`, `gh pr create/edit/comment/ready`, 아래 §3a), merge 게이트 `python -m moneylab.ops.agent_merge` |
+| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | 승인 없이 실행 | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a`, 운영 규칙 v3의 일상 단계(`git commit`, `git push origin agent/<name>`, `gh pr create/edit/comment/ready`, 아래 §3a), merge 게이트 `python -I -m moneylab.ops.agent_merge` |
 | `[B]` | 승인 (강제) | ask, 또는 pass지만 권한 규칙 ask | 승인 창에서 사용자가 승인 | live `record`, fixture `record --provider upbit` (권한 규칙 ask), 정식 `research-build`, `research-final`, `agent/` 밖 branch로의 push, heredoc·명령 치환이 든 commit, `git reset --soft`, `git revert`, `pip install`, `.claude/`·`.github/`·`CLAUDE.md` 수정 |
 | `[B-skill]` | 승인 (절차) | pass, 권한 규칙 ask/deny 없음 | 에이전트가 먼저 묻고 사용자가 대화로 승인 | `git add -- <경로>` (index만 바뀌고 되돌릴 수 있음) |
 | C | 금지 | deny | 실행하지 않음. Skill에 넣지 않음 | force push, main 직접 push, `git add -A`/`.`, `--no-verify`, `git clean`, `reset --hard`, 직접 merge(`gh pr merge`, merge API), `C:/MoneyLab-state` 쓰기, 시계·레지스트리·전원 변경, raw·locked·frozen 파일 변경, 키·주문 관련 문자열 |
@@ -75,12 +75,14 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    (`https://github.com/swk3169/MoneyLab`, `git@github.com:swk3169/MoneyLab`, `ssh://git@github.com/swk3169/MoneyLab`,
    `.git` 생략 가능)여야 한다. main을 `refs/remotes/origin/main`으로 받아 그 SHA가 GitHub API의 main과 같아야 하고, HEAD가
    그 SHA여야 한다. 실행 중인 게이트 모듈 3개(`agent_merge.py`, `policy.py`, `freeze_check.py`)가 그 checkout의
-   `src/moneylab/ops/` 파일이어야 한다. 이 commit이 이후 검사의 base다.
+   `src/moneylab/ops/` 파일이어야 한다. 이 commit이 이후 검사의 base다. 이후의 git 호출은 하위 폴더에서 시작했더라도
+   저장소 최상위에서 하고, diff는 `--no-relative`로 최상위 기준 경로를 받는다.
 2. G2: PR이 OPEN, main 대상, draft 아님, `mergeable == MERGEABLE`, head SHA가 `--head`와 같다.
 3. G3: 그 head에 대해 이 PR이 main을 대상으로 할 때(run의 `pull_requests[].base.ref == main`) `pull_request` 이벤트로
    실행된 `.github/workflows/ci-tests.yml` run 중 가장 최근 것(생성 시각, 재시도 번호 순)이 완료되었고, 그 run의 `pytest`
    job이 정확히 하나이며 `success`이고, 그 job의 `Freeze check`로 시작하는 단계가 정확히 하나이며 `success`다. 진행 중이면
-   실패다. run이나 job 목록이 한 페이지(100개)를 넘으면 다 볼 수 없으므로 실패다. 대상을 다른 branch에서 main으로 바꾼 PR은
+   실패다. 그 run이 이 PR에 대해 적은 base SHA가 하나의 40자 SHA가 아니면(없음, 잘림, 서로 다름) 실패다. run이나 job
+   목록이 한 페이지(100개)를 넘으면 다 볼 수 없으므로 실패다. 대상을 다른 branch에서 main으로 바꾼 PR은
    main 대상 run이 새로 있어야 한다. 한계: 그 run은 base보다 오래된 main commit에 대해 돌았을 수 있다(run의 base SHA는
    ops log의 `ci_base`에 남긴다). G5는 현재 base와의 merge 결과를 보지만, 그 결과에 대해 CI를 다시 돌리지는 않는다.
 4. G4: `--codex-output` 파일에 `Reviewed head: <40자 SHA>` 줄이 정확히 하나 있고(Markdown `*`·백틱은 무시) 그 SHA가
@@ -92,7 +94,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
-   `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일, Python이 시작할 때 스스로 읽는
+   `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
+   컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
    `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
    어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든), base에 이미 있는
    사전등록(대소문자 무시)을 건드리지 않는다. 보호
