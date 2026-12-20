@@ -10,7 +10,8 @@ Usage (from the repository root, committed clean code):
 What it does: preregistration hash -> code state (commit, clean tree) -> candles-verify and pull.json SHA-256 of the
 two judgment-window pulls named below (and nothing else) -> no stored candle at or after 2026-10-03 00:00 UTC ->
 bar export (stored pages replayed, no network) -> load -> ECON-SCREEN-V06-03 Q1..Q7 with the LOCKED_SPEC
-thresholds (price checks required; volume aggregation and Q5 report only).
+thresholds (price checks required; volume aggregation and Q5 report only). Of the pull-collection conditions,
+reached_earliest (pull reaches the start of the exchange history) is report only for this windowed pull.
 
 What it never does: compute a return, run a strategy or benchmark, or print a price. The only outputs are check
 statuses, counts and timestamps. A failed required check is reported as STOP; nothing is deleted or repaired.
@@ -151,7 +152,16 @@ def main(argv: list[str]) -> int:
         summary.update({k: quality[k]["status"] for k in ("Q2", "Q3", "Q4", "Q7")})
     statuses = [*stage["Q1"].values(), *summary["Q6"].values()]
     statuses += [summary.get(k, "NOT_EVALUATED") for k in ("Q2", "Q3", "Q4", "Q7")]
-    required_all_pass = all(s == PASS for s in statuses) and summary["collection"] == PASS
+    # reached_earliest asks whether a pull goes back to the start of the exchange history. A judgment-window
+    # pull starts at 2024-04-01 by design and can never meet it, so it is reported only (user decision,
+    # 2026-12-20, made after the first run showed Q1..Q7 PASS and before any return was computed). The other
+    # collection conditions stay required.
+    conditions = stage["collection"].get("conditions") or {}
+    collection_required = {k: v for k, v in conditions.items() if k != "reached_earliest"}
+    summary["collection_required"] = collection_required
+    summary["reached_earliest_report_only"] = conditions.get("reached_earliest")
+    collection_ok = bool(collection_required) and all(collection_required.values())
+    required_all_pass = all(s == PASS for s in statuses) and collection_ok
 
     manifest = {"schema": vt.SCHEMA, "study_id": vt.STUDY_ID, "step": "judgment-window data quality (step 5)",
                 "code_state": state,
