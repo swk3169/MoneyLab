@@ -79,6 +79,13 @@ v0.6 초안 6.3절: "체결 1시간봉이 없으면 다음 1시간봉 종가에 
   - J4 P4: root, non_monotone, jump는 `value_bps`(순수익이 처음 0 이하가 되는 수수료)를 쓴다. above_2000_bp는 통과, net_nonpositive_at_zero_fee는 실패다.
   - 경계: MDD 20%는 P3 통과, 20% 초과 30% 이하는 RISK_REVIEW 후보, f\* 50 bp는 통과, 보유일 10%와 조정 10회는 평가 가능.
 
+### 1회 실행 잠금 (PR #74 리뷰 1 BLOCKER-01, 리뷰 2 BLOCKER-01·MAJOR-02)
+
+- 표시 파일: `C:/MoneyLab-state/vt_m60_judgment/RUN_STARTED.json`. 모든 worktree 밖의 고정 위치라 데이터 폴더(pull_root)나 출력 폴더와 관계없이 이 PC에서 하나다.
+- 순서: 표시 파일 없음 확인 → 사전등록 해시·커밋 상태 → pull 4개 검증·변환 → Q1~Q7과 경계 검사 → 엔진 입력 검사(`judgment_preflight`: 계열·permit·해시, 제외 구간, lookback, 첫 E0 체결 봉과 마지막 E0 평가 봉) → 표시 파일 생성(배타적 생성 "xb", 쓰기, sync) → `run_judgment`. 수익률은 표시 파일을 만든 뒤에만 계산한다. 그 앞의 검사가 실패하면 표시 파일이 생기지 않아 실행 기회가 남는다.
+- 표시 파일은 지우지 않는다(실패해도). 끝까지 돌면 `RUN_FINISHED.json`(출력 해시)을 더한다.
+- 복구 절차: `RUN_STARTED.json`만 있고 `RUN_FINISHED.json`이 없으면, 1회 실행 기회를 결과 없이 쓴 것으로 본다(중단 또는 실패). 스크립트는 다시 시도하지 않는다. 다음 조치는 사용자가 정하고, 사전등록상 재시도는 새 사전등록으로만 한다.
+
 ## 남은 한계
 
 - 체결은 캔들 근사이고, QTY_STEP 1e-8은 미확인 가정이다.

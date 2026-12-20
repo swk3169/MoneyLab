@@ -1,6 +1,8 @@
 """VT-M60-01 development-sample implementation (backtest.vt_m60): synthetic bars only, offline."""
 
 import math
+import os
+import sys
 import statistics
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -880,39 +882,104 @@ def _runner():
     path = Path(__file__).resolve().parents[1] / "tools" / "vt_m60_judgment_run.py"
     spec = importlib.util.spec_from_file_location("vt_m60_judgment_run_under_test", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses resolve annotations through sys.modules
     spec.loader.exec_module(mod)
     return mod
 
 
-def test_run_marker_lives_beside_the_data_store_not_the_output(tmp_path):
-    """BLOCKER-01: the marker is fixed by pull_root (<data>/raw/upbit/candles_v06), not by out_root."""
-    r = _runner()
-    pull_root = tmp_path / "data" / "raw" / "upbit" / "candles_v06"
-    assert r.marker_dir(pull_root) == (tmp_path / "data" / "processed" / "vt_m60_judgment").resolve()
-    with pytest.raises(r.RunClaimedError):
-        r.marker_dir(tmp_path / "elsewhere")
+def _prepared(r, end=None, start=datetime(2026, 5, 1, tzinfo=UTC)):
+    daily, hourly = synthetic_bars(start, end or vt.JUDGMENT_END, seed=5, label="vt-m60-runner")
+    return r.Prepared(daily, hourly, None, {"required_all_pass": True}, {"code_state": {"commit": "c0ffee"}})
 
 
-def test_run_can_be_claimed_once_and_the_claim_survives_failure(tmp_path):
+SENTINEL = "SENTINEL_RESULT_7c1e"
+
+
+def _short_window(monkeypatch):
+    monkeypatch.setattr(vt, "JUDGMENT_FIRST_DAY", datetime(2026, 8, 15, tzinfo=UTC))
+
+
+def test_runner_uses_one_study_wide_marker_directory():
+    """review 2 BLOCKER-01: the marker directory is a fixed constant, independent of pull_root and out_root."""
+    import inspect
     r = _runner()
-    markers = tmp_path / "processed" / "vt_m60_judgment"
-    r.check_unclaimed(markers)
-    path = r.claim_run(markers, {"out_root": "parent-A/run-1"})
+    assert str(r.STATE_DIR).replace("\\", "/") == "C:/MoneyLab-state/vt_m60_judgment"
+    assert inspect.signature(r.main).parameters["marker_root"].default == r.STATE_DIR
+    assert "pull_root" not in inspect.signature(r.execute).parameters
+
+
+def test_runner_claims_after_preflight_and_runs_the_engine_once(tmp_path, monkeypatch, capsys):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+
+    def engine(daily, hourly, *, permit):
+        assert (markers / r.MARKER_STARTED).exists()  # claimed before the computation
+        calls.append(1)
+        return {"verdict": {"verdict": SENTINEL}, "value": SENTINEL}
+
+    sums = r.execute(_prepared(r), tmp_path / "data-root-A" / "run-1", markers, engine)
+    assert calls == [1] and set(sums) == {"SHA256SUMS.txt", "manifest.json", "quality.json", "result.json"}
+    assert (markers / r.MARKER_FINISHED).exists()
+    for name in sums:
+        assert not os.access(tmp_path / "data-root-A" / "run-1" / name, os.W_OK)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out and SENTINEL not in out.err  # output discipline
+    # a second attempt from another data root and output parent is refused before the engine
     with pytest.raises(r.RunClaimedError):
-        r.check_unclaimed(markers)
-    with pytest.raises(r.RunClaimedError):  # another output parent does not help
-        r.claim_run(markers, {"out_root": "parent-B/run-2"})
-    try:  # an interrupted run leaves the marker in place
-        raise KeyboardInterrupt
-    except KeyboardInterrupt:
-        pass
-    assert path.exists() and '"parent-A/run-1"' in path.read_text(encoding="utf-8")
+        r.execute(_prepared(r), tmp_path / "data-root-B" / "run-2", markers, engine)
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("case", ["excluded_window", "short_hourly", "no_lookback"])
+def test_runner_preflight_failure_does_not_consume_the_run(tmp_path, monkeypatch, case):
+    """review 2 MAJOR-02: every deterministic engine input check runs before the claim."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    if case == "excluded_window":
+        prep = _prepared(r, end=vt.JUDGMENT_END + DAY)
+    elif case == "short_hourly":
+        good = _prepared(r)
+        hours = [b for b in good.hourly.bars if b.end_utc <= vt.JUDGMENT_END - DAY]
+        prep = r.Prepared(good.daily, BarSeries.build(hours, provenance_for(hours, "synthetic", "t")), None, {}, {})
+    else:
+        prep = _prepared(r, start=datetime(2026, 7, 1, tzinfo=UTC))
+    with pytest.raises(r.StopRun, match="preflight"):
+        r.execute(prep, tmp_path / "out", markers, lambda *a, **k: calls.append(1))
+    assert calls == [] and not (markers / r.MARKER_STARTED).exists()
+    r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: {"ok": True})  # the run is still available
+
+
+def test_an_engine_failure_keeps_the_claim(tmp_path, monkeypatch):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers = tmp_path / "state"
+
+    def broken(*a, **k):
+        raise KeyboardInterrupt  # interrupted mid-run
+
+    with pytest.raises(KeyboardInterrupt):
+        r.execute(_prepared(r), tmp_path / "out", markers, broken)
+    assert (markers / r.MARKER_STARTED).exists() and not (markers / r.MARKER_FINISHED).exists()
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out-retry", markers, lambda *a, **k: {"ok": True})
+
+
+def test_main_stops_before_any_check_when_the_run_was_claimed(tmp_path, capsys):
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+    (markers / r.MARKER_STARTED).write_text("{}", encoding="utf-8")
+    assert r.main([str(tmp_path / "pulls"), str(tmp_path / "out")], marker_root=markers) == 2
+    assert "already started" in capsys.readouterr().out and not (tmp_path / "out").exists()
 
 
 def test_concurrent_claims_admit_exactly_one_run(tmp_path):
     import threading
     r = _runner()
     markers = tmp_path / "m"
+    markers.mkdir()
     wins, losses = [], []
     barrier = threading.Barrier(8)
 
@@ -930,3 +997,28 @@ def test_concurrent_claims_admit_exactly_one_run(tmp_path):
     for t in threads:
         t.join()
     assert len(wins) == 1 and len(losses) == 7
+
+
+def _boundary_series(dev_last_day=None, jdg_day_start=None, jdg_hour_start=None):
+    d = vt.DEV_END
+    dev, _ = series([100] * 3, start=(dev_last_day or d - DAY) - 2 * DAY)
+    jd, _ = series([100] * 3, start=jdg_day_start or d)
+    _, jh = series([100] * 3, start=jdg_hour_start or d)
+    return dev, jd, jh
+
+
+@pytest.mark.parametrize("bars, series_kw, n", [
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"}, {}, 0),
+    ({"d0": "2024-04-02T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"}, {}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-03T00:00:00Z"}, {}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"dev_last_day": datetime(2024, 3, 30, tzinfo=UTC)}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"jdg_day_start": datetime(2024, 4, 2, tzinfo=UTC)}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"jdg_hour_start": datetime(2024, 4, 2, tzinfo=UTC)}, 1),
+])
+def test_boundary_problems_flag_each_window_start_mismatch(bars, series_kw, n):
+    """review 1 MINOR-02 / review 2 test gap 3: each boundary condition on its own."""
+    r = _runner()
+    assert len(r.boundary_problems(bars, *_boundary_series(**series_kw))) == n

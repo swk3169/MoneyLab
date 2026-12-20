@@ -1275,16 +1275,36 @@ def judgment_verdict(cells: Sequence[dict[str, Any]], fstar: Sequence[dict[str, 
     }
 
 
+def judgment_preflight(daily: Any, hourly: Any, permit: Any = None) -> None:  # BarSeries (untyped slots)
+    """Every deterministic input check of run_judgment, callable before the one run is claimed (PR #74 review 2
+    MAJOR-02): series kind, market, permit and provenance SHA-256, no bar at or after JUDGMENT_END, the window
+    constants, the daily lookback for the first signal day, and hourly bars from the first E0 fill bar through
+    the final E0 valuation bar. Raises VtError / DataIntegrityError / LookAheadError; computes no return."""
+    _check_inputs(daily, hourly, permit, JUDGMENT_END)
+    first, last = JUDGMENT_FIRST_DAY, JUDGMENT_LAST_DAY
+    if last + 3 * DAY != JUDGMENT_END or first > last:
+        raise VtError("judgment window constants are inconsistent")
+    if daily.first_start > first - TREND_RULE.length * DAY:
+        raise VtError(f"daily bars start {utc_iso(daily.first_start)}: no {TREND_RULE.length}-day lookback for "
+                      f"the first signal day {utc_iso(first)}")
+    first_fill_bar = MEASURE.ref_time(first) - timedelta(hours=1)
+    if hourly.first_start > first_fill_bar:
+        raise VtError(f"hourly bars start {utc_iso(hourly.first_start)}, after the first E0 fill bar "
+                      f"{utc_iso(first_fill_bar)}")
+    valuation_end = MEASURE.ref_time(last + DAY)
+    if hourly.last_end < valuation_end:
+        raise VtError(f"hourly bars end {utc_iso(hourly.last_end)}, before the final E0 valuation "
+                      f"{utc_iso(valuation_end)}")
+
+
 def run_judgment(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries (untyped slots)
                  progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """The one judgment run: the same grid as run_dev_sample on signal days JUDGMENT_FIRST_DAY ..
     JUDGMENT_LAST_DAY (bars up to JUDGMENT_END; daily lookback from the development pull), then
     judgment_verdict. Labels VALIDATION_WINDOW_L2 / ONE_TIME_JUDGMENT for real bars."""
-    _check_inputs(daily, hourly, permit, JUDGMENT_END)
+    judgment_preflight(daily, hourly, permit)
     real = daily.provenance.kind == "real"
     first, last = JUDGMENT_FIRST_DAY, JUDGMENT_LAST_DAY
-    if last + 3 * DAY != JUDGMENT_END or first > last:
-        raise VtError("judgment window constants are inconsistent")
     g = _grid(daily, hourly, first, last, JUDGMENT_END, permit, progress or (lambda _msg: None))
     return {
         "schema": SCHEMA_JUDGMENT, "study_id": STUDY_ID, "prereg": {"path": PREREG_PATH, "sha256": PREREG_SHA256},

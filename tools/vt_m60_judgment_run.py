@@ -7,18 +7,25 @@ Usage (from the repository root, committed clean code):
   pull_root  directory holding the four approved pulls (data/raw/upbit/candles_v06)
   out_root   new directory (must not exist, and no sibling may hold an earlier judgment result)
 
-One-run guard (PR #74 review 1 BLOCKER-01): before run_judgment is entered, the marker
-<data>/processed/vt_m60_judgment/RUN_STARTED.json is created exclusively (pull_root must be
-<data>/raw/upbit/candles_v06, so the marker does not depend on out_root). It is never removed, also not after a
-failure: an existing marker stops every later attempt, including concurrent ones and an interrupted run. A
-finished run adds RUN_FINISHED.json with the output hashes.
+Order (no return is computed before step 6):
+  1 the one-run marker is absent (STATE_DIR, below)
+  2 preregistration hash, code state (commit, clean tree)
+  3 candles-verify and pull.json SHA-256 of the two development pulls (APPROVED_PULLS, daily lookback) and the two
+    step-5 pulls (JUDGMENT_PULLS); bar export (stored pages replayed, no network); load
+  4 ECON-SCREEN-V06-03 Q1..Q7 on the step-5 pulls (Q5, volume and reached_earliest report only) and the boundary
+    checks (quality window and both series start at 2024-04-01 00:00 UTC; development daily bars end there)
+  5 daily series = development daily bars + step-5 daily bars, hourly series = step-5 hourly bars;
+    backtest.vt_m60.judgment_preflight (every deterministic engine input check)
+  6 claim the run (exclusive marker), then backtest.vt_m60.run_judgment
+  7 result.json, quality.json, manifest.json, SHA256SUMS.txt (read-only), RUN_FINISHED.json
 
-Steps: preregistration hash -> code state (commit, clean tree) -> candles-verify and pull.json SHA-256 of the two
-development pulls (APPROVED_PULLS, daily lookback) and the two step-5 pulls (JUDGMENT_PULLS) -> ECON-SCREEN-V06-03
-Q1..Q7 on the step-5 pulls (as in tools/vt_m60_judgment_quality.py; a failed required check stops before any
-return is computed) -> bar export (stored pages replayed, no network) -> daily series = development daily bars +
-step-5 daily bars, hourly series = step-5 hourly bars -> every bar ends by 2026-10-03 00:00 UTC ->
-backtest.vt_m60.run_judgment -> result.json, quality.json, manifest.json, SHA256SUMS.txt, made read-only.
+One-run guard (PR #74 reviews 1 and 2, BLOCKER-01, MAJOR-02): STATE_DIR = C:/MoneyLab-state/vt_m60_judgment, a
+fixed directory outside every worktree and independent of pull_root and out_root. RUN_STARTED.json is created
+there with an exclusive open ("xb") only after steps 1..5 have passed; between its creation and run_judgment the
+script only writes and syncs that file. It is never removed by this script, also not after a failure.
+Recovery: a RUN_STARTED.json without RUN_FINISHED.json means the one run was used without a result (interrupted
+or failed). The script never retries; any further step is a user decision (preregistration: a retry needs a new
+preregistration).
 
 Output discipline: this script prints no result (no return, drawdown, f* or verdict). It prints the steps, file
 names, SHA-256 values and the run time only. Viewing the result is a separate user approval.
@@ -33,7 +40,8 @@ import stat
 import subprocess
 import sys
 import time
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -53,10 +61,17 @@ from moneylab.storage.atomic import atomic_write_bytes, sha256_file  # noqa: E40
 assert Path(moneylab.__file__).resolve().is_relative_to(REPO / "src"), moneylab.__file__
 
 RESULT_FILE = "result.json"
-PULL_ROOT_TAIL = ("data", "raw", "upbit", "candles_v06")
-MARKER_DIR = ("processed", "vt_m60_judgment")
+STATE_DIR = Path("C:/MoneyLab-state/vt_m60_judgment")  # study-wide; shared by every worktree on this PC
 MARKER_STARTED = "RUN_STARTED.json"
 MARKER_FINISHED = "RUN_FINISHED.json"
+
+
+class StopRun(RuntimeError):
+    """A check failed; the message is printed as STOP."""
+
+
+class RunClaimedError(StopRun):
+    """The judgment run was already started (marker present)."""
 
 
 def git(*args: str) -> str:
@@ -71,10 +86,33 @@ def json_bytes(doc: Any) -> bytes:
     return (json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=False, default=str) + "\n").encode("utf-8")
 
 
-def stop(msg: str) -> None:
-    print(f"STOP: {msg}", flush=True)
-    raise SystemExit(2)
+def make_read_only(path: Path) -> None:
+    os.chmod(path, stat.S_IREAD)
 
+
+# --- one-run marker ------------------------------------------------------------------------------------------
+
+def check_unclaimed(marker_root: Path) -> None:
+    if (Path(marker_root) / MARKER_STARTED).exists():
+        raise RunClaimedError(f"the judgment run was already started: {Path(marker_root) / MARKER_STARTED}")
+
+
+def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
+    """Create RUN_STARTED.json exclusively; raise RunClaimedError if it exists. marker_root must already exist
+    (created during the checks), so the claim is a single exclusive create, a write and a sync. Never removed."""
+    path = Path(marker_root) / MARKER_STARTED
+    body = json_bytes(info)
+    try:
+        with open(path, "xb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except FileExistsError:
+        raise RunClaimedError(f"the judgment run was already started: {path}") from None
+    return path
+
+
+# --- checks without computing a return -----------------------------------------------------------------------
 
 def judgment_quality(checks: dict[str, dict[str, Any]], daily: Any, hourly: Any) -> dict[str, Any]:
     """Q1..Q7 on the step-5 pulls; reached_earliest is report only (user decision 2026-12-20, step 5)."""
@@ -91,70 +129,45 @@ def judgment_quality(checks: dict[str, dict[str, Any]], daily: Any, hourly: Any)
             "spec": {**spec.to_dict(), "sha256": spec.sha256()}}
 
 
-def make_read_only(path: Path) -> None:
-    os.chmod(path, stat.S_IREAD)
+def boundary_problems(quality_bars: dict[str, Any], dev_daily: Any, jdg_daily: Any, jdg_hourly: Any) -> list[str]:
+    """The quality window and both step-5 series start exactly at 2024-04-01 00:00 UTC and the development daily
+    bars end there (PR #74 review 1 MINOR-02). Empty list = all hold."""
+    boundary = utc_iso(vt.DEV_END)
+    out = []
+    if quality_bars.get("d0") != boundary:
+        out.append(f"quality d0 {quality_bars.get('d0')} != {boundary}")
+    if quality_bars.get("g_start") != boundary:
+        out.append(f"quality g_start {quality_bars.get('g_start')} != {boundary}")
+    if max(b.start_utc for b in dev_daily.bars) != vt.DEV_END - vt.DAY:
+        out.append("development daily bars do not end with the 2024-03-31 bar")
+    if jdg_daily.first_start != vt.DEV_END:
+        out.append(f"step-5 daily bars start {utc_iso(jdg_daily.first_start)}")
+    if jdg_hourly.first_start != vt.DEV_END:
+        out.append(f"step-5 hourly bars start {utc_iso(jdg_hourly.first_start)}")
+    return out
 
 
-class RunClaimedError(RuntimeError):
-    """The judgment run was already started (marker present)."""
+@dataclass
+class Prepared:
+    daily: Any  # BarSeries (untyped slots)
+    hourly: Any
+    permit: Any
+    quality: dict[str, Any]
+    manifest: dict[str, Any] = field(default_factory=dict)
 
 
-def marker_dir(pull_root: Path) -> Path:
-    """<data>/processed/vt_m60_judgment for pull_root = <data>/raw/upbit/candles_v06 (fixed, not from out_root)."""
-    pull_root = Path(pull_root).resolve()
-    if tuple(p.lower() for p in pull_root.parts[-4:]) != PULL_ROOT_TAIL:
-        raise RunClaimedError(f"pull_root must end with {'/'.join(PULL_ROOT_TAIL)}: {pull_root}")
-    return pull_root.parents[2].joinpath(*MARKER_DIR)
-
-
-def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
-    """Create RUN_STARTED.json exclusively (open mode "xb"); raise RunClaimedError if it exists. Never removed."""
-    marker_root.mkdir(parents=True, exist_ok=True)
-    path = marker_root / MARKER_STARTED
-    try:
-        with open(path, "xb") as fh:
-            fh.write(json_bytes(info))
-            fh.flush()
-            os.fsync(fh.fileno())
-    except FileExistsError:
-        raise RunClaimedError(f"the judgment run was already started: {path}") from None
-    make_read_only(path)
-    return path
-
-
-def check_unclaimed(marker_root: Path) -> None:
-    if (marker_root / MARKER_STARTED).exists():
-        raise RunClaimedError(f"the judgment run was already started: {marker_root / MARKER_STARTED}")
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print(__doc__)
-        return 2
-    pull_root, out_root = Path(argv[0]).resolve(), Path(argv[1]).resolve()
-    try:
-        markers = marker_dir(pull_root)
-        check_unclaimed(markers)
-    except RunClaimedError as exc:
-        stop(str(exc))
-    if out_root.exists():
-        stop(f"{out_root} already exists")
-    if out_root.parent.exists():
-        earlier = sorted(str(p) for p in out_root.parent.glob(f"*/{RESULT_FILE}"))
-        if earlier:
-            stop(f"a judgment result already exists: {earlier} (the judgment runs once)")
-    t0 = time.monotonic()
-
+def prepare(pull_root: Path, out_root: Path, marker_root: Path) -> Prepared:
+    """Steps 2..5: every check, no return computed. Raises StopRun on any failed check."""
     prereg_file = lf_sha256((REPO / vt.PREREG_PATH).read_bytes())
     prereg_blob = hashlib.sha256(subprocess.run(["git", "-C", str(REPO), "show", f"HEAD:{vt.PREREG_PATH}"],
                                                 check=True, capture_output=True).stdout).hexdigest()
     if prereg_file != vt.PREREG_SHA256 or prereg_blob != vt.PREREG_SHA256:
-        stop(f"preregistration hash mismatch: file {prereg_file}, HEAD blob {prereg_blob}")
+        raise StopRun(f"preregistration hash mismatch: file {prereg_file}, HEAD blob {prereg_blob}")
     commit = git("rev-parse", "HEAD").strip()
     state = classify_worktree(commit, parse_porcelain_z(git("status", "--porcelain=v1", "-z", "--untracked-files=all")))
     problems = code_state_problems(state)
     if problems:
-        stop(f"code is not committed and clean: {problems}")
+        raise StopRun(f"code is not committed and clean: {problems}")
     print(f"prereg ok, code {commit}", flush=True)
 
     dev_checks = {iv: econ_screen_pull_checks(pull_root / name, vt.DEV_END) for iv, name, _ in vt.APPROVED_PULLS}
@@ -164,12 +177,12 @@ def main(argv: list[str]) -> int:
         dev_permit = vt.issue_permit(dev_checks, dev_bars_root)
         jdg_permit = vt.issue_judgment_permit(jdg_checks, jdg_bars_root)
     except vt.VtError as exc:
-        stop(str(exc))
+        raise StopRun(str(exc)) from None
     print("four pulls verified, pull.json SHA-256 = approved values", flush=True)
 
     stage = pull_stage(jdg_checks)
     if any(stage["Q1"][iv] != PASS or stage["Q6"][iv]["status"] != PASS for iv in ("day", "hour")):
-        stop(f"step-5 pull checks failed: Q1 {stage['Q1']}, Q6 {stage['Q6']}")
+        raise StopRun(f"step-5 pull checks failed: Q1 {stage['Q1']}, Q6 {stage['Q6']}")
     dev_exp = {iv: export_bars(pull_root / name, dev_bars_root, real_permit=dev_permit)
                for iv, name, _ in vt.APPROVED_PULLS}
     jdg_exp = {iv: export_bars(pull_root / name, jdg_bars_root, real_permit=jdg_permit)
@@ -184,45 +197,24 @@ def main(argv: list[str]) -> int:
         vt.require_sample_end(s, vt.JUDGMENT_END)
 
     quality = judgment_quality(jdg_checks, jdg_daily, jdg_hourly)
-    # the quality window and both series start exactly at the validation start (review 1 MINOR-02)
-    boundary = utc_iso(vt.DEV_END)
-    if quality["bars"]["d0"] != boundary or quality["bars"]["g_start"] != boundary:
+    bad_boundary = boundary_problems(quality["bars"], dev_daily, jdg_daily, jdg_hourly)
+    if bad_boundary:
         quality["required_all_pass"] = False
-        quality["window_start_error"] = {"d0": quality["bars"]["d0"], "g_start": quality["bars"]["g_start"]}
+        quality["boundary_problems"] = bad_boundary
     if not quality["required_all_pass"]:
         atomic_write_bytes(out_root / "quality.json", json_bytes(quality))
-        stop("required quality checks not all PASS (see quality.json); no return computed")
-    print("required quality checks PASS (Q1, Q2, Q3, Q4, Q6, Q7; Q5 and volume report only)", flush=True)
+        raise StopRun("required quality or boundary checks not all PASS (see quality.json); no return computed")
+    print("required quality checks PASS (Q1, Q2, Q3, Q4, Q6, Q7; Q5 and volume report only); boundaries ok",
+          flush=True)
 
-    jdg_first = min(b.start_utc for b in jdg_daily.bars)
-    dev_last = max(b.start_utc for b in dev_daily.bars)
-    if not (dev_last == vt.DEV_END - vt.DAY and jdg_first == vt.DEV_END and jdg_hourly.first_start == vt.DEV_END):
-        stop("development and step-5 bars do not meet exactly at 2024-04-01 00:00 UTC")
     day_bars = [*dev_daily.bars, *jdg_daily.bars]
     daily: Any = BarSeries.build(day_bars, provenance_for(
         day_bars, "real", f"VT-M60 judgment daily: {vt.APPROVED_PULLS[0][1]} + {vt.JUDGMENT_PULLS[0][1]}"))
     hourly: Any = jdg_hourly  # BarSeries (untyped slots)
-    for s in (daily, hourly):
-        vt.require_sample_end(s, vt.JUDGMENT_END)
     run_permit = vt.VtPermit(
         (*dev_permit.pulls, *jdg_permit.pulls), str(out_root),
         (("day", daily.provenance.bars_sha256), ("hour", hourly.provenance.bars_sha256)),
         requested_range=vt.JUDGMENT_RANGE)
-    print(f"inputs: {len(daily)} daily bars ({utc_iso(daily.first_start)} .. {utc_iso(daily.last_end)}), "
-          f"{len(hourly)} hourly bars ({utc_iso(hourly.first_start)} .. {utc_iso(hourly.last_end)}); running",
-          flush=True)
-
-    try:
-        started = claim_run(markers, {
-            "study_id": vt.STUDY_ID, "status": "STARTED", "code_commit": commit, "out_root": str(out_root),
-            "prereg_sha256": prereg_blob, "pulls": [list(p) for p in run_permit.pulls],
-            "run_inputs": {"daily_bars_sha256": daily.provenance.bars_sha256,
-                           "hourly_bars_sha256": hourly.provenance.bars_sha256},
-            "note": "never removed; an existing marker stops every later judgment run"})
-    except RunClaimedError as exc:
-        stop(str(exc))
-    print(f"run claimed: {started}", flush=True)
-    result = vt.run_judgment(daily, hourly, permit=run_permit)
     manifest = {"schema": vt.SCHEMA_JUDGMENT, "study_id": vt.STUDY_ID, "code_state": state,
                 "prereg": {"path": vt.PREREG_PATH, "file_lf_sha256": prereg_file, "head_blob_sha256": prereg_blob},
                 "pull_checks": {"development": dev_checks, "judgment": jdg_checks},
@@ -231,23 +223,77 @@ def main(argv: list[str]) -> int:
                             for iv, e in exps.items()},
                 "run_inputs": {"daily_bars_sha256": daily.provenance.bars_sha256,
                                "hourly_bars_sha256": hourly.provenance.bars_sha256},
-                "python": sys.version, "seconds": round(time.monotonic() - t0, 1)}
-    files = {"manifest.json": json_bytes(manifest), "quality.json": json_bytes(quality),
+                "marker_root": str(marker_root), "python": sys.version}
+    print(f"inputs: {len(daily)} daily bars ({utc_iso(daily.first_start)} .. {utc_iso(daily.last_end)}), "
+          f"{len(hourly)} hourly bars ({utc_iso(hourly.first_start)} .. {utc_iso(hourly.last_end)})", flush=True)
+    return Prepared(daily, hourly, run_permit, quality, manifest)
+
+
+# --- the one run ---------------------------------------------------------------------------------------------
+
+def execute(prep: Prepared, out_root: Path, marker_root: Path,
+            engine: Callable[..., dict[str, Any]] = vt.run_judgment) -> dict[str, str]:
+    """Steps 5 (engine preflight), 6 and 7. Returns {file name: SHA-256}. Prints no result."""
+    t0 = time.monotonic()
+    try:
+        vt.judgment_preflight(prep.daily, prep.hourly, prep.permit)
+    except (ValueError, vt.VtError) as exc:  # VtError, DataIntegrityError, LookAheadError
+        raise StopRun(f"engine preflight failed: {exc}") from None
+    marker_root = Path(marker_root)
+    marker_root.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
+    check_unclaimed(marker_root)
+    info = {"study_id": vt.STUDY_ID, "status": "STARTED", "out_root": str(out_root),
+            "code_commit": (prep.manifest.get("code_state") or {}).get("commit"),
+            "prereg": prep.manifest.get("prereg"), "pulls": [list(p) for p in getattr(prep.permit, "pulls", ())],
+            "run_inputs": {"daily_bars_sha256": prep.daily.provenance.bars_sha256,
+                           "hourly_bars_sha256": prep.hourly.provenance.bars_sha256},
+            "note": "never removed; RUN_STARTED without RUN_FINISHED = the one run was used without a result"}
+    started = claim_run(marker_root, info)
+    result = engine(prep.daily, prep.hourly, permit=prep.permit)
+    print(f"run claimed and computed: {started}", flush=True)
+    manifest = {**prep.manifest, "seconds_run": round(time.monotonic() - t0, 1)}
+    files = {"manifest.json": json_bytes(manifest), "quality.json": json_bytes(prep.quality),
              RESULT_FILE: json_bytes(result)}
     for name, body in files.items():
         atomic_write_bytes(out_root / name, body)
-    sums = "".join(f"{sha256_file(out_root / n)}  {n}\n" for n in sorted(files))
-    atomic_write_bytes(out_root / "SHA256SUMS.txt", sums.encode("utf-8"))
-    for name in (*files, "SHA256SUMS.txt"):
+    sums = {n: sha256_file(out_root / n) for n in sorted(files)}
+    atomic_write_bytes(out_root / "SHA256SUMS.txt", "".join(f"{h}  {n}\n" for n, h in sums.items()).encode("utf-8"))
+    sums["SHA256SUMS.txt"] = sha256_file(out_root / "SHA256SUMS.txt")
+    for name in sums:
         make_read_only(out_root / name)
-    finished = markers / MARKER_FINISHED
+    make_read_only(started)
+    finished = marker_root / MARKER_FINISHED
     with open(finished, "xb") as fh:
         fh.write(json_bytes({"study_id": vt.STUDY_ID, "status": "FINISHED", "out_root": str(out_root),
-                             "sha256": {n: sha256_file(out_root / n) for n in (*sorted(files), "SHA256SUMS.txt")}}))
+                             "sha256": sums}))
     make_read_only(finished)
-    print(sums, end="")
-    print(f"done in {manifest['seconds']} s: {out_root} (result not printed; viewing needs separate approval)",
-          flush=True)
+    return sums
+
+
+def main(argv: list[str], marker_root: Path = STATE_DIR) -> int:
+    if len(argv) != 2:
+        print(__doc__)
+        return 2
+    pull_root, out_root = Path(argv[0]).resolve(), Path(argv[1]).resolve()
+    t0 = time.monotonic()
+    try:
+        check_unclaimed(marker_root)
+        if out_root.exists():
+            raise StopRun(f"{out_root} already exists")
+        if out_root.parent.exists():
+            earlier = sorted(str(p) for p in out_root.parent.glob(f"*/{RESULT_FILE}"))
+            if earlier:
+                raise StopRun(f"a judgment result already exists: {earlier} (the judgment runs once)")
+        prep = prepare(pull_root, out_root, marker_root)
+        sums = execute(prep, out_root, marker_root)
+    except StopRun as exc:
+        print(f"STOP: {exc}", flush=True)
+        return 2
+    for name, h in sums.items():
+        print(f"{h}  {name}", flush=True)
+    print(f"done in {round(time.monotonic() - t0, 1)} s: {out_root} "
+          "(result not printed; viewing needs separate approval)", flush=True)
     return 0
 
 
