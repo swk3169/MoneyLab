@@ -115,13 +115,14 @@ def _remove_temp(tmp: Path) -> str | None:
     return None
 
 
-def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
+def claim_run(marker_root: Path, info: dict[str, Any]) -> tuple[Path, str | None]:
     """Publish RUN_STARTED.json atomically and exclusively (PR #74 review 3 MAJOR-02): the full marker is written
     and synced to a unique temporary file first, then hard-linked to RUN_STARTED.json. os.link fails if the name
     exists (RunClaimedError) and creates nothing on any other failure, so a write, flush, sync or link error
-    leaves the run unclaimed (the OSError propagates). A successful link is the irreversible claim point: a later
-    failure to remove the temporary name only prints a warning and never prevents the run (review 4 MAJOR-02).
-    marker_root must already exist. The published marker is never removed."""
+    leaves the run unclaimed (the OSError propagates). A successful link is the irreversible claim point: after it
+    nothing raises or prints; a failure to remove the temporary name is returned as text, reported by the caller
+    after the engine (reviews 4 and 5 MAJOR-02). Returns (marker path, cleanup problem or None). marker_root must
+    already exist. The published marker is never removed."""
     marker_root = Path(marker_root)
     path = marker_root / MARKER_STARTED
     tmp = marker_root / f".{MARKER_STARTED}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
@@ -137,11 +138,17 @@ def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
     except BaseException:
         _remove_temp(tmp)
         raise
-    # claimed: from here on nothing may raise before the engine starts
+    # claimed: from here on nothing may raise or print before the engine starts
     problem = _remove_temp(tmp)
-    if problem:
-        print(f"warning: temporary marker {tmp.name} not removed ({problem}); the claim is valid", flush=True)
-    return path
+    return path, (f"temporary marker {tmp.name} not removed ({problem}); the claim is valid" if problem else None)
+
+
+def _note(message: str) -> None:
+    """Print that can never raise (used only after the engine has returned)."""
+    try:
+        print(message, flush=True)
+    except Exception:  # noqa: BLE001 - a broken stdout must not affect the run or its outputs
+        pass
 
 
 # --- checks without computing a return -----------------------------------------------------------------------
@@ -282,11 +289,13 @@ def execute(prep: Prepared, out_root: Path, marker_root: Path,
                            "hourly_bars_sha256": prep.hourly.provenance.bars_sha256},
             "note": MARKER_NOTE}
     try:
-        started = claim_run(marker_root, info)
-    except OSError as exc:  # nothing was published: the run is still available
+        started, cleanup_problem = claim_run(marker_root, info)
+    except OSError as exc:  # raised only before publication: the run is still available
         raise StopRun(f"claiming the run failed before publication ({exc}); the run was not used") from None
     result = (engine or vt.run_judgment)(prep.daily, prep.hourly, permit=prep.permit)
-    print(f"run claimed and computed: {started}", flush=True)
+    if cleanup_problem:
+        _note(f"warning: {cleanup_problem}")
+    _note(f"run claimed and computed: {started}")
     manifest = {**prep.manifest, "seconds_run": round(time.monotonic() - t0, 1)}
     files = {"manifest.json": json_bytes(manifest), "quality.json": json_bytes(prep.quality),
              RESULT_FILE: json_bytes(result)}
@@ -299,9 +308,10 @@ def execute(prep: Prepared, out_root: Path, marker_root: Path,
         make_read_only(out_root / name)
     make_read_only(started)
     finished = marker_root / MARKER_FINISHED
-    with open(finished, "xb") as fh:
-        fh.write(json_bytes({"study_id": vt.STUDY_ID, "status": "FINISHED", "out_root": str(out_root),
-                             "sha256": sums}))
+    if finished.exists():
+        raise StopRun(f"{finished} already exists")
+    atomic_write_bytes(finished, json_bytes({"study_id": vt.STUDY_ID, "status": "FINISHED",
+                                             "out_root": str(out_root), "sha256": sums}))
     make_read_only(finished)
     return sums
 

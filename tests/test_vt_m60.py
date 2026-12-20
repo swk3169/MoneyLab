@@ -1125,31 +1125,61 @@ def test_exact_zero_at_an_unliquidated_bracket_point_is_unavailable():
 
 
 def _failing_temp_remove(r, monkeypatch):
-    real_remove = r.os.remove
+    """Fail every removal of the temporary marker, through os.remove and os.unlink (Path.unlink) alike."""
+    real = {name: getattr(r.os, name) for name in ("remove", "unlink")}
 
-    def remove(path, *a, **k):
-        if ".RUN_STARTED.json." in str(path):
-            raise PermissionError(13, "held by another process")
-        return real_remove(path, *a, **k)
+    def make(name):
+        def fail(path, *a, **k):
+            if ".RUN_STARTED.json." in str(path):
+                raise PermissionError(13, "held by another process")
+            return real[name](path, *a, **k)
+        return fail
 
-    monkeypatch.setattr(r.os, "remove", remove)
+    for name in real:
+        monkeypatch.setattr(r.os, name, make(name))
 
 
 def test_temp_cleanup_failure_after_publication_still_runs_once(tmp_path, monkeypatch, capsys):
-    """review 4 MAJOR-02: a successful link is the claim point; a failed temp removal must not stop the run."""
+    """reviews 4/5 MAJOR-02: a successful link is the claim point; a failed temp removal must not stop the run."""
     _short_window(monkeypatch)
     r = _runner()
     markers, calls = tmp_path / "state", []
     _failing_temp_remove(r, monkeypatch)
     r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1) or {"ok": True})
     assert calls == [1]
-    marker = json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))
-    assert marker["status"] == "STARTED" and marker["note"] == r.MARKER_NOTE
-    assert "completion is unconfirmed" in marker["note"]  # review 4 NOTE-02
+    assert json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))["status"] == "STARTED"
     assert "warning: temporary marker" in capsys.readouterr().out
     with pytest.raises(r.RunClaimedError):
         r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: calls.append(1))
     assert calls == [1]
+
+
+def test_broken_stdout_after_publication_still_runs_once(tmp_path, monkeypatch):
+    """review 5 MAJOR-02: nothing printed between the claim and the engine; a broken stdout cannot stop the run."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    _failing_temp_remove(r, monkeypatch)
+
+    def broken_print(*a, **k):
+        raise BrokenPipeError(32, "broken pipe")
+
+    monkeypatch.setattr(r, "print", broken_print, raising=False)
+    sums = r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1) or {"ok": True})
+    assert calls == [1] and "result.json" in sums and (markers / r.MARKER_FINISHED).exists()
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: calls.append(1))
+    assert calls == [1]
+
+
+def test_stored_marker_note_says_completion_is_unconfirmed(tmp_path, monkeypatch):
+    """review 4 NOTE-02 (separate from the cleanup tests)."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers = tmp_path / "state"
+    r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: {"ok": True})
+    note = json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))["note"]
+    assert "completion is unconfirmed" in note and "unopened" in note and "without a result" not in note
 
 
 def test_losing_claim_with_cleanup_failure_is_still_refused(tmp_path, monkeypatch):
