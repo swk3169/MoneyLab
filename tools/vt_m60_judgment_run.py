@@ -69,6 +69,8 @@ RESULT_FILE = "result.json"
 STATE_DIR = Path("C:/MoneyLab-state/vt_m60_judgment")  # study-wide; shared by every worktree on this PC
 MARKER_STARTED = "RUN_STARTED.json"
 MARKER_FINISHED = "RUN_FINISHED.json"
+MARKER_NOTE = ("never removed; RUN_STARTED without RUN_FINISHED = the one run was used and its completion is "
+               "unconfirmed; leave any output files unopened until the separate viewing decision")
 
 
 class StopRun(RuntimeError):
@@ -102,11 +104,24 @@ def check_unclaimed(marker_root: Path) -> None:
         raise RunClaimedError(f"the judgment run was already started: {Path(marker_root) / MARKER_STARTED}")
 
 
+def _remove_temp(tmp: Path) -> str | None:
+    """Best-effort removal of the temporary marker; returns the error text instead of raising."""
+    try:
+        os.remove(tmp)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
     """Publish RUN_STARTED.json atomically and exclusively (PR #74 review 3 MAJOR-02): the full marker is written
     and synced to a unique temporary file first, then hard-linked to RUN_STARTED.json. os.link fails if the name
     exists (RunClaimedError) and creates nothing on any other failure, so a write, flush, sync or link error
-    leaves the run unclaimed. marker_root must already exist. The published marker is never removed."""
+    leaves the run unclaimed (the OSError propagates). A successful link is the irreversible claim point: a later
+    failure to remove the temporary name only prints a warning and never prevents the run (review 4 MAJOR-02).
+    marker_root must already exist. The published marker is never removed."""
     marker_root = Path(marker_root)
     path = marker_root / MARKER_STARTED
     tmp = marker_root / f".{MARKER_STARTED}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
@@ -115,15 +130,17 @@ def claim_run(marker_root: Path, info: dict[str, Any]) -> Path:
             fh.write(json_bytes(info))
             fh.flush()
             os.fsync(fh.fileno())
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            raise RunClaimedError(f"the judgment run was already started: {path}") from None
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
+        os.link(tmp, path)
+    except FileExistsError:
+        _remove_temp(tmp)
+        raise RunClaimedError(f"the judgment run was already started: {path}") from None
+    except BaseException:
+        _remove_temp(tmp)
+        raise
+    # claimed: from here on nothing may raise before the engine starts
+    problem = _remove_temp(tmp)
+    if problem:
+        print(f"warning: temporary marker {tmp.name} not removed ({problem}); the claim is valid", flush=True)
     return path
 
 
@@ -263,7 +280,7 @@ def execute(prep: Prepared, out_root: Path, marker_root: Path,
             "prereg": prep.manifest.get("prereg"), "pulls": [list(p) for p in getattr(prep.permit, "pulls", ())],
             "run_inputs": {"daily_bars_sha256": prep.daily.provenance.bars_sha256,
                            "hourly_bars_sha256": prep.hourly.provenance.bars_sha256},
-            "note": "never removed; RUN_STARTED without RUN_FINISHED = the one run was used without a result"}
+            "note": MARKER_NOTE}
     try:
         started = claim_run(marker_root, info)
     except OSError as exc:  # nothing was published: the run is still available

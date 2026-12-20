@@ -1,5 +1,6 @@
 """VT-M60-01 development-sample implementation (backtest.vt_m60): synthetic bars only, offline."""
 
+import json
 import math
 import os
 import sys
@@ -1121,3 +1122,41 @@ def test_exact_zero_at_an_unliquidated_bracket_point_is_unavailable():
     out = vt.break_even_fee_curve(lambda f: _unliq(0.0) if f == 100 else 1 - float(f) / 100)
     assert out["classification"] == "unavailable_unliquidated_rerun" and out["value_bps"] is None
 
+
+
+def _failing_temp_remove(r, monkeypatch):
+    real_remove = r.os.remove
+
+    def remove(path, *a, **k):
+        if ".RUN_STARTED.json." in str(path):
+            raise PermissionError(13, "held by another process")
+        return real_remove(path, *a, **k)
+
+    monkeypatch.setattr(r.os, "remove", remove)
+
+
+def test_temp_cleanup_failure_after_publication_still_runs_once(tmp_path, monkeypatch, capsys):
+    """review 4 MAJOR-02: a successful link is the claim point; a failed temp removal must not stop the run."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    _failing_temp_remove(r, monkeypatch)
+    r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1) or {"ok": True})
+    assert calls == [1]
+    marker = json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))
+    assert marker["status"] == "STARTED" and marker["note"] == r.MARKER_NOTE
+    assert "completion is unconfirmed" in marker["note"]  # review 4 NOTE-02
+    assert "warning: temporary marker" in capsys.readouterr().out
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: calls.append(1))
+    assert calls == [1]
+
+
+def test_losing_claim_with_cleanup_failure_is_still_refused(tmp_path, monkeypatch):
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+    r.claim_run(markers, {"attempt": 1})
+    _failing_temp_remove(r, monkeypatch)
+    with pytest.raises(r.RunClaimedError):
+        r.claim_run(markers, {"attempt": 2})
