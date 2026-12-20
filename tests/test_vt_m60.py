@@ -696,3 +696,157 @@ def test_missing_bar_f_star_computes_no_crossing_diagnostics():
     assert len(f["grid"]) == 41 and len(f["unliquidated_reruns"]) == 41
     assert not any(r["determines_crossing"] for r in f["unliquidated_reruns"])
     assert "EXIT_BAR_MISSING" in f["liquidation_rule"] and f["liquidation_rule"] == vt.FSTAR_LIQUIDATION_RULE
+
+
+# --- judgment run (preregistration step 6) -----------------------------------------------------------------------
+
+def _judgment_checks():
+    out = {}
+    for iv, name, sha in vt.JUDGMENT_PULLS:
+        out[iv] = {"pull_dir_name": name, "pull_id": f"jid-{iv}", "verify_ok": True, "pull_json_sha256": sha,
+                   "interval": iv, "provenance": "real", "market": "KRW-BTC",
+                   "requested_start": vt.JUDGMENT_RANGE[0], "requested_end": vt.JUDGMENT_RANGE[1],
+                   "at_or_after_requested_end": 0, "excluded_out_of_range": 85}
+    return out
+
+
+def test_judgment_window_constants_follow_the_preregistration():
+    assert vt.JUDGMENT_FIRST_DAY + vt.DAY == vt.DEV_END  # first decision 2024-04-01 00:00, first fill in the window
+    assert vt.JUDGMENT_LAST_DAY + 3 * vt.DAY == vt.JUDGMENT_END == datetime(2026, 10, 3, tzinfo=UTC)
+    # the virtual exit (E0 time of LAST + 2 days) lies inside the window
+    assert vt.MEASURE.ref_time(vt.JUDGMENT_LAST_DAY + vt.DAY) <= vt.JUDGMENT_END
+
+
+def test_sample_end_bounds_every_series():
+    daily, hourly = series([100] * 10, start=vt.DEV_END - 5 * DAY)  # crosses DEV_END
+    with pytest.raises(LookAheadError):
+        vt.require_sample_end(daily, vt.DEV_END)
+    vt.require_sample_end(daily, vt.JUDGMENT_END)
+    late, _ = series([100] * 3, start=vt.JUDGMENT_END - DAY)  # reaches into the excluded window
+    with pytest.raises(LookAheadError):
+        vt.require_sample_end(late, vt.JUDGMENT_END)
+    with pytest.raises(vt.VtError):
+        vt.require_sample_end(daily, datetime(2025, 1, 1, tzinfo=UTC))
+    with pytest.raises(vt.VtError):
+        vt.VtConfig(START, START, Decimal(1), ZERO, sample_end=datetime(2025, 1, 1, tzinfo=UTC))
+
+
+def test_simulate_refuses_bars_after_dev_end_unless_the_judgment_end_is_set():
+    closes = geometric(90, daily=0.002)
+    start = vt.DEV_END - 70 * DAY
+    daily, hourly = series(closes, start=start)
+    first = start + 60 * DAY
+    last = first + 15 * DAY
+    tg = vt.compute_targets(daily, first, last, "fixed", None, Decimal(1))
+    with pytest.raises(LookAheadError):
+        vt.simulate_vt(daily, hourly, vt.VtConfig(first, last, Decimal(10_000_000), ZERO), tg)
+    run_ok = vt.simulate_vt(daily, hourly, vt.VtConfig(first, last, Decimal(10_000_000), ZERO,
+                                                       sample_end=vt.JUDGMENT_END), tg)
+    assert run_ok.terminal_ok
+
+
+def test_issue_judgment_permit_matches_the_step5_pulls(tmp_path):
+    permit = vt.issue_judgment_permit(_judgment_checks(), tmp_path / "bars")
+    doc = {"provenance": "real", "interval": "day", "pull_id": "jid-day", "market": "KRW-BTC",
+           "requested_start": vt.JUDGMENT_RANGE[0], "requested_end": vt.JUDGMENT_RANGE[1]}
+    assert permit.allows_pull(doc, vt.JUDGMENT_PULLS[0][2], tmp_path / "bars")
+    assert not permit.allows_pull(doc | {"requested_end": vt.PULL_RANGE[1]}, vt.JUDGMENT_PULLS[0][2],
+                                  tmp_path / "bars")
+    for key, bad in (("pull_json_sha256", "0" * 64), ("verify_ok", False), ("requested_end", "2026-12-03T00:00:00Z"),
+                     ("pull_dir_name", "day_other"), ("at_or_after_requested_end", 1),
+                     ("at_or_after_requested_end", None), ("provenance", "fixture")):
+        checks = _judgment_checks()
+        checks["day"][key] = bad
+        with pytest.raises(vt.VtError):
+            vt.issue_judgment_permit(checks, tmp_path / "bars")
+
+
+def _verdict_inputs(ann=(0.1, 0.08, 0.06), b5=0.05, mdd=0.15, fclass="root", fbps=120.0, held=0.6, reb=40,
+                    vt_status="LIQUIDATED", b5_status="LIQUIDATED"):
+    cells = []
+    for s, a in zip(vt.SCENARIOS_USED, ann):
+        for vol in vt.TARGET_VOLS:
+            cells.append({
+                "sigma_target": str(vol), "scenario": s, "fee_bps": 25, "capital_krw": str(vt.CAPITAL_JUDGED),
+                "vt_m60": {"terminal": {"status": vt_status if s == "E1" else "LIQUIDATED"},
+                           "annualized_net_log_return": {"value": a}, "daily_mdd": {"value": mdd},
+                           "held_day_fraction": {"value": held}, "rebalances": reb},
+                "b5_fixed_weight": {"weight": "0.4", "terminal": {"status": b5_status},
+                                    "annualized_net_log_return": {"value": b5}},
+            })
+        cells.append({"sigma_target": str(vt.TARGET_VOL_JUDGED), "scenario": s, "fee_bps": 5,
+                      "capital_krw": str(vt.CAPITAL_JUDGED)})
+    fstar = [{"sigma_target": str(vt.TARGET_VOL_JUDGED), "scenario": s, "capital_krw": c,
+              "break_even_fee": {"classification": fclass, "value_bps": fbps}}
+             for s in vt.SCENARIOS_USED for c in (str(vt.CAPITAL_JUDGED), str(vt.CAPITAL_SENSITIVITY))]
+    return cells, fstar
+
+
+@pytest.mark.parametrize("kwargs, verdict", [
+    ({}, "PAPER_CANDIDATE"),
+    ({"mdd": 0.20}, "PAPER_CANDIDATE"),
+    ({"mdd": 0.25}, "RISK_REVIEW"),
+    ({"mdd": 0.30}, "RISK_REVIEW"),
+    ({"mdd": 0.31}, "NOT_MET"),
+    ({"mdd": 0.25, "b5": 0.2}, "NOT_MET"),
+    ({"ann": (0.1, 0.08, -0.01)}, "NOT_MET"),
+    ({"ann": (0.1, 0.0, 0.05)}, "NOT_MET"),
+    ({"b5": 0.1}, "NOT_MET"),
+    ({"fbps": 49.9}, "NOT_MET"),
+    ({"fbps": 50.0}, "PAPER_CANDIDATE"),
+    ({"fclass": "non_monotone", "fbps": 294.4}, "PAPER_CANDIDATE"),
+    ({"fclass": "jump", "fbps": 60.0}, "PAPER_CANDIDATE"),
+    ({"fclass": "above_2000_bp", "fbps": None}, "PAPER_CANDIDATE"),
+    ({"fclass": "net_nonpositive_at_zero_fee", "fbps": None}, "NOT_MET"),
+    ({"fclass": "unavailable_unliquidated_rerun", "fbps": None}, "NOT_EVALUABLE"),
+    ({"fclass": "unavailable_exit_bar_missing", "fbps": None}, "NOT_EVALUABLE"),
+    ({"held": 0.09}, "NOT_EVALUABLE"),
+    ({"held": 0.10}, "PAPER_CANDIDATE"),
+    ({"reb": 9}, "NOT_EVALUABLE"),
+    ({"reb": 10}, "PAPER_CANDIDATE"),
+    ({"vt_status": "UNLIQUIDATED"}, "NOT_EVALUABLE"),
+    ({"b5_status": "EXIT_BAR_MISSING"}, "NOT_EVALUABLE"),
+])
+def test_judgment_verdict_follows_p1_to_p4(kwargs, verdict):
+    out = vt.judgment_verdict(*_verdict_inputs(**kwargs))
+    assert out["verdict"] == verdict
+    assert out["judged"] == {"sigma_target": "0.20", "fee_bps": 25, "capital_krw": "10000000", "scenario": "E0",
+                             "stress": ["E1", "E2"]}
+    if verdict == "NOT_EVALUABLE":
+        assert out["not_evaluable_reasons"]
+    else:
+        assert out["not_evaluable_reasons"] == []
+
+
+def test_judgment_verdict_uses_only_the_judged_cells():
+    cells, fstar = _verdict_inputs()
+    # a failing sigma* 40 % cell does not change the verdict
+    for c in cells:
+        if c.get("sigma_target") == "0.40":
+            c["vt_m60"]["annualized_net_log_return"]["value"] = -1.0
+    assert vt.judgment_verdict(cells, fstar)["verdict"] == "PAPER_CANDIDATE"
+    with pytest.raises(vt.VtError):
+        vt.judgment_verdict([c for c in cells if c.get("scenario") != "E2"], fstar)
+
+
+def test_run_judgment_smoke_on_synthetic_bars(monkeypatch):
+    first = datetime(2026, 8, 15, tzinfo=UTC)
+    monkeypatch.setattr(vt, "JUDGMENT_FIRST_DAY", first)  # a short window keeps the test fast
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=11, label="vt-m60-j")
+    out = vt.run_judgment(daily, hourly)
+    assert out["schema"] == vt.SCHEMA_JUDGMENT and out["labels"][0] == "SYNTHETIC / NOT_EVIDENCE"
+    assert out["sample"]["first_signal_day"] == "2026-08-15T00:00:00Z"
+    assert out["sample"]["last_signal_day"] == "2026-09-30T00:00:00Z"
+    assert out["sample"]["g_end"] == "2026-10-03T00:00:00Z"
+    assert len(out["cells"]) == 36 and len(out["break_even_fee"]) == 12
+    assert out["verdict"]["verdict"] in ("PAPER_CANDIDATE", "RISK_REVIEW", "NOT_MET", "NOT_EVALUABLE")
+    assert out["verdict"] == vt.judgment_verdict(out["cells"], out["break_even_fee"])
+    judged = [c for c in out["cells"] if c["judged_cell"]][0]
+    assert judged["vt_m60"]["last_ref"] == "2026-10-02T01:00:00Z"  # virtual exit at M(E + 1)
+
+
+def test_run_judgment_refuses_the_excluded_window():
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END + 2 * DAY, seed=3,
+                                   label="vt-m60-x")
+    with pytest.raises(LookAheadError):
+        vt.run_judgment(daily, hourly)
