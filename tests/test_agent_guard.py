@@ -174,6 +174,12 @@ DENY_COMMANDS = [
     "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
     "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
     "gh api -X PUT repos/o/r/pulls/{number}/merge", "gh api repos/o/r/merges -f base=main -f head=agent/x",
+    # PR #76 review 2: the same merge endpoints through other HTTP clients; every .env* name
+    "curl -X PUT -H 'Authorization: token x' https://api.github.com/repos/o/r/pulls/3/merge",
+    "curl https://api.github.com/graphql -d '{\"query\":\"mutation { mergePullRequest(input: {}) { x } }\"}'",
+    "Invoke-RestMethod -Method Put https://api.github.com/repos/o/r/pulls/3/merge",
+    "irm -Method Post https://api.github.com/repos/o/r/merges", "wget --method=PUT https://api.github.com/repos/o/r/pulls/3/merge",
+    "git add .envrc", "cat .envrc", "type cfg/.env.local/key",
 ]
 
 ASK_COMMANDS = [
@@ -191,6 +197,13 @@ ASK_COMMANDS = [
     "git commit -m '&&' gh issue close 1", "git commit -m 'a' '&&' git push origin feature/y",
     "git commit -s -m x", "git commit -m x src/a.py", "git commit --no-edit",
     "git commit -m x && find . -name y", "gh api graphql -f query='query { viewer { login } }'",
+    # PR #76 review 2: read-looking git that writes, broad staging, shell expansion, PR retarget, comment removal
+    "git diff --output=C:/MoneyLab-state/ops_log.jsonl", "git log --output x.txt -1",
+    "git fetch origin main:main", "git fetch origin +agent/x:refs/heads/main",
+    "git add ./", "git add :/", "git add ../x.py", "git add src/..", "git add ':!docs'", "git commit -m *",
+    "git add src/*.py", "git commit -m x ~/y", "git add docs/x.md && git commit -m a? ",
+    "gh pr comment 1 --delete-last --yes", "gh pr comment 1 --edit-last --body x", "gh pr edit 3 --base release",
+    "gh pr edit 3 -B release", "gh pr edit 3 --base=release", "gh pr create --repo o/r --title x",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -223,6 +236,12 @@ PASS_COMMANDS = [
     "cd C:/MoneyLab-x && git add docs/x.md && git commit -q -F C:/mltmp/m.txt && git push -q origin agent/x",
     "python -m moneylab.ops.agent_merge --pr 3 --head " + "a" * 40 + " --codex-output C:/mltmp/c.txt --dry-run",
     "python -m moneylab.ops.freeze_check --base origin/main", "sha256sum C:/MoneyLab-state/x/RUN_STARTED.json",
+    # PR #76 review 2: still routine or read-only after the tighter rules
+    "git add docs/x.md src/moneylab/a.py", "git add -- docs/x.md", "git commit -m 'fix: a*b {c} [d] ~e?'",
+    "git fetch origin", "git fetch origin main", "git fetch https://github.com/o/r", "git diff --stat origin/main",
+    "gh pr edit 3 --body-file C:/mltmp/b.md", "gh pr comment 3 --body-file C:/mltmp/c.md",
+    "python -I -m moneylab.ops.agent_merge --pr 3 --head " + "a" * 40 + " --codex-output C:/mltmp/c.txt --dry-run",
+    "curl -s https://api.github.com/repos/o/r/pulls/3",
 ]
 
 

@@ -24,12 +24,12 @@ def done(stdout: str = "", rc: int = 0, stderr: str = "") -> subprocess.Complete
 
 
 def raw(*changes: tuple) -> str:
-    """git diff --raw -z records from (status, path) or (status, path, new_mode)."""
+    """git diff --raw -z records from (status, path[, new_mode[, old_mode]])."""
     out = []
     for ch in changes:
         status, path = ch[0], ch[1]
         new = ch[2] if len(ch) > 2 else ("000000" if status == "D" else "100644")
-        old = "000000" if status == "A" else "100644"
+        old = ch[3] if len(ch) > 3 else ("000000" if status == "A" else "100644")
         out.append(f":{old} {new} {Z} {Z} {status}\0{path}\0")
     return "".join(out)
 
@@ -52,6 +52,9 @@ def ls_tree(paths: set[str]) -> str:
     ("data/raw/upbit/x.json", policy.RAW), ("data/raw", policy.RAW), ("Data/Raw/", policy.RAW),
     ("data/processed/r/locked/test.parquet", policy.RAW), ("data/processed/r/locked", policy.RAW),
     (".env", policy.RAW), (".env.local", policy.RAW), (".envrc", policy.RAW), ("sub/.env.prod", policy.RAW),
+    (".env.local/key", policy.RAW), ("cfg/.envs/a.txt", policy.RAW),
+    ("src/moneylab/__init__.py", policy.RULES), ("git.exe", policy.RULES), ("tools/x.CMD", policy.RULES),
+    ("lib/evil.pth", policy.RULES), ("bin/a.dll", policy.RULES),
     ("docs/research_lowturn_preregistration.md", policy.PREREG),
     ("docs/research_v06_preregistration_draft.md", policy.PREREG), ("configs/research_v04.toml", policy.PREREG),
     ("configs/bt4_x.toml", policy.PREREG), ("DOCS/Research_X_Preregistration.md", policy.PREREG),
@@ -127,7 +130,7 @@ def test_freeze_tree_lookup_failure_is_an_error_not_absence():
 
 
 def test_freeze_main_fails_closed(monkeypatch, capsys):
-    def boom(base, head, git=None):
+    def boom(base, head, git=None, repo=None):
         raise RuntimeError("no base commit")
     monkeypatch.setattr(freeze_check, "check", boom)
     assert freeze_check.main(["--base", MAIN]) == 2
@@ -135,7 +138,7 @@ def test_freeze_main_fails_closed(monkeypatch, capsys):
 
 
 def test_freeze_main_reports_violation(monkeypatch, capsys):
-    monkeypatch.setattr(freeze_check, "check", lambda base, head, git=None: ["M docs/x: frozen"])
+    monkeypatch.setattr(freeze_check, "check", lambda base, head, git=None, repo=None: ["M docs/x: frozen"])
     assert freeze_check.main(["--base", MAIN]) == 1
     assert "frozen" in capsys.readouterr().err
 
@@ -161,7 +164,7 @@ def test_freeze_on_real_repo(tmp_path):
     (tmp_path / "docs" / "research_y_preregistration.md").write_text("new\n", encoding="utf-8")
     git("add", "docs/research_y_preregistration.md")
     git("commit", "-q", "-m", "add")
-    run = lambda args: freeze_check.run_git(args, cwd=tmp_path)  # noqa: E731
+    run = lambda args: freeze_check.run_git(args, repo=tmp_path)  # noqa: E731
     assert freeze_check.check(base, "HEAD", run) == []
     prereg.write_text("v2\n", encoding="utf-8")
     git("add", "docs/research_x_preregistration.md")
@@ -171,6 +174,46 @@ def test_freeze_on_real_repo(tmp_path):
     assert freeze_check.path_in_tree(base, "docs/research_y_preregistration.md", run) is False
     with pytest.raises(RuntimeError):
         freeze_check.path_in_tree("f" * 40, "docs/research_x_preregistration.md", run)
+
+
+def test_freeze_main_passes_repo(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(freeze_check, "check", lambda base, head, git=None, repo=None: seen.update(repo=repo) or [])
+    assert freeze_check.main(["--base", MAIN, "--repo", "C:/somewhere"]) == 0
+    assert seen["repo"] == Path("C:/somewhere")
+
+
+def _exe(d: Path, name: str) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / (name + (".EXE" if freeze_check.os.name == "nt" else ""))
+    f.write_bytes(b"")
+    return f
+
+
+def test_trusted_executable_skips_cwd_relative_and_checkout(tmp_path, monkeypatch):
+    cwd, repo, good = tmp_path / "cwd", tmp_path / "repo", tmp_path / "tools"
+    _exe(cwd, "git")
+    _exe(repo / "bin", "git")
+    want = _exe(good, "git")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE")
+    monkeypatch.setenv("PATH", freeze_check.os.pathsep.join([str(cwd), "bin", str(repo / "bin"), "", str(good)]))
+    assert Path(freeze_check.trusted_executable("git", [repo])) == want
+
+
+def test_trusted_executable_missing_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RuntimeError):
+        freeze_check.trusted_executable("git")
+
+
+def test_default_run_starts_git_by_absolute_path(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(agent_merge, "trusted_executable", lambda name: "C:/trusted/" + name + ".exe")
+    monkeypatch.setattr(agent_merge.subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd) or done())
+    agent_merge.default_run(["git", "status"])
+    assert seen["cmd"] == ["C:/trusted/git.exe", "status"]
 
 
 # --------------------------------------------------------------------------- merge gate
@@ -186,11 +229,16 @@ class FakeWorld:
         self.origin = "https://github.com/swk3169/MoneyLab.git"
         self.status = ""
         self.head_rev = MAIN
-        self.main_revs = [MAIN]  # successive answers for origin/main; the last one repeats
+        self.main_revs = [MAIN]  # successive answers for refs/remotes/origin/main; the last one repeats
+        self.last_main = MAIN
+        self.gh_main: str | None = None  # GitHub's main; None = same as the local answer
         self.pr = {"state": "OPEN", "isDraft": False, "baseRefName": "main", "headRefOid": HEAD,
                    "mergeable": "MERGEABLE", "headRefName": "agent/x"}
         self.runs = [self.wf_run(9, "2026-12-20T10:00:00Z")]
-        self.jobs = [{"name": "pytest", "head_sha": HEAD, "status": "completed", "conclusion": "success"},
+        self.jobs = [{"name": "pytest", "head_sha": HEAD, "status": "completed", "conclusion": "success",
+                      "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"},
+                                {"name": "Freeze check (preregistrations, validator from the base commit)",
+                                 "status": "completed", "conclusion": "success"}]},
                      {"name": "pytest-linux-experimental", "head_sha": HEAD, "status": "completed",
                       "conclusion": "failure"}]
         self.fetched = HEAD
@@ -205,12 +253,16 @@ class FakeWorld:
         self.merge_rc = 0
         self.merged = False
         self.comment_rc = 0
+        self.merge_oid: str | None = MERGE
+        self.runs_total: int | None = None
+        self.jobs_total: int | None = None
         self.calls: list[list[str]] = []
         self.log = tmp_path / "state" / "ops_log.jsonl"
 
     def wf_run(self, rid: int, created: str, **kw) -> dict:
         r = {"id": rid, "path": agent_merge.WORKFLOW_PATH, "head_sha": HEAD, "event": "pull_request",
-             "repository": {"full_name": "swk3169/MoneyLab"}, "pull_requests": [{"number": 77}],
+             "repository": {"full_name": "swk3169/MoneyLab"},
+             "pull_requests": [{"number": 77, "base": {"ref": "main"}}],
              "status": "completed", "conclusion": "success", "created_at": created, "run_attempt": 1}
         r.update(kw)
         return r
@@ -236,11 +288,11 @@ class FakeWorld:
             if sub[:1] == ["status"]:
                 return done(self.status)
             if sub[:1] == ["rev-parse"]:
-                if sub[1] == "origin/main":
-                    rev = self.main_revs.pop(0) if len(self.main_revs) > 1 else self.main_revs[0]
-                    return done(rev + "\n")
-                return done({"HEAD": self.head_rev, "FETCH_HEAD": self.fetched,
-                             "--show-toplevel": str(self.root)}[sub[1]] + "\n")
+                if sub[-1] == agent_merge.MAIN_REF + "^{commit}":
+                    self.last_main = self.main_revs.pop(0) if len(self.main_revs) > 1 else self.main_revs[0]
+                    return done(self.last_main + "\n")
+                return done({"HEAD^{commit}": self.head_rev, "FETCH_HEAD": self.fetched,
+                             "--show-toplevel": str(self.root)}[sub[-1]] + "\n")
             if sub[:1] == ["merge-tree"]:
                 return self.merge_tree
             if sub[:1] == ["diff"]:
@@ -250,14 +302,20 @@ class FakeWorld:
         if a[:3] == ["gh", "pr", "view"]:
             fields = a[a.index("--json") + 1]
             if "mergeCommit" in fields:
-                return done(json.dumps({"state": "MERGED" if self.merged else "OPEN", "mergeCommit": {"oid": MERGE}}))
+                return done(json.dumps({"state": "MERGED" if self.merged else "OPEN",
+                                        "mergeCommit": {"oid": self.merge_oid}}))
             return done(json.dumps(self.pr))
         if a[:2] == ["gh", "api"]:
             if "--paginate" in a:
                 return done("".join(json.dumps(c) + "\n" for c in self.comments))
+            if a[2].endswith("/git/ref/heads/main"):
+                return done(json.dumps({"ref": "refs/heads/main",
+                                        "object": {"sha": self.gh_main or self.last_main, "type": "commit"}}))
             if "/jobs" in a[2]:
-                return done(json.dumps({"jobs": self.jobs}))
-            return done(json.dumps({"workflow_runs": self.runs}))
+                total = len(self.jobs) if self.jobs_total is None else self.jobs_total
+                return done(json.dumps({"total_count": total, "jobs": self.jobs}))
+            total = len(self.runs) if self.runs_total is None else self.runs_total
+            return done(json.dumps({"total_count": total, "workflow_runs": self.runs}))
         if a[:3] == ["gh", "pr", "merge"]:
             self.merged = self.merge_rc == 0
             return done(rc=self.merge_rc, stderr="merge refused" if self.merge_rc else "")
@@ -266,11 +324,10 @@ class FakeWorld:
         raise AssertionError(f"unexpected call {a}")
 
     def argv(self, *extra: str) -> list[str]:
-        return ["--pr", "77", "--head", HEAD, "--codex-output", str(self.codex), "--root", str(self.root),
-                "--log", str(self.log), *extra]
+        return ["--pr", "77", "--head", HEAD, "--codex-output", str(self.codex), "--root", str(self.root), *extra]
 
     def main(self, *extra: str) -> int:
-        return agent_merge.main(self.argv(*extra), run=self, module_files=self.modules)
+        return agent_merge.main(self.argv(*extra), run=self, module_files=self.modules, log_path=self.log)
 
 
 @pytest.fixture
@@ -326,6 +383,9 @@ def _second_run(w, **kw):
 
 @pytest.mark.parametrize("change, fragment", [
     (lambda w: setattr(w, "origin", "https://github.com/someone/fork.git"), "G1: origin is"),
+    (lambda w: setattr(w, "origin", "https://evil.example/swk3169/MoneyLab.git"), "G1: origin is"),
+    (lambda w: setattr(w, "origin", "git@evil.example:swk3169/MoneyLab.git"), "G1: origin is"),
+    (lambda w: setattr(w, "gh_main", "e" * 40), "is not GitHub's main"),
     (lambda w: setattr(w, "status", " M src/x.py\n"), "G1: the gate checkout has uncommitted"),
     (lambda w: setattr(w, "status", "?? src/moneylab/ops/evil.py\n"), "G1: the gate checkout has uncommitted"),
     (lambda w: setattr(w, "head_rev", "e" * 40), "G1: checkout HEAD"),
@@ -344,6 +404,13 @@ def _second_run(w, **kw):
     (lambda w: w.runs[0].update(head_sha="f" * 40), "G3: no"),
     (lambda w: w.runs[0].update(pull_requests=[{"number": 5}]), "G3: no"),
     (lambda w: w.runs[0].update(repository={"full_name": "someone/fork"}), "G3: no"),
+    (lambda w: w.runs[0].update(pull_requests=[{"number": 77, "base": {"ref": "release"}}]), "G3: no"),
+    (lambda w: w.runs[0].update(pull_requests=[{"number": 77}]), "G3: no"),
+    (lambda w: setattr(w, "runs_total", 101), "G3: more workflow runs"),
+    (lambda w: setattr(w, "jobs_total", 101), "G3: more jobs"),
+    (lambda w: w.jobs[0].update(steps=w.jobs[0]["steps"][:1]), "`Freeze check` step"),
+    (lambda w: w.jobs[0]["steps"][1].update(conclusion="skipped"), "`Freeze check` step"),
+    (lambda w: w.jobs[0].update(steps=w.jobs[0]["steps"] + w.jobs[0]["steps"][1:]), "`Freeze check` step"),
     (lambda w: w.runs[0].update(status="in_progress"), "G3: the newest ci-tests run"),
     (lambda w: _second_run(w, status="queued", conclusion=None), "G3: the newest ci-tests run"),
     (lambda w: w.jobs[0].update(conclusion="failure"), "G3: `pytest` job"),
@@ -359,6 +426,11 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "diff", raw(("M", ".github/workflows/ci-tests.yml"))), "rule/guard/CI/ops"),
     (lambda w: setattr(w, "diff", raw(("A", "src/moneylab/ops/extra.py"))), "rule/guard/CI/ops"),
     (lambda w: setattr(w, "diff", raw(("A", "requirements-extra.txt"))), "rule/guard/CI/ops"),
+    (lambda w: setattr(w, "diff", raw(("M", "src/moneylab/__init__.py"))), "rule/guard/CI/ops"),
+    (lambda w: setattr(w, "diff", raw(("A", "git.exe"))), "rule/guard/CI/ops"),
+    (lambda w: setattr(w, "diff", raw(("A", ".env.local/key"))), "raw, locked or secret"),
+    (lambda w: setattr(w, "diff", raw(("T", "docs/link.md", "100644", "120000"))), "changes or removes a link"),
+    (lambda w: setattr(w, "diff", raw(("D", "vendor/lib", "000000", "160000"))), "changes or removes a link"),
     (lambda w: setattr(w, "diff", raw(("A", "data/raw/upbit/x.json"))), "raw, locked or secret"),
     (lambda w: setattr(w, "diff", raw(("A", "data/raw"))), "raw, locked or secret"),
     (lambda w: setattr(w, "diff", raw(("A", "docs/link.md", "120000"))), "link or submodule"),
@@ -390,28 +462,39 @@ def test_main_moving_during_checks_refuses(world, capsys):
     _refused(world, capsys, "main moved")
 
 
-def test_codex_output_must_name_head(world, capsys):
-    world.codex.write_text("APPROVE\n", encoding="utf-8")
+@pytest.mark.parametrize("text", [
+    "APPROVE\n",
+    f"compared with {HEAD}\nAPPROVE\n",  # an incidental mention is not the reviewed head
+    f"Reviewed head: {HEAD}0\nAPPROVE\n",
+    f"Reviewed head: {HEAD[:12]}\nAPPROVE\n",
+    f"Reviewed head: {'f' * 40}\nprevious head {HEAD}\nAPPROVE\n",
+    f"Reviewed head: {HEAD}\nReviewed head: {'f' * 40}\nAPPROVE\n",
+    f"Reviewed head: {HEAD}\nReviewed head: {HEAD}\nAPPROVE\n",
+])
+def test_codex_output_needs_one_reviewed_head_line(world, capsys, text):
+    world.codex.write_text(text, encoding="utf-8")
     world.comments = []
     world.add_review()
-    _refused(world, capsys, "does not name the PR head")
+    _refused(world, capsys, "exactly one `Reviewed head:")
 
 
-def test_codex_output_head_must_be_whole(world, capsys):
-    world.codex.write_text(f"head {HEAD}0\nAPPROVE\n", encoding="utf-8")
+def test_markdown_reviewed_head_is_accepted(world):
+    world.codex.write_text(f"**Reviewed head:** `{HEAD}`\nbase {'f' * 40}\n\nAPPROVE\n", encoding="utf-8")
     world.comments = []
     world.add_review()
-    _refused(world, capsys, "does not name the PR head")
+    assert world.main() == 0
 
 
 @pytest.mark.parametrize("text", [
-    f"{HEAD}\nCHANGES_REQUESTED\n",
-    f"{HEAD}\nAPPROVE_FOR_USER_REVIEW\n",
-    f"{HEAD}\nAPPROVE\nlater a problem was found\n",
-    f"{HEAD}\n> APPROVE\n",
-    f"{HEAD}\nAPPROVE.\n",
-    f"{HEAD}\nno verdict here\n",
-    f"{HEAD}\n",
+    f"Reviewed head: {HEAD}\nCHANGES_REQUESTED\n",
+    f"Reviewed head: {HEAD}\nAPPROVE_FOR_USER_REVIEW\n",
+    f"Reviewed head: {HEAD}\nAPPROVE\nlater a problem was found\n",
+    f"Reviewed head: {HEAD}\n> APPROVE\n",
+    f"Reviewed head: {HEAD}\nAPPROVE.\n",
+    f"Reviewed head: {HEAD}\n**APPROVE**\n",
+    f"Reviewed head: {HEAD}\n*APPROVE\n",
+    f"Reviewed head: {HEAD}\n`APPROVE`\n",
+    f"Reviewed head: {HEAD}\nno verdict here\n",
 ])
 def test_codex_output_must_end_in_exact_approve(world, capsys, text):
     world.codex.write_text(text, encoding="utf-8")
@@ -420,8 +503,8 @@ def test_codex_output_must_end_in_exact_approve(world, capsys, text):
     _refused(world, capsys, "G4: the Codex output's last line")
 
 
-def test_markdown_bold_approve_is_accepted(world):
-    world.codex.write_text(f"head {HEAD}\n\n**APPROVE**\n\n", encoding="utf-8")
+def test_approve_with_surrounding_blank_lines_is_accepted(world):
+    world.codex.write_text(f"Reviewed head: {HEAD}\n\n  APPROVE  \n\n", encoding="utf-8")
     world.comments = []
     world.add_review()
     assert world.main() == 0
@@ -461,7 +544,7 @@ def test_review_hash_must_match_file(world, capsys):
 
 
 def test_file_changed_after_review_is_refused(world, capsys):
-    world.codex.write_text(f"{HEAD}\nedited later\nAPPROVE\n", encoding="utf-8")
+    world.codex.write_text(f"Reviewed head: {HEAD}\nedited later\nAPPROVE\n", encoding="utf-8")
     _refused(world, capsys, "SHA-256 does not match")
 
 
@@ -487,7 +570,7 @@ def test_command_failure_stops(world, capsys):
         if list(args)[:3] == ["gh", "pr", "view"]:
             return done(rc=1, stderr="HTTP 502")
         return world(args)
-    assert agent_merge.main(world.argv(), run=failing, module_files=world.modules) == 1
+    assert agent_merge.main(world.argv(), run=failing, module_files=world.modules, log_path=world.log) == 1
     assert not world.merged
     assert "command failed" in capsys.readouterr().err
 
@@ -495,7 +578,7 @@ def test_command_failure_stops(world, capsys):
 def test_internal_error_before_merge_fails_closed(world, capsys):
     def broken(args):
         raise OSError("gh not found")
-    assert agent_merge.main(world.argv(), run=broken, module_files=world.modules) == 2
+    assert agent_merge.main(world.argv(), run=broken, module_files=world.modules, log_path=world.log) == 2
     assert "NOT MERGED. internal error" in capsys.readouterr().err
 
 
@@ -513,8 +596,37 @@ def test_merge_not_confirmed_is_incomplete(world, capsys):
         if list(args)[:3] == ["gh", "pr", "merge"]:
             return done()
         return original(args)
-    assert agent_merge.main(world.argv(), run=no_merge, module_files=world.modules) == 3
+    assert agent_merge.main(world.argv(), run=no_merge, module_files=world.modules, log_path=world.log) == 3
     assert "MERGE INCOMPLETE" in capsys.readouterr().err
+
+
+def test_merged_without_merge_commit_sha_is_incomplete(world, capsys):
+    world.merge_oid = None
+    assert world.main() == 3
+    assert world.merged and not world.log.exists()
+    assert "no merge commit SHA" in capsys.readouterr().err
+
+
+def test_main_moving_on_github_before_merge_refuses(world, capsys):
+    original = world.__call__
+    state = {"n": 0}
+
+    def moving(args):
+        a = list(args)
+        if a[:2] == ["gh", "api"] and a[2].endswith("/git/ref/heads/main"):
+            state["n"] += 1
+            if state["n"] > 1:
+                return done(json.dumps({"object": {"sha": "e" * 40}}))
+        return original(args)
+    assert agent_merge.main(world.argv(), run=moving, module_files=world.modules, log_path=world.log) == 1
+    assert not world.merged
+    assert "is not GitHub's main" in capsys.readouterr().err
+
+
+def test_log_option_is_not_on_the_command_line(world):
+    with pytest.raises(SystemExit):
+        agent_merge.main([*world.argv(), "--log", "elsewhere.jsonl"], run=world, module_files=world.modules)
+    assert not world.merged
 
 
 def test_log_failure_after_merge_is_incomplete(world, capsys):
@@ -538,7 +650,7 @@ def test_crash_after_merge_call_is_incomplete(world, capsys):
         if list(args)[:3] == ["gh", "pr", "merge"]:
             raise OSError("connection reset")
         return original(args)
-    assert agent_merge.main(world.argv(), run=crash, module_files=world.modules) == 3
+    assert agent_merge.main(world.argv(), run=crash, module_files=world.modules, log_path=world.log) == 3
     assert "MERGE INCOMPLETE" in capsys.readouterr().err
 
 

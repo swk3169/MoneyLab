@@ -1,25 +1,29 @@
 """Agent merge gate (operating rules v3). The only way an agent merges a pull request.
 
-    python -m moneylab.ops.agent_merge --pr <N> --head <40-hex SHA> --codex-output <file> [--dry-run]
+    python -I -m moneylab.ops.agent_merge --pr <N> --head <40-hex SHA> --codex-output <file> [--dry-run]
 
-Run from a clean checkout of origin/main. The gate merges only when every check holds; any failure
+Run from a clean checkout of origin/main, with -I (the current directory and PYTHON* variables do
+not reach the import path). The gate merges only when every check holds; any failure
 or anything it cannot decide stops without merging.
 
-  G1  this code runs from a clean checkout (no tracked or untracked changes) of the repository,
-      whose HEAD is origin/main; the gate modules are that checkout's src/moneylab/ops files.
-      That origin/main commit is the base every later check uses.
+  G1  this code runs from a clean checkout (no tracked or untracked changes) whose origin is the
+      GitHub repository (https or ssh form only) and whose HEAD is refs/remotes/origin/main, which
+      equals GitHub's main; the gate modules are that checkout's src/moneylab/ops files. That
+      commit is the base every later check uses.
   G2  the PR is open, targets main, is not a draft, GitHub reports it mergeable, head = --head
   G3  the newest run of the `ci-tests` workflow (.github/workflows/ci-tests.yml) for that head,
-      triggered by this pull request, completed, and its `pytest` job succeeded
+      triggered by this pull request while it targeted main, completed; its `pytest` job and that
+      job's freeze-check step succeeded
   G4  the newest `CODEX-REVIEW v1` comment on the PR is exactly
       `CODEX-REVIEW v1 head=<head> sha256=<SHA-256 of --codex-output> verdict=APPROVE`;
-      the file names the head and its last non-empty line is `APPROVE`
+      the file has exactly one `Reviewed head: <head>` line and its last non-empty line is `APPROVE`
   G5  the merge of head into the base (git merge-tree) changes no rule/guard/CI/ops file, no
       raw/locked/.env path, no link or submodule, and no preregistration file the base has; a
       new preregistration (a regular file) is allowed: that merge is the freeze
-  -   right before merging, origin/main is fetched again and must still be the base
+  -   right before merging, main is fetched again and must still be the base, locally and on GitHub
 
-After a merge the gate appends one JSON line to the ops log and comments `AGENT-MERGE v1` on the
+After a merge the gate appends one JSON line to the ops log (C:/MoneyLab-state/ops_log.jsonl;
+the command line cannot change it) and comments `AGENT-MERGE v1` on the
 PR. Exit codes: 0 merged (or dry run passed), 1 not merged (a check failed or could not be
 decided), 2 not merged (internal error before merging), 3 merge attempted but its outcome or the
 audit record is incomplete: check the PR by hand and do not run the gate again blindly.
@@ -27,7 +31,8 @@ audit record is incomplete: check the PR by hand and do not run the gate again b
 Limits: the gate checks that the stored Codex output and the PR comment agree; it cannot tell
 whether the stored output was really produced by an independent Codex session. Between the last
 base check and GitHub's merge there is a short window that only `--match-head-commit` and branch
-protection cover. GitHub and git are reached through the `gh` and `git` command-line tools.
+protection cover. GitHub and git are reached through the `gh` and `git` command-line tools,
+started by absolute path from PATH, never from the current directory.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from moneylab.ops import freeze_check, policy
-from moneylab.ops.freeze_check import REGULAR_MODES, parse_raw, path_in_tree
+from moneylab.ops.freeze_check import REGULAR_MODES, parse_raw, path_in_tree, trusted_executable
 from moneylab.ops.policy import PREREG, RAW, RULES, classify
 
 REPO = "swk3169/MoneyLab"
@@ -56,6 +61,10 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_PREFIX = "CODEX-REVIEW"
 REVIEW_RE = re.compile(r"CODEX-REVIEW v1 head=([0-9a-f]{40}) sha256=([0-9a-f]{64}) verdict=([A-Z_]+)")
 GATE_MODULES = ("agent_merge.py", "policy.py", "freeze_check.py")
+MAIN_REF = "refs/remotes/origin/main"
+FREEZE_STEP_PREFIX = "Freeze check"
+ORIGIN_FORMS = ("https://github.com/{r}", "git@github.com:{r}", "ssh://git@github.com/{r}")
+REVIEWED_HEAD_RE = re.compile(r"reviewed head:\s*([0-9a-f]{40})", re.IGNORECASE)
 
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
@@ -69,14 +78,29 @@ class MergeIncomplete(Exception):
 
 
 def default_run(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(args), capture_output=True, text=True, encoding="utf-8",
+    cmd = list(args)
+    if cmd and cmd[0] in ("git", "gh"):
+        cmd[0] = trusted_executable(cmd[0])
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=300)
 
 
 def codex_verdict(text: str) -> str:
-    """The last non-empty line of a Codex output, without Markdown emphasis."""
+    """The last non-empty line of a Codex output, as written (only surrounding blanks removed)."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return lines[-1].strip("*` ") if lines else ""
+    return lines[-1] if lines else ""
+
+
+def reviewed_heads(text: str) -> list[str]:
+    """Every `Reviewed head:` line of a Codex output (Markdown `*` and backticks ignored); the value
+    is the SHA when the line is exactly `Reviewed head: <40-hex>`, else the raw line."""
+    out = []
+    for ln in text.splitlines():
+        plain = ln.replace("*", "").replace("`", "").strip()
+        if plain.lower().startswith("reviewed head"):
+            m = REVIEWED_HEAD_RE.fullmatch(plain)
+            out.append(m.group(1) if m else plain)
+    return out
 
 
 @dataclass
@@ -112,14 +136,24 @@ class Gate:
             raise GateError(f"{what}: output is not JSON") from exc
 
     # ------------------------------------------------------------------ checks
+    def _main_sha(self, what: str) -> str:
+        """Fetch main into its full remote-tracking ref; that ref must equal GitHub's main."""
+        self._git("fetch", "--quiet", "origin", f"+refs/heads/main:{MAIN_REF}")
+        local = self._git("rev-parse", "--verify", "--end-of-options", MAIN_REF + "^{commit}")
+        data = self._json(["gh", "api", f"repos/{self.repo}/git/ref/heads/main"], f"{what} GitHub main")
+        remote = str(((data if isinstance(data, dict) else {}).get("object") or {}).get("sha") or "")
+        if not SHA_RE.fullmatch(local) or local != remote:
+            raise GateError(f"{what}: local {MAIN_REF} {local[:12]} is not GitHub's main {remote[:12] or '?'}")
+        return local
+
     def g1_clean_main(self, module_files: Sequence[Path]) -> None:
         url = self._git("remote", "get-url", "origin").removesuffix(".git").rstrip("/")
-        if not url.lower().endswith("/" + self.repo.lower()) and not url.lower().endswith(":" + self.repo.lower()):
-            raise GateError(f"G1: origin is {url}, not {self.repo}")
-        self._git("fetch", "--quiet", "origin", "main")
+        if url.lower() not in {f.format(r=self.repo).lower() for f in ORIGIN_FORMS}:
+            raise GateError(f"G1: origin is {url}, not the GitHub repository {self.repo}")
+        main = self._main_sha("G1")
         if self._git("status", "--porcelain", "--untracked-files=all"):
             raise GateError("G1: the gate checkout has uncommitted or untracked files")
-        head, main = self._git("rev-parse", "HEAD"), self._git("rev-parse", "origin/main")
+        head = self._git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
         if head != main:
             raise GateError(f"G1: checkout HEAD {head[:12]} is not origin/main {main[:12]}")
         top = Path(self._git("rev-parse", "--show-toplevel")).resolve()
@@ -151,30 +185,39 @@ class Gate:
     def g3_required_check(self) -> int:
         data = self._json(["gh", "api", f"repos/{self.repo}/actions/runs?head_sha={self.head}"
                            "&event=pull_request&per_page=100"], "G3 workflow runs")
-        runs = data.get("workflow_runs") if isinstance(data, dict) else None
-        if not isinstance(runs, list):
+        if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
             raise GateError("G3: unexpected workflow-runs output")
+        runs = data["workflow_runs"]
+        if not isinstance(data.get("total_count"), int) or data["total_count"] > len(runs):
+            raise GateError("G3: more workflow runs than one page; cannot see them all")
         mine = [r for r in runs if isinstance(r, dict) and r.get("path") == WORKFLOW_PATH
                 and r.get("head_sha") == self.head and r.get("event") == "pull_request"
                 and str((r.get("repository") or {}).get("full_name", "")).lower() == self.repo.lower()
-                and any(isinstance(p, dict) and p.get("number") == self.pr for p in r.get("pull_requests") or [])]
+                and any(isinstance(p, dict) and p.get("number") == self.pr
+                        and (p.get("base") or {}).get("ref") == "main" for p in r.get("pull_requests") or [])]
         if not mine:
-            raise GateError(f"G3: no {WORKFLOW_PATH} pull_request run for PR #{self.pr} on {self.head}")
+            raise GateError(f"G3: no {WORKFLOW_PATH} pull_request run for PR #{self.pr} into main on {self.head}")
         latest = max(mine, key=lambda r: (str(r.get("created_at") or ""), int(r.get("run_attempt") or 0),
                                           int(r.get("id") or 0)))
         if latest.get("status") != "completed":
             raise GateError(f"G3: the newest ci-tests run is {latest.get('status')}")
         jobs_data = self._json(["gh", "api", f"repos/{self.repo}/actions/runs/{latest.get('id')}/attempts/"
                                 f"{latest.get('run_attempt')}/jobs?per_page=100"], "G3 jobs")
-        jobs = jobs_data.get("jobs") if isinstance(jobs_data, dict) else None
-        if not isinstance(jobs, list):
+        if not isinstance(jobs_data, dict) or not isinstance(jobs_data.get("jobs"), list):
             raise GateError("G3: unexpected jobs output")
+        jobs = jobs_data["jobs"]
+        if not isinstance(jobs_data.get("total_count"), int) or jobs_data["total_count"] > len(jobs):
+            raise GateError("G3: more jobs than one page; cannot see them all")
         named = [j for j in jobs if isinstance(j, dict) and j.get("name") == REQUIRED_JOB]
         if len(named) != 1:
             raise GateError(f"G3: expected one `{REQUIRED_JOB}` job in run {latest.get('id')}, found {len(named)}")
         job = named[0]
         if job.get("head_sha") != self.head or job.get("status") != "completed" or job.get("conclusion") != "success":
             raise GateError(f"G3: `{REQUIRED_JOB}` job is {job.get('status')}/{job.get('conclusion')}")
+        steps = [st for st in job.get("steps") or [] if isinstance(st, dict)
+                 and str(st.get("name") or "").startswith(FREEZE_STEP_PREFIX)]
+        if len(steps) != 1 or steps[0].get("status") != "completed" or steps[0].get("conclusion") != "success":
+            raise GateError(f"G3: the `{REQUIRED_JOB}` job has no single successful `{FREEZE_STEP_PREFIX}` step")
         self.passed.append("G3")
         return int(latest.get("id") or 0)
 
@@ -185,8 +228,10 @@ class Gate:
             raise GateError(f"G4: cannot read the Codex output {self.codex_output}") from exc
         digest = hashlib.sha256(raw).hexdigest()
         text = raw.decode("utf-8", errors="replace")
-        if not re.search(rf"(?<![0-9a-f]){self.head}(?![0-9a-f])", text):
-            raise GateError("G4: the Codex output does not name the PR head SHA")
+        heads = reviewed_heads(text)
+        if heads != [self.head]:
+            raise GateError(f"G4: the Codex output must have exactly one `Reviewed head: {self.head}` line "
+                            f"(found {len(heads)}: {', '.join(h[:16] for h in heads) or 'none'})")
         verdict = codex_verdict(text)
         if verdict != APPROVAL:
             raise GateError(f"G4: the Codex output's last line is {verdict[:60]!r}, not {APPROVAL}")
@@ -238,6 +283,8 @@ class Gate:
             cls = classify(ch.path)
             if ch.status != "D" and ch.new_mode not in REGULAR_MODES:
                 problems.append(f"{ch.path} is a link or submodule (mode {ch.new_mode})")
+            elif ch.status != "A" and ch.old_mode not in REGULAR_MODES:
+                problems.append(f"{ch.path} changes or removes a link or submodule (mode {ch.old_mode})")
             elif cls == RULES:
                 problems.append(f"{ch.path} is a rule/guard/CI/ops file (the user merges it)")
             elif cls == RAW:
@@ -255,8 +302,7 @@ class Gate:
         return [f"{c.status} {c.path}" for c in changes]
 
     def recheck_base(self) -> None:
-        self._git("fetch", "--quiet", "origin", "main")
-        now = self._git("rev-parse", "origin/main")
+        now = self._main_sha("base recheck")
         if now != self.base:
             raise GateError(f"main moved from {self.base[:12]} to {now[:12]} during the checks; run the gate again")
 
@@ -276,6 +322,8 @@ class Gate:
                 raise GateError(f"gh pr merge failed ({r.returncode}): {r.stderr.strip()[:300]}")
             raise MergeIncomplete("merge call succeeded but GitHub does not report the PR as merged")
         merge_sha = str((data.get("mergeCommit") or {}).get("oid") or "")
+        if not SHA_RE.fullmatch(merge_sha):
+            raise MergeIncomplete("GitHub reports the PR as merged but gives no merge commit SHA; nothing logged")
         prereg_added = [f[2:] for f in files if f.startswith("A ") and classify(f[2:]) == PREREG]
         record = {"event": "AGENT-MERGE v1", "time_utc": datetime.now(UTC).isoformat(timespec="seconds"),
                   "pr": self.pr, "head": self.head, "base": self.base, "merge_commit": merge_sha,
@@ -308,20 +356,20 @@ def _module_files() -> list[Path]:
 
 
 def main(argv: Sequence[str] | None = None, run: Run = default_run,
-         module_files: Sequence[Path] | None = None) -> int:
+         module_files: Sequence[Path] | None = None, log_path: Path = DEFAULT_LOG) -> int:
+    """Command line entry. `log_path` is for tests only; the command line has no option for it."""
     parser = argparse.ArgumentParser(prog="python -m moneylab.ops.agent_merge")
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--head", required=True)
     parser.add_argument("--codex-output", type=Path, required=True)
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("--log", type=Path, default=DEFAULT_LOG)
     parser.add_argument("--dry-run", action="store_true", help="run every check, do not merge")
     args = parser.parse_args(argv)
     if not SHA_RE.fullmatch(args.head):
         print("agent_merge: --head must be a full 40-character lower-case SHA", file=sys.stderr)
         return 1
-    gate = Gate(args.pr, args.head, args.codex_output, args.root, run, args.repo, args.log)
+    gate = Gate(args.pr, args.head, args.codex_output, args.root, run, args.repo, log_path)
     try:
         ci_run, digest, files = gate.evaluate(module_files if module_files is not None else _module_files())
         if args.dry_run:

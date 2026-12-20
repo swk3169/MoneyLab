@@ -18,6 +18,7 @@ ORDINARY = "ordinary"
 # Files that define how agents work, what the guard allows and what CI requires. A PR that
 # touches any of them is merged by the user, never by the gate.
 RULE_FILES = frozenset({
+    "src/moneylab/__init__.py",  # runs before the gate modules when the gate starts (-m moneylab.ops...)
     "claude.md",
     "agents.md",
     "docs/agent_workflow.md",
@@ -31,6 +32,9 @@ RULE_FILES = frozenset({
 })
 RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
 RULE_PATTERN = re.compile(r"requirements[^/]*\.txt")  # every pinned requirements file at the root
+# Files Windows or Python can run from a checkout without being asked by name (a git.exe or .pth
+# planted in a working copy). Wherever they are, the user merges them.
+EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd", ".dll", ".pth")
 
 RAW_DIRS = ("data/raw",)
 PREREG_PATTERN = re.compile(
@@ -56,10 +60,10 @@ def _is_env(name: str) -> bool:
 def classify(path: str) -> str:
     """RULES, RAW, PREREG or ORDINARY for one repository path."""
     p = normalize(path)
-    name = p.rsplit("/", 1)[-1]
-    if _in_dir(p, RAW_DIRS) or "locked" in p.split("/") or _is_env(name):
+    parts = p.split("/")
+    if _in_dir(p, RAW_DIRS) or "locked" in parts or any(_is_env(part) for part in parts):
         return RAW
-    if p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p):
+    if p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p) or p.endswith(EXEC_SUFFIXES):
         return RULES
     if PREREG_PATTERN.fullmatch(p):
         return PREREG

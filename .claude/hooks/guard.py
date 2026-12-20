@@ -373,7 +373,7 @@ DENY_RULES: list[tuple[str, str]] = [
     # trading, keys, secrets (the project is read-only; see CLAUDE.md absolute rules)
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
                 r"|\bprivate_key\b|\bseed[_ ]?phrase\b|\bmnemonic\b"),
-    ("env", r"(^|[\s/=<>])\.env(?!\.example)\b"),
+    ("env", r"(^|[\s/=<>])\.env(?!\.example\b)"),  # .env, .env.local, .envrc, ... but not .env.example
     # remote code and obfuscation
     ("exec", r"\b(invoke-expression|iex)\b|\s-enc(odedcommand)?\s"
              r"|\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|pwsh|powershell|python|py)\b"),
@@ -381,7 +381,10 @@ DENY_RULES: list[tuple[str, str]] = [
     # operating rules v3: only the merge gate merges
     ("merge-direct", r"\bgh\b[^;&|\n]*\bpr\s+merge\b|\bgh\s+api\b[^;&|\n]*/pulls/[^/\s]+/merge\b"
                      r"|\bgh\s+api\b[^;&|\n]*/merges\b"
-                     r"|\bgh\s+api\b[^;&|\n]*\b(mergepullrequest|enablepullrequestautomerge|mergebranch)\b"),
+                     r"|\bgh\s+api\b[^;&|\n]*\b(mergepullrequest|enablepullrequestautomerge|mergebranch)\b"
+                     # the same endpoints and mutations through any HTTP client
+                     r"|\b(curl|wget|http|https|invoke-webrequest|invoke-restmethod|iwr|irm)\b[^;&|\n]*"
+                     r"(/pulls/[^/\s]+/merge\b|/merges\b|\bmergepullrequest\b|\benablepullrequestautomerge\b|\bmergebranch\b)"),
 ]
 
 # Inline code (python -c, python - <<EOF) is opaque to path matching. Read-only analysis passes;
@@ -408,6 +411,10 @@ ASK_RULES: list[tuple[str, str]] = [
                     r"|\bgit\s+checkout\s+[^;&|]*\s--(\s|$)|\bgit\s+worktree\s+(remove|move|prune)\b"
                     r"|\bgit\s+branch\s+([^;&|]*\s)?(-f|--force)\b|\bgit\s+(update-ref|symbolic-ref)\b"),
     ("git-config", r"\bgit\s+(config|remote\s+(add|set-url|remove|rm))\b"),
+    # read-looking git commands that write: an output file, or a fetch into a named local ref
+    # staging beyond literal paths: ./ ../ x/.. pathspec magic (:/ :!x) or globs
+    ("git-add-broad", r"\bgit\s+add\b[^;&|\n]*\s['\"]?(:|\.\.?[/\\]*['\"]?(\s|$)|\S*[*?\[]|\S*\.\.([/\\]|['\"]?(\s|$)))"),
+    ("git-write",r"\bgit\b[^;&|\n]*\s--output(=|\s)|\bgit\s+fetch\b[^;&|\n]*\s\+?[^\s:]*:(?![/\\])\S"),  # a URL (scheme:/...) is not a refspec
     ("github", r"\bgh\s+(?!(--version|auth\s+status|pr\s+(view|list|status|diff|checks)|run\s+(view|list))\b)"),
     ("deps", r"\b(pip|pip3|uv)\s+(install|uninstall)\b|-m\s+pip\s+(install|uninstall)\b"),
     ("schedule", r"\b(schtasks|register-scheduledtask|crontab)\b"),
@@ -423,8 +430,13 @@ def _routine_segment(words: list[str]) -> str | None:
     """'gh-pr' or 'git' for one allowed v3 routine step (words are unquoted), else None."""
     if words[:1] == ["cd"] and len(words) == 2:
         return "cd"
-    if words[:2] == ["git", "add"] and len(words) > 2 and all(not w.startswith("-") or w == "--" for w in words[2:]):
-        return "git"
+    if words[:2] == ["git", "add"] and len(words) > 2:
+        paths = [w for w in words[2:] if w != "--"]
+        # literal paths only: no options, no pathspec magic (:/ :!), no whole-tree spellings (. ./ ..)
+        if paths and all(not w.startswith(("-", ":")) and w.rstrip("/\\") not in ("", ".", "..")
+                         and ".." not in w.replace("\\", "/").split("/") for w in paths):
+            return "git"
+        return None
     if words[:2] == ["git", "commit"]:
         # closed grammar: only -q/--quiet and a message (-m/-F/--message/--file); anything else
         # (-a, -n, --amend, combined short options, pathspecs) is not a routine commit
@@ -447,14 +459,24 @@ def _routine_segment(words: list[str]) -> str | None:
             return "git"
         return None
     if words[:2] == ["gh", "pr"] and len(words) > 2 and words[2] in ("create", "edit", "comment", "ready"):
+        # not routine: another repository, retargeting an existing PR, replacing or deleting a
+        # comment (review evidence). `gh pr create --base main` stays routine.
+        rest = words[3:]
+        if any(w in _GH_PR_NOT_ROUTINE or w.startswith("--repo=") for w in rest):
+            return None
+        if words[2] == "edit" and any(w in ("--base", "-B") or w.startswith("--base=") for w in rest):
+            return None
         return "gh-pr"
     return None
+
+
+_GH_PR_NOT_ROUTINE = {"--edit-last", "--delete-last", "--yes", "--repo", "-R"}
 
 
 def _routine_chain(text: str) -> list[str] | None:
     """Kinds of the steps in text, a plain `a && b && c` chain of v3 routine steps; None otherwise."""
     bare = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "", text)
-    if re.search(r"[;|<>`$\n\r\\()]", bare):
+    if re.search(r"[;|<>`$\n\r\\(){}*?\[\]~]", bare):  # no operators, expansion or globbing outside quotes
         return None
     # `&&` is the only operator, and only as a separate word (`a&&b` is one shell operator too, but
     # shlex would keep it inside a word); a quoted "&&" must not be mistaken for the operator
