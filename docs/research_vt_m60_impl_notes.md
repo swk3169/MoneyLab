@@ -1,8 +1,8 @@
 # VT-M60-01 구현 해석 노트
 
 - 대상 사전등록: `docs/research_vt_m60_preregistration.md` (FROZEN 2026-12-19, SHA-256 `a22b9e01206e60c243b1e7ed937fd20b79a3ee9a5fbecd0bd8603529b1240249`). 이 노트는 사전등록을 바꾸지 않는다.
-- 결정: 사용자, 2026-12-20, PR #73 Codex 리뷰 1(CHANGES_REQUESTED) 대응 지시, 리뷰 2(CHANGES_REQUESTED) 대응 지시(8개 결정), 리뷰 3(CHANGES_REQUESTED) 대응 지시(5개 결정), 리뷰 4(CHANGES_REQUESTED) 대응 지시.
-- 항목 번호는 각 Codex 리뷰의 번호를 그대로 쓴다. 리뷰 1: BLOCKER-01, MAJOR-01~06, MINOR-01 체결 결측, MINOR-02 비중 분포, MINOR-03 B5 반올림, MINOR-04 시험 범위. 리뷰 2: MAJOR-07~09, MINOR-05~06, NOTE-01~02. 리뷰 3: MAJOR-10~11, MINOR-07, NOTE-03. 리뷰 4: MAJOR-12~13, MINOR-08.
+- 결정: 사용자, 2026-12-20, PR #73 Codex 리뷰 1(CHANGES_REQUESTED) 대응 지시, 리뷰 2(CHANGES_REQUESTED) 대응 지시(8개 결정), 리뷰 3(CHANGES_REQUESTED) 대응 지시(5개 결정), 리뷰 4(CHANGES_REQUESTED) 대응 지시, 리뷰 5(CHANGES_REQUESTED, MINOR만) 대응 지시.
+- 항목 번호는 각 Codex 리뷰의 번호를 그대로 쓴다. 리뷰 1: BLOCKER-01, MAJOR-01~06, MINOR-01 체결 결측, MINOR-02 비중 분포, MINOR-03 B5 반올림, MINOR-04 시험 범위. 리뷰 2: MAJOR-07~09, MINOR-05~06, NOTE-01~02. 리뷰 3: MAJOR-10~11, MINOR-07, NOTE-03. 리뷰 4: MAJOR-12~13, MINOR-08. 리뷰 5: MINOR-09.
 - 원칙: 판정 기준(P1~P4, 판정 셀, 수수료, σ\*, 10%p 기준)은 그대로다. 사전등록 문구가 모호하거나 서로 부딪치는 곳은 "미래 정보 사용 금지" 취지에 맞춰 읽는다.
 - 구현: `src/moneylab/backtest/vt_m60.py` (`INTERPRETATION_NOTES`), 실행 스크립트 `tools/vt_m60_dev_sample.py`.
 
@@ -48,7 +48,7 @@ v0.6 초안 6.3절: "체결 1시간봉이 없으면 다음 1시간봉 종가에 
 | 항목 | 처리 |
 | --- | --- |
 | MAJOR-03 가상 청산 거절 | 마지막 매도가 최소 주문 미만 등으로 거절되면 `VtRun.terminal`을 `UNLIQUIDATED`로 표시한다. 보유 수량, 평가액, 사유, 청산 비용 미부과 사실을 셀 결과와 `terminal_unliquidated` 목록에 남긴다. 조용히 평가액만 쓰지 않는다. f\* 재실행도 같다(리뷰 2 MAJOR-08 참조) |
-| MAJOR-04 손익분기 수수료 f\* (리뷰 4 MAJOR-12 포함) | 0~2000 bp를 50 bp 격자로 다시 돌려 부호 변화와 단조성을 본다. 첫 하향 교차 구간을 24회 이분법으로 좁힌 뒤 경계 양쪽의 부호(net(lo) > 0 ≥ net(hi))와 점프 크기(≤ 1e-4)를 확인한다. 분류: `root`(검증된 근), `jump`(리뷰 2 MAJOR-09), `non_monotone`(격자 전체와 첫 교차를 보고), `above_2000_bp`, `net_nonpositive_at_zero_fee`, `unavailable_unliquidated_rerun`(리뷰 2 MAJOR-08), `unavailable_exit_bar_missing`(리뷰 4 MAJOR-12: 어느 재실행이든 `EXIT_BAR_MISSING`이면 격자를 해석하기 전에 f\*를 계산 불가로 둔다. 마지막 E0 봉이 없으면 모든 수수료에서 유효한 청산 평가가 없으므로 `above_2000_bp`·`net_nonpositive_at_zero_fee` 같은 분류도 붙이지 않는다) |
+| MAJOR-04 손익분기 수수료 f\* (리뷰 4 MAJOR-12 포함) | 0~2000 bp를 50 bp 격자로 다시 돌려 부호 변화와 단조성을 본다. 첫 하향 교차 구간을 24회 이분법으로 좁힌 뒤 경계 양쪽의 부호(net(lo) > 0 ≥ net(hi))와 점프 크기(≤ 1e-4)를 확인한다. 분류: `root`(검증된 근), `jump`(리뷰 2 MAJOR-09), `non_monotone`(격자 전체와 첫 교차를 보고), `above_2000_bp`, `net_nonpositive_at_zero_fee`, `unavailable_unliquidated_rerun`(리뷰 2 MAJOR-08), `unavailable_exit_bar_missing`(리뷰 4 MAJOR-12: 어느 재실행이든 `EXIT_BAR_MISSING`이면 격자를 해석하기 전에 f\*를 계산 불가로 둔다. 마지막 E0 봉이 없으면 모든 수수료에서 유효한 청산 평가가 없으므로 `above_2000_bp`·`net_nonpositive_at_zero_fee` 같은 분류도 붙이지 않는다. 리뷰 5 MINOR-09: 이때는 교차 수, 단조성, 교차 구간을 아예 계산하지 않고(`null`) 원래 격자 값과 실패 기록만 남기며, 어느 재실행도 교차를 정한다고 표시하지 않는다. 결과 파일의 `liquidation_rule` 문구에도 이 예외를 적는다) |
 | MAJOR-05 장중 낙폭 | 측정 시각 사이의 보유량을 장부 체결 시각으로 다시 만든다. 각 1시간봉에는 그 봉 시작 시각까지 체결된 거래 뒤의 보유량을 쓴다 |
 | MAJOR-06 품질 검사 | ECON-SCREEN-V06-03 Q1~Q7의 고정 임계값을 그대로 쓰고 warmup만 60일(M60 lookback, VT-M60 첫 신호일)로 둔다(`quality_spec()`). 실행 스크립트는 품질 검사의 첫 신호일이 VT-M60 첫 신호일과 같은지 assert한다. v0.6 G 시작 규칙(첫 신호일 + 2일)에 따라 Q4 겹침 판단은 첫 신호일 + 2일부터다 |
 | MINOR-02 비중 분포 | 일별 비중의 분위수(p00, p10, p25, p50, p75, p90, p100)와 0, (0, 0.1], …, (0.9, 1.0] 히스토그램을 보고한다 |

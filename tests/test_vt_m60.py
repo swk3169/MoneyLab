@@ -682,3 +682,17 @@ def test_exit_plan_is_recorded_before_the_fill_bar_is_looked_up():
     assert res.terminal["exit_plan"] == {"decision_price": "50000000", "quantity": str(held)}
     dust = _exit_case(49_000_000, 51_000_000)  # refused at the decision: the plan records the refusal
     assert dust.terminal["exit_plan"]["refused"] == "below_min_order"
+
+
+# --- review 5 regressions (PR #73: MINOR-09, NOTE on the saved rule text) -------------------------------------
+
+def test_missing_bar_f_star_computes_no_crossing_diagnostics():
+    """MINOR-09: a missing-bar curve that crosses zero returns before crossings, monotonicity or a bracket are
+    read from the invalid marked nets; the raw grid and the failure records stay, none determines a crossing."""
+    f = vt.break_even_fee_curve(lambda fee: _bar_missing(1.0 - float(fee) / 275))
+    assert f["value"] is None and f["classification"] == "unavailable_exit_bar_missing"
+    assert f["downward_crossings"] is None and f["upward_crossings"] is None and f["monotone_on_grid"] is None
+    assert "bracket_bps" not in f and f["crossing_diagnostics"].startswith("not computed")
+    assert len(f["grid"]) == 41 and len(f["unliquidated_reruns"]) == 41
+    assert not any(r["determines_crossing"] for r in f["unliquidated_reruns"])
+    assert "EXIT_BAR_MISSING" in f["liquidation_rule"] and f["liquidation_rule"] == vt.FSTAR_LIQUIDATION_RULE

@@ -818,7 +818,9 @@ FSTAR_GRID_CAVEAT = ("the 50 bp grid can miss a down-and-up crossing pair betwee
                      "monotone_on_grid, the crossing counts and above_2000_bp hold on the grid only")
 FSTAR_LIQUIDATION_RULE = ("only the re-runs that determine the crossing (the two grid points bracketing the first "
                           "downward crossing, bisection and residual) must end LIQUIDATED; other re-runs that do "
-                          "not are recorded and do not void f* (user decision on review 3)")
+                          "not are recorded and do not void f* (user decision on review 3). Exception: any re-run "
+                          "ending EXIT_BAR_MISSING (final E0 fill bar missing) makes f* unavailable, checked before "
+                          "the grid is read and without crossing diagnostics (user decision on review 4)")
 
 
 @dataclass(frozen=True)
@@ -870,6 +872,19 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
     missing_bar = [(f, e) for f, e in zip(grid, evals)
                    if e.terminal is not None and e.terminal.get("status") == TERMINAL_EXIT_BAR_MISSING]
     curve = [{"fee_bps": float(f), "net": e.net, "liquidated": e.terminal is None} for f, e in zip(grid, evals)]
+    if missing_bar:
+        # Returned before any crossing, monotonicity or bracket is computed from the invalid marked nets (review 5
+        # MINOR-09): the raw evaluations and failure records stay for audit, no re-run determines a crossing.
+        rmb = "exit_bar_missing_in_rerun"
+        failed = [record(f, "grid", e, False) for f, e in zip(grid, evals) if e.terminal is not None]
+        return value(None, rmb, value_bps=None, classification="unavailable_exit_bar_missing",
+                     classification_reason=rmb, verified_root=False, failed_stage="grid",
+                     exit_bar_missing_fees_bps=[float(f) for f, _ in missing_bar], net_at_zero_fee=nets[0],
+                     grid=curve, grid_step_bps=float(FSTAR_GRID_STEP_BPS), downward_crossings=None,
+                     upward_crossings=None, monotone_on_grid=None,
+                     crossing_diagnostics="not computed: no valid terminal valuation (EXIT_BAR_MISSING)",
+                     grid_caveat=FSTAR_GRID_CAVEAT, liquidation_rule=FSTAR_LIQUIDATION_RULE,
+                     unliquidated_reruns=failed, unliquidated_fees_bps=[r["fee_bps"] for r in failed])
     down = [i for i in range(1, len(nets)) if nets[i - 1] > 0 >= nets[i]]
     up = [i for i in range(1, len(nets)) if nets[i - 1] <= 0 < nets[i]]
     monotone = all(nets[i] <= nets[i - 1] + FSTAR_MONOTONE_TOL for i in range(1, len(nets)))
@@ -892,11 +907,6 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
         return value(None, reason, value_bps=None, classification="unavailable_unliquidated_rerun",
                      classification_reason=reason, verified_root=False, failed_stage=stage, **extra, **common())
 
-    if missing_bar:
-        rmb = "exit_bar_missing_in_rerun"
-        return value(None, rmb, value_bps=None, classification="unavailable_exit_bar_missing",
-                     classification_reason=rmb, verified_root=False, failed_stage="grid",
-                     exit_bar_missing_fees_bps=[float(f) for f, _ in missing_bar], **common())
     if nets[0] <= 0:
         r0 = "net_nonpositive_at_zero_fee"
         return value(None, r0, value_bps=None, classification=r0, classification_reason=r0, verified_root=False,
