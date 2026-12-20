@@ -2,7 +2,8 @@
 
 Paths are repository-relative with forward slashes. Matching is case-insensitive, because the
 working copies live on Windows (NTFS is case-insensitive) and a case change must not slip a
-protected path past the gate.
+protected path past the gate. A protected directory is protected as an entry of its own name too
+(`data/raw` as a file or link, not only `data/raw/...`).
 """
 
 from __future__ import annotations
@@ -25,14 +26,13 @@ RULE_FILES = frozenset({
     "tests/test_repo_hygiene.py",
     "tests/test_ops_agent_merge.py",
     "pyproject.toml",
-    "requirements.txt",
-    "requirements-dev.txt",
     ".gitignore",
     ".gitattributes",
 })
-RULE_PREFIXES = (".claude/", ".github/", "src/moneylab/ops/", "docs/tasks/")
+RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
+RULE_PATTERN = re.compile(r"requirements[^/]*\.txt")  # every pinned requirements file at the root
 
-RAW_PREFIXES = ("data/raw/",)
+RAW_DIRS = ("data/raw",)
 PREREG_PATTERN = re.compile(
     r"docs/research_[^/]*_preregistration[^/]*\.md|configs/(research|bt4)_[^/]*\.toml")
 
@@ -41,20 +41,25 @@ def normalize(path: str) -> str:
     p = path.replace("\\", "/").strip()
     while p.startswith("./"):
         p = p[2:]
-    return p.lower()
+    return p.rstrip("/").lower()
+
+
+def _in_dir(p: str, dirs: tuple[str, ...]) -> bool:
+    return any(p == d or p.startswith(d + "/") for d in dirs)
 
 
 def _is_env(name: str) -> bool:
-    return name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    """`.env` and every `.env*` name (`.env.local`, `.envrc`, ...) except `.env.example`."""
+    return name.startswith(".env") and name != ".env.example"
 
 
 def classify(path: str) -> str:
     """RULES, RAW, PREREG or ORDINARY for one repository path."""
     p = normalize(path)
     name = p.rsplit("/", 1)[-1]
-    if p.startswith(RAW_PREFIXES) or "/locked/" in "/" + p + "/" or _is_env(name):
+    if _in_dir(p, RAW_DIRS) or "locked" in p.split("/") or _is_env(name):
         return RAW
-    if p in RULE_FILES or p.startswith(RULE_PREFIXES):
+    if p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p):
         return RULES
     if PREREG_PATTERN.fullmatch(p):
         return PREREG

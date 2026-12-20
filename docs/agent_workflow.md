@@ -51,31 +51,46 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 일상 단계(guard pass). 다음 형태를 `&&`로만 이은 Bash 명령은 `git-commit`·`git-push`·`github` 승인 규칙을 건너뛴다.
 다른 deny와 보호 경로 검사는 그대로 적용된다.
 
-- `cd <dir>`, `git add <경로>…`(옵션 없음), `git commit …`(`-a`·`--all`·`--amend` 제외), `git push [-q] [-u] origin agent/<name>`
+- `cd <dir>`, `git add <경로>…`(옵션 없음), `git commit [-q|--quiet] [-m <msg>|-F <file>|--message=…|--file=…]…`
+  (닫힌 문법: 그 밖의 옵션·결합 옵션·pathspec이 있으면 일상 단계가 아니다), `git push [-q] [-u] origin agent/<name>`
   (refspec·여러 branch 없음), `gh pr create|edit|comment|ready …`(bare `gh`만)
-- 따옴표 밖에 `;`·파이프·redirect·`$`·백틱·백슬래시·괄호·단독 `&`·줄바꿈이 있으면 일상 단계가 아니다. 즉 heredoc이나
+- `&&`는 앞뒤가 공백인 독립 토큰만 연산자로 본다. `a&&b`처럼 붙은 `&&`, 따옴표 안의 `&&`, 그 밖의 `&`가 있으면 일상
+  단계가 아니다.
+- 따옴표 밖에 `;`·파이프·redirect·`$`·백틱·백슬래시·괄호·줄바꿈이 있으면 일상 단계가 아니다. 즉 heredoc이나
   명령 치환이 든 commit은 계속 `git-commit` ask다. 예외는 마지막 단계가 `gh pr …`이고 그 인용 heredoc 본문 하나만 붙은
   경우다(아래 "GitHub CLI"의 게시 본문 분리 조건을 그대로 쓴다).
 - PowerShell 도구 호출과 `gh.exe`·절대 경로 gh 표기는 일상 단계로 보지 않는다.
 
 merge 게이트(`python -m moneylab.ops.agent_merge --pr <N> --head <40자 SHA> --codex-output <파일>`):
 
-1. G1: origin/main과 같은 깨끗한 checkout에서 실행한다(추적 파일 변경 없음, HEAD = origin/main, 게이트 코드가 그 checkout 안).
+1. G1: 저장소(`origin`이 `swk3169/MoneyLab`)의 깨끗한 checkout에서 실행한다(추적 변경·미추적 파일 없음,
+   HEAD = origin/main). 실행 중인 게이트 모듈 3개(`agent_merge.py`, `policy.py`, `freeze_check.py`)가 그 checkout의
+   `src/moneylab/ops/` 파일이어야 한다. 이때의 origin/main commit이 이후 검사의 base다.
 2. G2: PR이 OPEN, main 대상, draft 아님, `mergeable == MERGEABLE`, head SHA가 `--head`와 같다.
-3. G3: 그 head의 필수 check `pytest` 중 가장 최근 것이 `completed`/`success`다.
-4. G4: `--codex-output` 파일이 head SHA를 담고, 마지막 판정 줄이 `APPROVE` 또는 `APPROVE_FOR_USER_REVIEW`다. PR의 가장 최근
-   `CODEX-REVIEW v1 head=<SHA> sha256=<파일 SHA-256> verdict=<판정>` 댓글이 같은 head·해시·승인 판정이어야 한다.
-5. G5: PR(merge-base 기준 diff)이 규칙 파일(`.claude/`, `.github/`, `CLAUDE.md`, `AGENTS.md`, `docs/agent_workflow.md`,
-   `docs/tasks/`, `src/moneylab/ops/`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, `requirements*.txt`,
-   `.gitignore`, `.gitattributes`), raw·locked·`.env*` 경로, origin/main에 이미 있는 사전등록을 건드리지 않는다. 새 사전등록
-   추가(상태 `A`, main에 없음)는 허용된다. 목록은 `src/moneylab/ops/policy.py`가 정한다.
-6. 모두 통과하면 `gh pr merge <N> --merge --match-head-commit <SHA>`로 merge하고, MERGED 상태와 merge commit을 확인한 뒤
-   `C:/MoneyLab-state/ops_log.jsonl`에 한 줄을 더하고 PR에 `AGENT-MERGE v1` 댓글을 단다. `--dry-run`은 검사만 한다.
-   하나라도 실패하면 merge하지 않고 이유를 출력한다(종료 코드 1, 내부 오류는 2).
+3. G3: 그 head에 대해 이 PR의 `pull_request` 이벤트로 실행된 `.github/workflows/ci-tests.yml` run 중 가장 최근 것
+   (생성 시각, 재시도 번호 순)이 완료되었고, 그 run의 `pytest` job이 정확히 하나이며 `success`다. 진행 중이면 실패다.
+4. G4: `--codex-output` 파일이 head SHA 40자를 독립 토큰으로 담고, 마지막 비어 있지 않은 줄이 정확히 `APPROVE`다
+   (Markdown 굵게 표시만 허용). PR 댓글 중 본문이 `CODEX-REVIEW`로 시작하는 것을 생성 시각 순으로 보아 가장 최근 것이 정확히
+   `CODEX-REVIEW v1 head=<SHA> sha256=<파일 SHA-256> verdict=APPROVE` 한 줄이어야 한다. 형식이 어긋난 최신 기록, 다른 head,
+   다른 해시, `APPROVE` 아닌 판정(`APPROVE_FOR_USER_REVIEW` 포함)은 실패다. 그래서 게이트로 merge할 PR의 Codex 리뷰는
+   마지막 줄을 `APPROVE` 또는 `CHANGES_REQUESTED`로 내도록 요청한다.
+5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
+   `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, guard·skills·hygiene·게이트 테스트,
+   `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`, `.gitattributes`), raw(`data/raw`)·`locked` 경로 성분·
+   `.env*`(`.env.example` 제외) 경로, 링크·submodule, base에 이미 있는 사전등록(대소문자 무시)을 건드리지 않는다. 보호
+   디렉터리는 그 이름의 항목 자체도 보호된다. 새 사전등록 추가(상태 `A`, 일반 파일, base에 없음)는 허용된다. 깨끗하게
+   합쳐지지 않으면 실패다. 목록은 `src/moneylab/ops/policy.py`가 정한다.
+6. 모두 통과하면 origin/main을 다시 받아 base와 같은지 확인하고, `gh pr merge <N> --merge --match-head-commit <SHA>`로
+   merge한 뒤 MERGED 상태와 merge commit을 확인하고 `C:/MoneyLab-state/ops_log.jsonl`에 한 줄을 더하고 PR에
+   `AGENT-MERGE v1` 댓글을 단다. `--dry-run`은 검사만 한다. 종료 코드: 0 merge(또는 dry run 통과), 1 merge 안 함(검사 실패·
+   판단 불가), 2 merge 안 함(merge 시도 전 내부 오류), 3 merge를 시도했으나 결과나 기록이 확인되지 않음(PR을 직접 확인하고
+   게이트를 그대로 다시 돌리지 않는다).
 
 동결: 새 사전등록을 추가한 PR을 게이트가 merge하면 그 파일은 동결된다(기록의 `freeze` 필드). 이후 guard는
-origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 막고, CI 필수 job `pytest`의 freeze check 단계
-(`python -m moneylab.ops.freeze_check --base <PR base SHA>`)는 base에 있던 사전등록의 수정·삭제·이름 변경을 실패로 만든다.
+origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 막고, CI 필수 job `pytest`의 freeze check 단계는 base에
+있던 사전등록의 수정·삭제·이름 변경(대소문자만 바꾼 추가 포함)과 링크·submodule인 새 사전등록을 실패로 만든다. 이 단계는
+PR의 코드가 아니라 base commit의 `src/moneylab/ops`를 임시 폴더에 꺼내 격리 실행(`python -I`, PR 설치 전)하므로 PR이
+자신을 판정하는 검사를 약하게 만들 수 없다. base에 검사 코드가 아직 없을 때(이를 도입하는 PR)만 PR의 사본을 쓴다.
 
 판정 실행: 사전등록이 정한 구간만 `--dry-run`으로 먼저 보이고 `--max-pages`를 지정해 수집한다. 판정은
 `C:/MoneyLab-state/<study>/`의 run-once 표식 아래 한 번만 실행하고, 산출물을 봉인(읽기 전용, SHA256SUMS)한 뒤 읽어
@@ -87,7 +102,12 @@ origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 �
 
 맞바꾼 것(trade-off): 사전등록 보장은 이제 사용자의 merge가 아니라 Codex 리뷰의 독립성과 기록(PR 댓글, ops log, CI)에
 기댄다. 게이트는 Codex 출력 파일과 PR 댓글의 일치만 확인하며, 위조된 Codex 리뷰(파일과 댓글을 함께 꾸민 경우)는 감지하지
-못한다. G1–G5는 merge 시점의 상태 검사이고, 검사와 merge 사이의 변경은 `--match-head-commit`과 필수 CI가 좁힐 뿐 없애지 않는다.
+못한다. G1–G5는 merge 시점의 상태 검사다. merge 직전 base 재확인과 `--match-head-commit`이 그 사이의 변경을 좁히지만,
+마지막 확인과 GitHub의 merge 사이의 짧은 구간은 서버 쪽 branch 보호만 덮는다.
+
+guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … pr merge`(전역 옵션 포함), REST `…/pulls/<번호>/merge`·
+`…/merges`, GraphQL `mergePullRequest`·`enablePullRequestAutoMerge`·`mergeBranch` 문자열을 막는다. 질의를 파일로 넘기는
+`gh api graphql -F query=@file`처럼 명령 텍스트에 mutation 이름이 없는 형태는 `github` ask로만 남는다.
 
 ## 4. Guard 규칙 목록
 
@@ -110,9 +130,11 @@ origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 �
 - `prereg-protected`: `docs/research_*_preregistration.md`, `configs/research_*.toml`, `configs/bt4_*.toml`은 그 worktree의
   origin/main에 있으면 deny(동결), origin/main에 없으면 pass다(작업 branch의 초안; 게이트 merge가 동결이다). git으로
   origin/main을 확인할 수 없으면(ref 없음, 저장소 아님, git 실패) 이전 규칙대로 작업 트리에 있으면 deny, 없으면 ask다.
-  `docs/research_*_preregistration_draft.md`는 ask다.
-- `run-state`: `C:/MoneyLab-state` 아래 파일(run-once 표식, ops log)에 대한 쓰기 도구 호출은 deny다. 읽기는 pass다. `*`는 경로 구분자를 넘지 않는다. `frozen`과 `protected-edit`로 이미
+  `docs/research_*_preregistration_draft.md`는 ask다. `*`는 경로 구분자를 넘지 않는다. `frozen`과 `protected-edit`로 이미
   판정되는 v04·v05 파일은 그 판정과 규칙명을 유지한다. `configs/backtest_costs.toml`은 대상이 아니다.
+  origin/main 확인은 `git ls-tree -r --name-only origin/main` 전체 목록을 대소문자 무시로 비교한다. 목록을 얻지 못하면
+  (명령 실패, 읽을 수 없는 객체, 빈 출력) "없음"이 아니라 "확인 불가"로 보고 이전 규칙을 적용한다.
+- `run-state`: `C:/MoneyLab-state` 아래 파일(run-once 표식, ops log)에 대한 쓰기 도구 호출은 deny다. 읽기는 pass다.
 - `protected-edit` 추가 대상: `tests/test_agent_guard.py`, `tests/test_skills.py`, `tests/test_repo_hygiene.py`,
   `docs/agent_workflow.md`.
 - 다른 worktree: 세션 루트 밖 경로는 `git worktree list`와 실제 경로 해석으로 같은 저장소의 worktree인지 판별한다. worktree면 그

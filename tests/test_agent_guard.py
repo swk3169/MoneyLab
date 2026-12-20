@@ -168,6 +168,12 @@ DENY_COMMANDS = [
     "gh pr merge 3", "gh pr merge 3 --merge --match-head-commit abc", "gh api -X PUT repos/o/r/pulls/3/merge",
     "echo x > C:/MoneyLab-state/vt_m60_judgment/RUN_STARTED.json", "rm C:/MoneyLab-state/vt_m60_judgment/RUN_STARTED.json",
     "Remove-Item C:\\MoneyLab-state\\x\\RUN_FINISHED.json",
+    # PR #76 review 1: main as a refspec destination, -n inside a short cluster, other merge spellings
+    "git push origin agent/x:main", "git push origin agent/x:refs/heads/main", "git push -u origin HEAD:main",
+    "git commit -nm x", "git commit -qn -m x", "gh -R o/r pr merge 3", "gh --repo o/r pr merge 3 --merge",
+    "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+    "gh api -X PUT repos/o/r/pulls/{number}/merge", "gh api repos/o/r/merges -f base=main -f head=agent/x",
 ]
 
 ASK_COMMANDS = [
@@ -176,10 +182,15 @@ ASK_COMMANDS = [
     "git checkout -- src/x.py", "git stash", "git config core.hooksPath x", "git remote add up https://x",
     "pip install numpy", "python -m pip install -e .",
     # operating rules v3: outside the routine chain the approval rules still apply
-    "git commit -am x", "git commit -a -m x", "git commit --all -m x", "git push origin agent/x:main",
+    "git commit -am x", "git commit -a -m x", "git commit --all -m x",
     "git push origin agent/x feature/y", "git commit -m x; git push origin agent/x", "git commit -m \"$(date)\"",
     "git commit -F - <<EOF\nx\nEOF", "gh issue create --title x", "gh release create v1",
     "gh pr create --title x | tee out.txt",
+    # PR #76 review 1: `&&` without spaces, a quoted "&&", options outside the closed commit grammar
+    "git commit -m x&&git push origin feature/y", "git commit -m x&&gh issue close 1",
+    "git commit -m '&&' gh issue close 1", "git commit -m 'a' '&&' git push origin feature/y",
+    "git commit -s -m x", "git commit -m x src/a.py", "git commit --no-edit",
+    "git commit -m x && find . -name y", "gh api graphql -f query='query { viewer { login } }'",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -1713,6 +1724,28 @@ def test_v3_prereg_without_origin_main_keeps_pre_v3_rule(tmp_path):
     assert (d.action, d.rule) == ("deny", "prereg-protected")
     d = guard.check_path("Write", str(repo / "docs" / "research_next_preregistration.md"), repo)
     assert (d.action, d.rule) == ("ask", "prereg-protected")
+
+
+def test_v3_prereg_case_variant_of_frozen_file_is_frozen(tmp_path):
+    repo = _v3_repo(tmp_path)
+    d = guard._on_origin_main("docs/research_old_preregistration.md",
+                              str(repo / "Docs" / "Research_Old_Preregistration.md"))
+    assert d is True
+
+
+def test_v3_prereg_listing_failure_is_cannot_tell(tmp_path, monkeypatch):
+    repo = _v3_repo(tmp_path)
+    real = subprocess.run
+
+    def failing_listing(args, *a, **k):
+        if "ls-tree" in args:
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: bad object")
+        return real(args, *a, **k)
+    monkeypatch.setattr(guard.subprocess, "run", failing_listing)
+    rel = "docs/research_new_preregistration.md"
+    assert guard._on_origin_main(rel, str(repo / "docs" / "research_new_preregistration.md")) is None
+    d = guard.check_path("Write", str(repo / "docs" / "research_new_preregistration.md"), repo)
+    assert (d.action, d.rule) == ("deny", "prereg-protected")  # pre-v3 rule: the file exists
 
 
 def test_v3_prereg_git_failure_keeps_pre_v3_rule(tmp_path, monkeypatch):

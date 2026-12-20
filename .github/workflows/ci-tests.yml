@@ -30,6 +30,28 @@ jobs:
         with:
           python-version: "3.14.8" # requirements.txt: "verified on Python 3.14.8"
 
+      # Operating rules v3: a preregistration already in the base commit is frozen. Adding a new one
+      # (a regular file) is allowed; changing, deleting or renaming a frozen one fails this required job.
+      # The validator comes from the base commit, not from the PR, and runs isolated (-I, nothing of
+      # the PR installed yet), so a PR cannot weaken the check that judges it. Only when the base has
+      # no validator yet (the PR that introduces it) does the PR's own copy run.
+      - name: Freeze check (preregistrations, validator from the base commit)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $t = Join-Path $env:RUNNER_TEMP 'freeze-validator'
+          New-Item -ItemType Directory -Force $t | Out-Null
+          $rev = $env:BASE_SHA
+          $has = git ls-tree --name-only $rev -- src/moneylab/ops/freeze_check.py
+          if (-not $has) { $rev = 'HEAD'; Write-Output "base has no freeze_check.py; using the PR's copy" }
+          git archive --format=tar -o (Join-Path $t 'ops.tar') $rev src/moneylab/ops
+          tar -xf (Join-Path $t 'ops.tar') -C $t
+          New-Item -ItemType File -Force (Join-Path $t 'src/moneylab/__init__.py') | Out-Null
+          python -I -c "import sys; sys.path.insert(0, sys.argv[1]); from moneylab.ops.freeze_check import main; sys.exit(main(['--base', sys.argv[2], '--head', 'HEAD']))" (Join-Path $t 'src') $env:BASE_SHA
+
       # The repo-root .venv matches CLAUDE.md, and .claude/settings.json runs the guard hook with
       # ${CLAUDE_PROJECT_DIR}/.venv/Scripts/python.exe. .venv/ is git-ignored.
       - name: Create .venv
@@ -41,14 +63,6 @@ jobs:
 
       - name: Install moneylab (editable, no deps)
         run: '& .\.venv\Scripts\python.exe -m pip install -e . --no-deps'
-
-      # Operating rules v3: a preregistration already in the base commit is frozen. Adding a new one is
-      # allowed; changing, deleting or renaming a frozen one fails this required job.
-      - name: Freeze check (preregistrations)
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: '& .\.venv\Scripts\python.exe -m moneylab.ops.freeze_check --base "$env:BASE_SHA" --head HEAD'
 
       - name: Lint (ruff)
         run: '& .\.venv\Scripts\python.exe -m ruff check --no-cache --select E4,E7,E9,F src tests'

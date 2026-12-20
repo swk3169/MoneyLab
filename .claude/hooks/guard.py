@@ -189,11 +189,16 @@ def _on_origin_main(rel: str, path: str) -> bool | None:
                              capture_output=True, timeout=5)
         if ref.returncode != 0:
             return None
-        r = subprocess.run(["git", "-C", root, "cat-file", "-e", "origin/main:" + git_rel],
+        # list the whole tree and compare without case: absence must be shown by a successful
+        # listing (an unreadable object is "cannot tell", not "absent"), and NTFS ignores case
+        r = subprocess.run(["git", "-C", root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", "origin/main"],
                            capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
-    return r.returncode == 0
+    if r.returncode != 0 or not r.stdout:
+        return None
+    names = {n.decode("utf-8", "replace").lower() for n in r.stdout.split(b"\0") if n}
+    return git_rel.lower() in names
 
 
 # -------------------------------------------------------------------------------------- commands
@@ -358,11 +363,12 @@ DENY_RULES: list[tuple[str, str]] = [
     ("power", r"\b(shutdown|restart-computer|stop-computer|bcdedit|diskpart)\b|\bformat\s+[a-z]:"),
     # git history and working-tree destruction
     ("git", r"\bgit\s+push\b.*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S)"),
-    ("git", r"\bgit\s+push\b.*\s(origin\s+)?(head:)?(main|master)\b"),
+    ("git", r"\bgit\s+push\b.*(\s(origin\s+)?(head:)?|:)(refs/heads/)?(main|master)\b"),
     ("git", r"\bgit\s+add\s+(.*\s)?(-a|--all|\.|\*)(\s|$)"),
     ("git", r"\bgit\s+(clean|filter-branch|filter-repo)\b|\bgit\s+reset\s+.*--hard\b|\bgit\s+reset\s+--hard\b"),
     ("git", r"\bgit\s+stash\s+(drop|clear)\b|\bgit\s+branch\s+.*--delete\s+--force\b|\bgit\s+update-ref\s+-d\b"),
-    ("git", r"\bgit\s+commit\b.*(--no-verify|\s-n\b|--no-gpg-sign)"),
+    ("git", r"\bgit\s+commit\b.*(--no-verify|\s-n\b|--no-gpg-sign)"
+            r"|\bgit\s+commit\b[^;&|\n]*\s-(?!-)[a-z]*n[a-z]*(\s|$)"),  # -n inside a short option cluster
     ("git", r"\bgit\s+commit\b.*\s--amend\b"),
     # trading, keys, secrets (the project is read-only; see CLAUDE.md absolute rules)
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
@@ -373,7 +379,9 @@ DENY_RULES: list[tuple[str, str]] = [
              r"|\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(sh|bash|pwsh|powershell|python|py)\b"),
     ("hooks", r"disableallhooks"),
     # operating rules v3: only the merge gate merges
-    ("merge-direct", r"\bgh\s+pr\s+merge\b|\bgh\s+api\b[^;&|]*/pulls/\d+/merge\b"),
+    ("merge-direct", r"\bgh\b[^;&|\n]*\bpr\s+merge\b|\bgh\s+api\b[^;&|\n]*/pulls/[^/\s]+/merge\b"
+                     r"|\bgh\s+api\b[^;&|\n]*/merges\b"
+                     r"|\bgh\s+api\b[^;&|\n]*\b(mergepullrequest|enablepullrequestautomerge|mergebranch)\b"),
 ]
 
 # Inline code (python -c, python - <<EOF) is opaque to path matching. Read-only analysis passes;
@@ -418,8 +426,19 @@ def _routine_segment(words: list[str]) -> str | None:
     if words[:2] == ["git", "add"] and len(words) > 2 and all(not w.startswith("-") or w == "--" for w in words[2:]):
         return "git"
     if words[:2] == ["git", "commit"]:
-        for w in words[2:]:  # no "commit everything" (-a, -am, --all) and no amend
-            if w in ("--all", "--amend") or (re.fullmatch(r"-[A-Za-z]+", w) and "a" in w[1:]):
+        # closed grammar: only -q/--quiet and a message (-m/-F/--message/--file); anything else
+        # (-a, -n, --amend, combined short options, pathspecs) is not a routine commit
+        rest = words[2:]
+        i = 0
+        while i < len(rest):
+            w = rest[i]
+            if w in ("-q", "--quiet"):
+                i += 1
+            elif w in ("-m", "-F", "--message", "--file") and i + 1 < len(rest):
+                i += 2
+            elif w.startswith(("--message=", "--file=")):
+                i += 1
+            else:
                 return None
         return "git"
     if words[:2] == ["git", "push"]:
@@ -435,11 +454,17 @@ def _routine_segment(words: list[str]) -> str | None:
 def _routine_chain(text: str) -> list[str] | None:
     """Kinds of the steps in text, a plain `a && b && c` chain of v3 routine steps; None otherwise."""
     bare = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "", text)
-    if re.search(r"[;|<>`$\n\r\\()]", bare) or re.search(r"(?<!&)&(?!&)", bare):
+    if re.search(r"[;|<>`$\n\r\\()]", bare):
+        return None
+    # `&&` is the only operator, and only as a separate word (`a&&b` is one shell operator too, but
+    # shlex would keep it inside a word); a quoted "&&" must not be mistaken for the operator
+    if "&" in re.sub(r"(?<=\s)&&(?=\s)", "", bare):
         return None
     try:
         words = shlex.split(text, posix=True)
     except ValueError:
+        return None
+    if words.count("&&") != len(re.findall(r"(?<=\s)&&(?=\s)", bare)):
         return None
     kinds, segment = [], []
     for word in words + ["&&"]:

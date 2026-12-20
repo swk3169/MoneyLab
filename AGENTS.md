@@ -2,14 +2,14 @@
 
 이 저장소(MoneyLab)에서 작업하는 Codex를 위한 안내다. 저장소 문서 사이의 관계와 Codex가 알아야 할 차이점만 적는다. 이 문서는 새 권한을 만들지 않는다.
 
-기준: 운영 규칙 v3을 반영한 `CLAUDE.md` blob 615761686e67d9239fefaac17867b16ea89aa5f6, `docs/tasks/README.md` blob be2a39acfd8faf3d68d94c1bef9061c32032d945. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
+기준: 운영 규칙 v3을 반영한 `CLAUDE.md` blob 19e5d983a0ba415e409dd254322e569eed0ec79f, `docs/tasks/README.md` blob be2a39acfd8faf3d68d94c1bef9061c32032d945. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
 
 ## 0. 운영 규칙 v3: Codex는 독립 리뷰어다
 
 새 작업은 `CLAUDE.md`의 "운영 규칙 v3"을 따른다. 아래 §3 가운데 Work Order, ERRATA, Gate Authorization, BUNDLE_AUTHORIZATION에 관한 항목과 §4는 이전 작업에만 적용한다. §5의 Claude Code 전용 장치에 관한 내용은 그대로다.
 
 - 역할: Codex는 실행 세션이 만든 PR을 read-only로 검토하는 독립 리뷰어다. 저장소를 바꾸지 않고, commit·push·PR 댓글·merge를 하지 않는다. merge 게이트(`moneylab.ops.agent_merge`)를 실행하지 않는다.
-- 리뷰 범위: 요청받은 PR head의 diff와 관련 파일을 읽고, 근거(파일·줄)를 붙인 지적과 마지막 줄의 판정(`APPROVE`, `APPROVE_FOR_USER_REVIEW`, `CHANGES_REQUESTED` 중 하나)을 낸다. 출력에 검토한 head SHA 40자를 적는다.
+- 리뷰 범위: 요청받은 PR head의 diff와 관련 파일을 읽고, 근거(파일·줄)를 붙인 지적과 마지막 줄의 판정을 낸다. 게이트로 merge할 PR은 `APPROVE` 또는 `CHANGES_REQUESTED`이고(게이트는 정확히 `APPROVE`만 받는다), 사용자가 merge할 PR은 요청받은 형식(예: `APPROVE_FOR_USER_REVIEW`)을 쓴다. 출력에 검토한 head SHA 40자를 적는다.
 - 독립성: 실행 세션의 보고나 PR 본문을 검증 없이 받아들이지 않는다. 판정 기준을 바꾸자고 하지 않고, 기준과 구현의 어긋남을 지적한다.
 - 맞바꾼 것: 운영 규칙 v3에서 사전등록 보장은 Codex 리뷰의 독립성과 기록에 기댄다. merge 게이트는 Codex 출력 파일과 PR 댓글의 해시 일치만 확인하고, 위조된 리뷰는 감지하지 못한다. 그래서 리뷰 출력은 원문 그대로 보존되어야 하고 Codex는 자신이 실제로 검토하지 않은 head에 판정을 내지 않는다.
 
