@@ -611,3 +611,74 @@ def test_hourly_bars_ending_early_return_the_fail_closed_status():
         assert res.terminal["reason"] == "hourly_ends_before_valuation_end"
         assert res.terminal["hourly_last_end"] == utc_iso(first + 4 * DAY)
         assert not any(t.virtual for t in res.ledger.trades)
+
+
+# --- review 4 regressions (PR #73: MAJOR-12, MAJOR-13, MINOR-08) ----------------------------------------------
+
+def _bar_missing(net):
+    return vt.FeeEval(net, {"status": vt.TERMINAL_EXIT_BAR_MISSING, "reason": "exit_bar_missing", "quantity": "1",
+                            "value_krw": "50000000"})
+
+
+def test_break_even_fee_is_unavailable_when_the_final_bar_is_missing():
+    """MAJOR-12: EXIT_BAR_MISSING in any re-run makes f* unavailable before the grid is read: no above_2000_bp or
+    net_nonpositive_at_zero_fee label rests on marked values."""
+    for net in (0.5, -0.1):  # positive everywhere (would be above_2000_bp) and nonpositive at zero fee
+        f = vt.break_even_fee_curve(lambda fee, n=net: _bar_missing(n))
+        assert f["value"] is None and f["classification"] == "unavailable_exit_bar_missing"
+        assert f["classification_reason"] == "exit_bar_missing_in_rerun" and f["failed_stage"] == "grid"
+        assert len(f["exit_bar_missing_fees_bps"]) == 41 and len(f["unliquidated_reruns"]) == 41
+    calls = []
+
+    def bisection_only(fee):
+        calls.append(fee)
+        n = 1.0 - float(fee) / 275
+        return _bar_missing(n) if len(calls) == 42 else n
+
+    b = vt.break_even_fee_curve(bisection_only)
+    assert b["classification"] == "unavailable_exit_bar_missing" and b["failed_stage"] == "bisection"
+    # the real path: a run whose final E0 bar is missing
+    first = START + 60 * DAY
+    daily, hourly = series([50_000_000] * 100, skip_hours={first + 4 * DAY})
+    tg = [vt.Target(first + i * DAY, None, None, Decimal(w), None) for i, w in enumerate(("1", "1", "1"))]
+
+    def rerun(c):
+        return vt.simulate_vt(daily, hourly, vt.VtConfig(first, first + 2 * DAY, Decimal(10_000_000), c), tg)
+
+    real = vt.break_even_fee_vt(rerun, prereg_costs(25, "E0", Decimal(10_000_000))[0])
+    assert real["value"] is None and real["classification"] == "unavailable_exit_bar_missing"
+
+
+def test_cash_means_btc_value_below_the_minimum_at_the_decision_price():
+    """MAJOR-13 (user decision: keep the rule): BTC worth less than 5,000 KRW at C_D counts as cash, so the
+    entry from cash skips the band; BTC worth 5,000 KRW or more never counts as cash and the 10 %p band applies.
+    0.0001 BTC bought at 50.0M; next C_D 49.0M (4,900 KRW, cash) or 50.0M (5,000 KRW, held); target 10.1 %."""
+    first = START + 60 * DAY
+    out = {}
+    for c_next in (49_000_000, 50_000_000):
+        closes = [50_000_000] * 61 + [c_next] + [50_000_000] * 38
+        daily, hourly = series(closes, hour_close={first + DAY: 50_000_000})
+        res, _ = manual(daily, hourly, ["0.05", "0.101", None], cash=Decimal(100_000))
+        assert res.ledger.trades[0].quantity == Decimal("0.0001")
+        out[c_next] = res.days[1]
+    cash_day, held_day = out[49_000_000], out[50_000_000]
+    assert abs(Decimal(cash_day.weight_before) - Decimal(4900) / Decimal(99_900)) < Decimal("1e-20")  # 4.9 %, 4,900 KRW
+    assert cash_day.side == "buy" and cash_day.outcome == "filled"  # 5.2 %p < 10 %p, entered from cash
+    assert Decimal(held_day.weight_before) == Decimal("0.05")  # BTC 5,000 KRW: not cash
+    assert held_day.side is None and held_day.outcome == "no_trade"  # 5.1 %p < 10 %p: band applies
+    assert vt.rebalance_side(Decimal("0.101"), Decimal("0.05"), False) is None
+    assert vt.rebalance_side(Decimal("0.101"), Decimal("0.049"), True) == "buy"
+
+
+def test_exit_plan_is_recorded_before_the_fill_bar_is_looked_up():
+    """MINOR-08: with the final E0 bar missing, the decision-price exit plan is still recorded."""
+    first = START + 60 * DAY
+    daily, hourly = series([50_000_000] * 100, skip_hours={first + 4 * DAY})
+    res, _ = manual(daily, hourly, ["1", None, None])
+    held = res.ledger.daily[-1].quantity
+    last = res.days[-1]
+    assert last.side == "sell" and last.order_qty == str(held)
+    assert res.terminal["status"] == vt.TERMINAL_EXIT_BAR_MISSING
+    assert res.terminal["exit_plan"] == {"decision_price": "50000000", "quantity": str(held)}
+    dust = _exit_case(49_000_000, 51_000_000)  # refused at the decision: the plan records the refusal
+    assert dust.terminal["exit_plan"]["refused"] == "below_min_order"

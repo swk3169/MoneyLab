@@ -1,8 +1,8 @@
 # VT-M60-01 구현 해석 노트
 
 - 대상 사전등록: `docs/research_vt_m60_preregistration.md` (FROZEN 2026-12-19, SHA-256 `a22b9e01206e60c243b1e7ed937fd20b79a3ee9a5fbecd0bd8603529b1240249`). 이 노트는 사전등록을 바꾸지 않는다.
-- 결정: 사용자, 2026-12-20, PR #73 Codex 리뷰 1(CHANGES_REQUESTED) 대응 지시, 리뷰 2(CHANGES_REQUESTED) 대응 지시(8개 결정), 리뷰 3(CHANGES_REQUESTED) 대응 지시(5개 결정).
-- 항목 번호는 각 Codex 리뷰의 번호를 그대로 쓴다. 리뷰 1: BLOCKER-01, MAJOR-01~06, MINOR-01 체결 결측, MINOR-02 비중 분포, MINOR-03 B5 반올림, MINOR-04 시험 범위. 리뷰 2: MAJOR-07~09, MINOR-05~06, NOTE-01~02. 리뷰 3: MAJOR-10~11, MINOR-07, NOTE-03.
+- 결정: 사용자, 2026-12-20, PR #73 Codex 리뷰 1(CHANGES_REQUESTED) 대응 지시, 리뷰 2(CHANGES_REQUESTED) 대응 지시(8개 결정), 리뷰 3(CHANGES_REQUESTED) 대응 지시(5개 결정), 리뷰 4(CHANGES_REQUESTED) 대응 지시.
+- 항목 번호는 각 Codex 리뷰의 번호를 그대로 쓴다. 리뷰 1: BLOCKER-01, MAJOR-01~06, MINOR-01 체결 결측, MINOR-02 비중 분포, MINOR-03 B5 반올림, MINOR-04 시험 범위. 리뷰 2: MAJOR-07~09, MINOR-05~06, NOTE-01~02. 리뷰 3: MAJOR-10~11, MINOR-07, NOTE-03. 리뷰 4: MAJOR-12~13, MINOR-08.
 - 원칙: 판정 기준(P1~P4, 판정 셀, 수수료, σ\*, 10%p 기준)은 그대로다. 사전등록 문구가 모호하거나 서로 부딪치는 곳은 "미래 정보 사용 금지" 취지에 맞춰 읽는다.
 - 구현: `src/moneylab/backtest/vt_m60.py` (`INTERPRETATION_NOTES`), 실행 스크립트 `tools/vt_m60_dev_sample.py`.
 
@@ -21,6 +21,8 @@
   - 비용: 수수료 = S · f, 슬리피지 = Q · e · κ, 충격 = Q · e · ι.
   - 그래서 비용이 0보다 크면 Q는 K / p보다 작다. 위 예(비용 0)는 Q = floor_s(K / p)인 특수한 경우다.
 - 구간 끝 가상 청산도 같다(리뷰 3 MAJOR-10). 최소 주문은 마지막 결정 시점에 C_D로 한 번만 검사한다(`plan_sell(보유량, C_D)`). 받아들인 수량은 E0 체결 봉 종가로 그대로 판다(`costs.sell`). 예: 0.0001 BTC가 C_D 51.0M에서 5,100 KRW면 체결가 49.0M(4,900 KRW)에서도 판다. 반대로 C_D 49.0M(4,900 KRW)이면 체결가가 51.0M이어도 결정 시점에 거절되어 `UNLIQUIDATED`다.
+- 가상 청산 계획(C_D 기준 매도 수량 또는 거절 사유)은 체결 봉을 찾기 전에 정해 기록한다(리뷰 4 MINOR-08). 마지막 E0 봉이 없어도 `DayRecord`(side, order_qty)와 `terminal.exit_plan`에 남고, 종료 상태는 `EXIT_BAR_MISSING`이다.
+- 현금의 정의(리뷰 4 MAJOR-13, 사용자 결정: 지금 규칙 유지). "현금"은 결정 시점 가격 C_D로 잰 BTC 평가액이 최소 주문 5,000 KRW 미만인 상태다(`in_cash = Q · C_D < 5,000`). 이유: 5,000 KRW 미만 BTC는 Upbit에서 팔 수 없어 사실상 빈 계좌이고, 이 해석은 개발 표본 결과를 보기 전에 모듈 설명에 적어 둔 것이다. 사전등록("현금에서 신호가 켜지면 진입")은 현금을 따로 정의하지 않는다. 따라서 현금에서는 10%p 기준 없이 진입하고, 5,000 KRW 이상 보유는 현금으로 보지 않아 10%p 기준이 적용된다. Codex 리뷰 4의 예(총자산 100,000 KRW 중 BTC 4,900 KRW, 비중 4.9%)는 BTC 평가액이 5,000 KRW 미만이라 규칙대로 현금이다. 5,000 KRW 이상을 현금으로 잡는 경로는 없었다(시험 `test_cash_means_btc_value_below_the_minimum_at_the_decision_price`).
 
 ## 해석 2. 측정 시각 (리뷰 MAJOR-02)
 
@@ -46,7 +48,7 @@ v0.6 초안 6.3절: "체결 1시간봉이 없으면 다음 1시간봉 종가에 
 | 항목 | 처리 |
 | --- | --- |
 | MAJOR-03 가상 청산 거절 | 마지막 매도가 최소 주문 미만 등으로 거절되면 `VtRun.terminal`을 `UNLIQUIDATED`로 표시한다. 보유 수량, 평가액, 사유, 청산 비용 미부과 사실을 셀 결과와 `terminal_unliquidated` 목록에 남긴다. 조용히 평가액만 쓰지 않는다. f\* 재실행도 같다(리뷰 2 MAJOR-08 참조) |
-| MAJOR-04 손익분기 수수료 f\* | 0~2000 bp를 50 bp 격자로 다시 돌려 부호 변화와 단조성을 본다. 첫 하향 교차 구간을 24회 이분법으로 좁힌 뒤 경계 양쪽의 부호(net(lo) > 0 ≥ net(hi))와 점프 크기(≤ 1e-4)를 확인한다. 분류: `root`(검증된 근), `jump`(리뷰 2 MAJOR-09), `non_monotone`(격자 전체와 첫 교차를 보고), `above_2000_bp`, `net_nonpositive_at_zero_fee`, `unavailable_unliquidated_rerun`(리뷰 2 MAJOR-08) |
+| MAJOR-04 손익분기 수수료 f\* (리뷰 4 MAJOR-12 포함) | 0~2000 bp를 50 bp 격자로 다시 돌려 부호 변화와 단조성을 본다. 첫 하향 교차 구간을 24회 이분법으로 좁힌 뒤 경계 양쪽의 부호(net(lo) > 0 ≥ net(hi))와 점프 크기(≤ 1e-4)를 확인한다. 분류: `root`(검증된 근), `jump`(리뷰 2 MAJOR-09), `non_monotone`(격자 전체와 첫 교차를 보고), `above_2000_bp`, `net_nonpositive_at_zero_fee`, `unavailable_unliquidated_rerun`(리뷰 2 MAJOR-08), `unavailable_exit_bar_missing`(리뷰 4 MAJOR-12: 어느 재실행이든 `EXIT_BAR_MISSING`이면 격자를 해석하기 전에 f\*를 계산 불가로 둔다. 마지막 E0 봉이 없으면 모든 수수료에서 유효한 청산 평가가 없으므로 `above_2000_bp`·`net_nonpositive_at_zero_fee` 같은 분류도 붙이지 않는다) |
 | MAJOR-05 장중 낙폭 | 측정 시각 사이의 보유량을 장부 체결 시각으로 다시 만든다. 각 1시간봉에는 그 봉 시작 시각까지 체결된 거래 뒤의 보유량을 쓴다 |
 | MAJOR-06 품질 검사 | ECON-SCREEN-V06-03 Q1~Q7의 고정 임계값을 그대로 쓰고 warmup만 60일(M60 lookback, VT-M60 첫 신호일)로 둔다(`quality_spec()`). 실행 스크립트는 품질 검사의 첫 신호일이 VT-M60 첫 신호일과 같은지 assert한다. v0.6 G 시작 규칙(첫 신호일 + 2일)에 따라 Q4 겹침 판단은 첫 신호일 + 2일부터다 |
 | MINOR-02 비중 분포 | 일별 비중의 분위수(p00, p10, p25, p50, p75, p90, p100)와 0, (0, 0.1], …, (0.9, 1.0] 히스토그램을 보고한다 |
@@ -64,6 +66,7 @@ v0.6 초안 6.3절: "체결 1시간봉이 없으면 다음 1시간봉 종가에 
 - 그 밖의 `LIQUIDATED`가 아닌 재실행은 f\*를 무효로 만들지 않는다. 대신 `unliquidated_reruns`에 수수료, 단계, 상태, 사유, 남은 BTC 수량·평가액, `determines_crossing`을 남긴다. 그 순 로그수익률(남은 BTC를 청산 비용 없이 평가한 값)은 격자의 교차 수와 단조성 판단에 그대로 들어간다.
 - 바꾼 이유: 리뷰 2 대응의 처음 규칙(모든 재실행이 LIQUIDATED여야 함)으로 돌린 `45386cf` 개발 표본에서 σ\* 0.20의 f\* 6개가 모두 무효가 되었다. 원인은 1100~1850 bp 격자 재실행에서 마지막 BTC 평가액이 2,387~4,845 KRW로 최소 주문 5,000 KRW에 못 미쳐 가상 청산이 거절된 것이다. 이 수수료에서는 순수익이 이미 0보다 훨씬 작아, 약 294 bp의 교차와는 관계가 없다.
 - 이 결정은 개발 표본 결과만 보고, 판정 기간(2024-04-01 00:00 UTC부터) 데이터를 열기 전에 내렸다. 사전등록은 바뀌지 않는다.
+- 기록 유지(리뷰 4 NOTE): 사전등록은 개발 결과를 보고 규칙을 바꾸지 말라고 한다. 이 변경은 개발 표본 실행 뒤에 사용자가 구현 해석으로 내린 것이고 P1~P4 판정 기준은 바뀌지 않았다. 이 이력(처음 규칙, 무효가 된 결과, 새 규칙, 결정 시점)은 이 노트와 PR #73 본문에 그대로 남긴다.
 
 ## 남은 한계
 

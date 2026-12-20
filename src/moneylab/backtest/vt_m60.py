@@ -31,7 +31,8 @@ rules are unchanged, the reading follows the preregistration's "no future inform
     fill bar, again with substitution). A pending order is withdrawn when the next decision wants the current
     holding or the other side, and at the virtual exit.
 Rebalancing (decision D3): trade to the target when the signal turns 0 (sell everything), when entering from
-cash (BTC value below the minimum order counts as cash), or when |target - w| >= 10 %p, w at the decision
+cash (BTC value at C_D below the 5,000 KRW minimum order counts as cash: it cannot be sold; user
+decision on review 4 MAJOR-13), or when |target - w| >= 10 %p, w at the decision
 price. A buy spends target * E - Q * C_D (fee included, capped at the cash) with E = cash + Q * C_D; a sell
 sells (Q * C_D - target * E) / C_D, floored to QTY_STEP (UNCONFIRMED model assumption, as in EXPLORE-1M-01).
 Orders below 5,000 KRW (fee-excluded exchanged amount, order_rules) are refused and counted.
@@ -494,8 +495,20 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
             if pending is not None:
                 ledger.cancelled.append(UnfilledRow(pending.day, pending.order_time, pending.side, "virtual_exit"))
                 pending = None
-            # The final E0 fill bar decides the terminal status whatever is held (review 3 MAJOR-11): without it
-            # the run is EXIT_BAR_MISSING, with BTC or in cash, and no earlier close is used as an exit price.
+            # 1. The exit plan at the decision (review 3 MAJOR-10, review 4 MINOR-08): eligibility once, at C_D;
+            #    plan_sell fixes the quantity before the fill bar is looked up, and is recorded either way.
+            splan = None
+            plan_info: dict[str, Any] = {"decision_price": None if p_dec is None else str(p_dec)}
+            if qty > 0:
+                rec.side = "sell"
+                splan = None if p_dec is None else plan_sell(qty, p_dec, cfg.costs, rules)
+                if splan is None or splan.leg is None:
+                    plan_info["refused"] = "no_decision_price" if splan is None else str(splan.refused)
+                else:
+                    plan_info["quantity"] = str(splan.quantity)
+                    rec.order_qty = str(splan.quantity)
+            # 2. The fill: the final E0 fill bar decides the terminal status whatever is held (review 3 MAJOR-11);
+            #    without it the run is EXIT_BAR_MISSING, with BTC or in cash, and no earlier close is an exit price.
             found = find_fill(MEASURE, daily, hourly, day, "sell", val_time, "none")
             if found is None:
                 why = "hourly_ends_before_valuation_end" if hourly_short else "exit_bar_missing"
@@ -504,19 +517,15 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
                 run.terminal = {"status": TERMINAL_EXIT_BAR_MISSING, "reason": why, "quantity": str(qty),
                                 "value_krw": None if vb is None else str(qty * vb.close),
                                 "mark_bar_end": None if vb is None else utc_iso(vb.end_utc),
-                                "hourly_last_end": utc_iso(hourly.last_end),
+                                "hourly_last_end": utc_iso(hourly.last_end), "exit_plan": plan_info,
                                 "note": "the final E0 fill bar is missing: no virtual exit; the final equity marks "
                                         "any BTC at the last earlier close and no exit cost is charged"}
             elif qty > 0:
-                rec.side = "sell"
-                # Eligibility once, at the decision price (review 3 MAJOR-10, as MAJOR-07): plan_sell at p_dec fixes
-                # the quantity; the fill price only executes it (costs.sell), no second minimum check.
-                splan = None if p_dec is None else plan_sell(qty, p_dec, cfg.costs, rules)
                 if splan is None or splan.leg is None:
-                    reason = "no_decision_price" if splan is None else str(splan.refused)
+                    reason = str(plan_info["refused"])
                     rec.outcome = f"virtual_exit_refused:{reason}"
                     run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": reason, "quantity": str(qty),
-                                    "value_krw": str(qty * found.price),
+                                    "value_krw": str(qty * found.price), "exit_plan": plan_info,
                                     "note": "virtual exit refused at the decision price (minimum order): the final "
                                             "equity marks this BTC at the fill bar close and no exit cost is charged"}
                 else:
@@ -525,11 +534,11 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
                                        quantity=splan.quantity)
                     exit_leg = cfg.costs.sell(splan.quantity, found.price)
                     fills.append((exit_order, exit_leg, found.fill_time, found.bar_start, "virtual_exit", True))
-                    rec.outcome, rec.fill_kind, rec.order_qty = "virtual_exit", "virtual_exit", str(splan.quantity)
+                    rec.outcome, rec.fill_kind = "virtual_exit", "virtual_exit"
                     if splan.remainder > 0:
                         run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": "remainder_below_qty_step",
                                         "quantity": str(splan.remainder),
-                                        "value_krw": str(splan.remainder * found.price),
+                                        "value_krw": str(splan.remainder * found.price), "exit_plan": plan_info,
                                         "note": "quantity below QTY_STEP left after the virtual exit"}
         else:
             tgt_obj = targets[(day - cfg.first_day) // DAY]
@@ -839,7 +848,8 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
        "jump" (a step of the curve, e.g. a trade path change), not a zero, and verified_root is False.
     classification: "root" (verified), "jump", "non_monotone" (residual passes but the grid is not monotone or
     has more than one crossing; value = first crossing), "above_2000_bp", "net_nonpositive_at_zero_fee" or
-    "unavailable_unliquidated_rerun". `classification_reason` keeps the reason also when value is numeric
+    "unavailable_unliquidated_rerun" or "unavailable_exit_bar_missing" (any re-run, grid or later, ending
+    EXIT_BAR_MISSING; checked before the grid is read, review 4 MAJOR-12). `classification_reason` keeps the reason also when value is numeric
     (review 2 MINOR-05; performance.value() clears `reason` for numeric values)."""
     grid = [FSTAR_GRID_STEP_BPS * i for i in range(int(FSTAR_HI_BPS / FSTAR_GRID_STEP_BPS) + 1)]
 
@@ -855,6 +865,10 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
 
     evals = [ev(f) for f in grid]
     nets = [e.net for e in evals]
+    # A missing final E0 bar (EXIT_BAR_MISSING) leaves no valid terminal valuation on any re-run: f* is unavailable
+    # before the grid is read, so no above_2000_bp / net_nonpositive label rests on marked values (review 4 MAJOR-12).
+    missing_bar = [(f, e) for f, e in zip(grid, evals)
+                   if e.terminal is not None and e.terminal.get("status") == TERMINAL_EXIT_BAR_MISSING]
     curve = [{"fee_bps": float(f), "net": e.net, "liquidated": e.terminal is None} for f, e in zip(grid, evals)]
     down = [i for i in range(1, len(nets)) if nets[i - 1] > 0 >= nets[i]]
     up = [i for i in range(1, len(nets)) if nets[i - 1] <= 0 < nets[i]]
@@ -871,9 +885,18 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
 
     def unavailable(stage: str, **extra: Any) -> dict[str, Any]:
         reason = "unliquidated_rerun_determines_crossing"
+        if any(r["status"] == TERMINAL_EXIT_BAR_MISSING for r in records):
+            reason = "exit_bar_missing_in_rerun"
+            return value(None, reason, value_bps=None, classification="unavailable_exit_bar_missing",
+                         classification_reason=reason, verified_root=False, failed_stage=stage, **extra, **common())
         return value(None, reason, value_bps=None, classification="unavailable_unliquidated_rerun",
                      classification_reason=reason, verified_root=False, failed_stage=stage, **extra, **common())
 
+    if missing_bar:
+        rmb = "exit_bar_missing_in_rerun"
+        return value(None, rmb, value_bps=None, classification="unavailable_exit_bar_missing",
+                     classification_reason=rmb, verified_root=False, failed_stage="grid",
+                     exit_bar_missing_fees_bps=[float(f) for f, _ in missing_bar], **common())
     if nets[0] <= 0:
         r0 = "net_nonpositive_at_zero_fee"
         return value(None, r0, value_bps=None, classification=r0, classification_reason=r0, verified_root=False,
