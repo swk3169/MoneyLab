@@ -472,8 +472,9 @@ def test_buy_minimum_is_checked_once_at_the_decision_price():
     assert small.days[0].outcome == "refused:below_min_order" and not small.ledger.trades
 
 
-def test_break_even_fee_is_unavailable_when_a_rerun_is_not_liquidated():
-    """MAJOR-08 (MAJOR-03 remaining): f* never turns an UNLIQUIDATED re-run into a number."""
+def test_break_even_fee_terminal_status_reaches_the_curve():
+    """MAJOR-08 (MAJOR-03 remaining): f* re-runs carry their terminal record; an UNLIQUIDATED re-run is listed
+    with its fee, status and BTC value, never silently treated as liquidated."""
     closes = [50_000_000] * 61 + [int(50_000_000 * (1 - 0.02 * i)) for i in range(1, 40)]
     daily, hourly = series(closes)
     first = daily.first_start + 60 * DAY
@@ -486,12 +487,46 @@ def test_break_even_fee_is_unavailable_when_a_rerun_is_not_liquidated():
 
     assert not rerun(base).terminal_ok
     f = vt.break_even_fee_vt(rerun, base)
-    assert f["value"] is None and f["value_bps"] is None and not f["verified_root"]
-    assert f["classification"] == "unavailable_unliquidated_rerun" and f["reason"] == "unliquidated_rerun"
-    assert f["unliquidated_fees_bps"] and f["unliquidated_reruns"][0]["status"] == vt.TERMINAL_UNLIQUIDATED
-    # one unliquidated evaluation inside the bisection is enough
-    mid = vt.break_even_fee_curve(lambda fee: None if Decimal(250) < fee < Decimal(300) else 1.0 - float(fee) / 275)
+    assert f["value"] is None and not f["verified_root"]  # falling prices: net <= 0 at zero fee
+    assert f["unliquidated_fees_bps"][0] == 0.0  # (at high fees the entry buy itself is refused: cash, liquidated)
+    assert f["unliquidated_fees_bps"] == [g["fee_bps"] for g in f["grid"] if not g["liquidated"]]
+    r0 = f["unliquidated_reruns"][0]
+    assert r0["status"] == vt.TERMINAL_UNLIQUIDATED and r0["reason"] == "below_min_order" and r0["value_krw"]
+
+
+def _unliq(net):
+    return vt.FeeEval(net, {"status": vt.TERMINAL_UNLIQUIDATED, "reason": "below_min_order", "quantity": "0.00005",
+                            "value_krw": "2500"})
+
+
+def test_break_even_fee_requires_liquidation_only_where_it_determines_the_crossing():
+    """Review 3 user decision 3 (narrow rule): UNLIQUIDATED re-runs far from the crossing are recorded and do not
+    void f*; one at a bracketing grid point, in the bisection or at the residual makes f* unavailable."""
+    def line(fee):
+        return 1.0 - float(fee) / 275
+
+    far = vt.break_even_fee_curve(lambda fee: _unliq(line(fee)) if fee >= 1100 else line(fee))
+    assert far["classification"] == "root" and far["verified_root"]
+    assert far["value_bps"] == pytest.approx(275, abs=1e-3)
+    assert len(far["unliquidated_reruns"]) == 19 and far["unliquidated_fees_bps"][0] == 1100.0
+    assert not any(r["determines_crossing"] for r in far["unliquidated_reruns"])
+    assert far["unliquidated_reruns"][0]["value_krw"] == "2500" and far["liquidation_rule"] == vt.FSTAR_LIQUIDATION_RULE
+    bracket = vt.break_even_fee_curve(lambda fee: _unliq(line(fee)) if fee == 300 else line(fee))
+    assert bracket["value"] is None and bracket["classification"] == "unavailable_unliquidated_rerun"
+    assert bracket["failed_stage"] == "bracket" and bracket["bracket_bps"] == [250.0, 300.0]
+    assert bracket["classification_reason"] == "unliquidated_rerun_determines_crossing"
+    assert [r["determines_crossing"] for r in bracket["unliquidated_reruns"]] == [True]
+    mid = vt.break_even_fee_curve(lambda fee: _unliq(line(fee)) if Decimal(250) < fee < Decimal(300) else line(fee))
     assert mid["value"] is None and mid["failed_stage"] == "bisection"
+    assert mid["unliquidated_reruns"][-1]["stage"] == "bisection" and mid["unliquidated_reruns"][-1]["determines_crossing"]
+    calls = []
+
+    def residual_only(fee):
+        calls.append(fee)
+        return _unliq(line(fee)) if len(calls) == 41 + vt.FSTAR_ITERATIONS + 1 else line(fee)
+
+    res = vt.break_even_fee_curve(residual_only)
+    assert res["value"] is None and res["failed_stage"] == "residual"
 
 
 def test_small_jump_without_a_zero_is_not_a_verified_root():
@@ -521,3 +556,58 @@ def test_missing_final_e0_bar_fails_closed():
     assert res.terminal["mark_bar_end"] == utc_iso(exit_bar)
     ok, _ = manual(*series(closes), ["1", None, None])
     assert ok.terminal_ok and ok.ledger.trades[-1].virtual
+
+
+# --- review 3 regressions (PR #73: MAJOR-10, MAJOR-11) --------------------------------------------------------
+
+def _exit_case(decision_close, fill_close):
+    """0.0001 BTC bought at 50.0M (5,000 KRW, zero costs); the final decision close and the final E0 fill close
+    are set separately. Weights F..F+2, final step F+3 (C_D = close of day 63), fill bar F+4 00:00."""
+    first = START + 60 * DAY
+    closes = [50_000_000] * 63 + [decision_close] + [50_000_000] * 36
+    daily, hourly = series(closes, hour_close={first + 4 * DAY: fill_close})
+    res, _ = manual(daily, hourly, ["1", None, None], cash=Decimal(5000))
+    assert res.ledger.trades[0].quantity == Decimal("0.0001")
+    return res
+
+
+def test_virtual_exit_minimum_is_checked_once_at_the_decision_price():
+    """MAJOR-10: 0.0001 BTC is 5,100 KRW at C_D 51.0M and 4,900 KRW at the 49.0M fill: accepted at the decision
+    and executed at the fill; the reverse (4,900 at C_D, 5,100 at the fill) is refused at the decision."""
+    rules = vt.order_rules()
+    q = Decimal("0.0001")
+    ok = _exit_case(51_000_000, 49_000_000)
+    assert vt.plan_sell(q, Decimal(49_000_000), ZERO, rules).leg is None  # the old fill-price check refused it
+    sale = ok.ledger.trades[-1]
+    assert sale.virtual and sale.quantity == q and sale.ref_price == Decimal(49_000_000)
+    assert ok.terminal_ok and ok.days[-1].outcome == "virtual_exit" and ok.ledger.daily[-1].quantity == 0
+    refused = _exit_case(49_000_000, 51_000_000)
+    assert vt.plan_sell(q, Decimal(51_000_000), ZERO, rules).leg is not None  # the old check accepted it
+    assert not any(t.virtual for t in refused.ledger.trades)
+    assert refused.terminal["status"] == vt.TERMINAL_UNLIQUIDATED and refused.terminal["reason"] == "below_min_order"
+    assert refused.days[-1].outcome == "virtual_exit_refused:below_min_order"
+
+
+def test_missing_final_e0_bar_is_never_liquidated_even_in_cash():
+    """MAJOR-11: with no BTC held, a missing final E0 bar still ends EXIT_BAR_MISSING."""
+    first = START + 60 * DAY
+    daily, hourly = series([50_000_000] * 100, skip_hours={first + 4 * DAY})
+    res, _ = manual(daily, hourly, ["0", None, None])
+    assert not res.ledger.trades and res.ledger.daily[-1].quantity == 0
+    assert res.terminal["status"] == vt.TERMINAL_EXIT_BAR_MISSING and not res.terminal_ok
+    assert res.terminal["reason"] == "exit_bar_missing" and res.terminal["quantity"] == "0"
+    assert res.days[-1].outcome == "no_trade:exit_bar_missing"
+
+
+def test_hourly_bars_ending_early_return_the_fail_closed_status():
+    """MAJOR-11: hourly bars ending before the valuation end give EXIT_BAR_MISSING with a reason, not an error."""
+    first = START + 60 * DAY
+    cut = {first + 4 * DAY + h * HOUR for h in range(24 * 36)}
+    daily, hourly = series([50_000_000] * 100, skip_hours=cut)
+    assert hourly.last_end == first + 4 * DAY
+    for weights in (["1", None, None], ["0", None, None]):
+        res, _ = manual(daily, hourly, weights)
+        assert res.terminal["status"] == vt.TERMINAL_EXIT_BAR_MISSING and not res.terminal_ok
+        assert res.terminal["reason"] == "hourly_ends_before_valuation_end"
+        assert res.terminal["hourly_last_end"] == utc_iso(first + 4 * DAY)
+        assert not any(t.virtual for t in res.ledger.trades)

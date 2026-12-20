@@ -39,7 +39,9 @@ Fills (preregistration "체결 규칙"): execution.SCENARIOS E0 (judged), E1 and
 at the first signal day F (virtual entry) and sells everything at M(E + 1) (virtual exit, v0.6 8.1). A virtual
 exit that order_rules refuses (below the minimum) is not silent: VtRun.terminal is UNLIQUIDATED and every
 report carries it. A missing final E0 fill bar fails closed: VtRun.terminal is EXIT_BAR_MISSING (no earlier
-close is used as the exit price). f* treats any re-run that is not LIQUIDATED as unavailable. Costs: execution.prereg_costs (fee f, kappa of the scenario, iota(C)); every leg multiplies
+close is used as the exit price), also in cash and when the hourly bars end early. The virtual exit
+checks the minimum once, at the decision price (as every order). f* needs LIQUIDATED re-runs only where they
+determine the crossing (FSTAR_LIQUIDATION_RULE). Costs: execution.prereg_costs (fee f, kappa of the scenario, iota(C)); every leg multiplies
 its traded value by (1 - f)(1 - kappa - iota) (costs.CostModel, "inclusive").
 Day outcomes: no_trade, missing:<reason>, refused:<reason> (at the decision), filled, fill_pending,
 pending_kept, filled_carried, fill_refused:<reason>, virtual_exit, virtual_exit_refused:<reason>.
@@ -442,9 +444,11 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
     g_end = cfg.g_end
     final = cfg.last_day + DAY
     valuation_end = MEASURE.ref_time(final)
-    if valuation_end > g_end or hourly.last_end < valuation_end:
-        raise DataIntegrityError(f"hourly bars end at {utc_iso(hourly.last_end)}, before the valuation end "
-                                 f"{utc_iso(valuation_end)}")
+    if valuation_end > g_end:
+        raise VtError(f"valuation end {utc_iso(valuation_end)} is after G_end {utc_iso(g_end)}")
+    # hourly bars ending before the valuation end do not raise: the final E0 fill bar is then missing and the
+    # run ends EXIT_BAR_MISSING with this reason (review 3 MAJOR-11, user decision 2)
+    hourly_short = hourly.last_end < valuation_end
     ledger = Ledger(cfg.initial_cash)
     run = VtRun(cfg, ledger)
     exec_rules = fill_rules(rules)
@@ -490,39 +494,42 @@ def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seque
             if pending is not None:
                 ledger.cancelled.append(UnfilledRow(pending.day, pending.order_time, pending.side, "virtual_exit"))
                 pending = None
-            if qty > 0:
+            # The final E0 fill bar decides the terminal status whatever is held (review 3 MAJOR-11): without it
+            # the run is EXIT_BAR_MISSING, with BTC or in cash, and no earlier close is used as an exit price.
+            found = find_fill(MEASURE, daily, hourly, day, "sell", val_time, "none")
+            if found is None:
+                why = "hourly_ends_before_valuation_end" if hourly_short else "exit_bar_missing"
+                rec.outcome = f"virtual_exit_refused:{why}" if qty > 0 else f"no_trade:{why}"
+                vb = hourly.last_ended_by(val_time)
+                run.terminal = {"status": TERMINAL_EXIT_BAR_MISSING, "reason": why, "quantity": str(qty),
+                                "value_krw": None if vb is None else str(qty * vb.close),
+                                "mark_bar_end": None if vb is None else utc_iso(vb.end_utc),
+                                "hourly_last_end": utc_iso(hourly.last_end),
+                                "note": "the final E0 fill bar is missing: no virtual exit; the final equity marks "
+                                        "any BTC at the last earlier close and no exit cost is charged"}
+            elif qty > 0:
                 rec.side = "sell"
-                exit_order = Order(day, "sell", decided_at, MEASURE.order_time(day),
-                                   p_dec if p_dec is not None else Decimal(0), quantity=qty)
-                found = find_fill(MEASURE, daily, hourly, day, "sell", val_time, "none")
-                exit_fill: tuple[Decimal, datetime, datetime, str] | None = None
-                if found is not None:
-                    exit_fill = (found.price, found.fill_time, found.bar_start, "virtual_exit")
-                splan = None if exit_fill is None else plan_sell(qty, exit_fill[0], cfg.costs, rules)
-                if exit_fill is None:
-                    # final E0 bar missing: fail closed, no earlier close is used as an exit price (MINOR-06)
-                    rec.outcome = "virtual_exit_refused:exit_bar_missing"
-                    vb = hourly.last_ended_by(val_time)
-                    run.terminal = {"status": TERMINAL_EXIT_BAR_MISSING, "reason": "exit_bar_missing",
-                                    "quantity": str(qty),
-                                    "value_krw": None if vb is None else str(qty * vb.close),
-                                    "mark_bar_end": None if vb is None else utc_iso(vb.end_utc),
-                                    "note": "the final E0 fill bar is missing: no virtual exit; the final equity "
-                                            "marks this BTC at the last earlier close and no exit cost is charged"}
-                elif splan is None or splan.leg is None:
-                    reason = "no_price" if splan is None else str(splan.refused)
+                # Eligibility once, at the decision price (review 3 MAJOR-10, as MAJOR-07): plan_sell at p_dec fixes
+                # the quantity; the fill price only executes it (costs.sell), no second minimum check.
+                splan = None if p_dec is None else plan_sell(qty, p_dec, cfg.costs, rules)
+                if splan is None or splan.leg is None:
+                    reason = "no_decision_price" if splan is None else str(splan.refused)
                     rec.outcome = f"virtual_exit_refused:{reason}"
                     run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": reason, "quantity": str(qty),
-                                    "value_krw": str(qty * exit_fill[0]),
-                                    "note": "virtual exit refused (minimum order): the final equity marks this "
-                                            "BTC at the measurement price and no exit cost is charged"}
+                                    "value_krw": str(qty * found.price),
+                                    "note": "virtual exit refused at the decision price (minimum order): the final "
+                                            "equity marks this BTC at the fill bar close and no exit cost is charged"}
                 else:
-                    fills.append((exit_order, splan.leg, exit_fill[1], exit_fill[2], exit_fill[3], True))
-                    rec.outcome, rec.fill_kind, rec.order_qty = "virtual_exit", exit_fill[3], str(qty)
+                    assert p_dec is not None
+                    exit_order = Order(day, "sell", decided_at, MEASURE.order_time(day), p_dec,
+                                       quantity=splan.quantity)
+                    exit_leg = cfg.costs.sell(splan.quantity, found.price)
+                    fills.append((exit_order, exit_leg, found.fill_time, found.bar_start, "virtual_exit", True))
+                    rec.outcome, rec.fill_kind, rec.order_qty = "virtual_exit", "virtual_exit", str(splan.quantity)
                     if splan.remainder > 0:
                         run.terminal = {"status": TERMINAL_UNLIQUIDATED, "reason": "remainder_below_qty_step",
                                         "quantity": str(splan.remainder),
-                                        "value_krw": str(splan.remainder * exit_fill[0]),
+                                        "value_krw": str(splan.remainder * found.price),
                                         "note": "quantity below QTY_STEP left after the virtual exit"}
         else:
             tgt_obj = targets[(day - cfg.first_day) // DAY]
@@ -800,14 +807,29 @@ def costs_with_fee(base: CostModel, fee_bps: Decimal) -> CostModel:
 
 FSTAR_GRID_CAVEAT = ("the 50 bp grid can miss a down-and-up crossing pair between two grid points; "
                      "monotone_on_grid, the crossing counts and above_2000_bp hold on the grid only")
+FSTAR_LIQUIDATION_RULE = ("only the re-runs that determine the crossing (the two grid points bracketing the first "
+                          "downward crossing, bisection and residual) must end LIQUIDATED; other re-runs that do "
+                          "not are recorded and do not void f* (user decision on review 3)")
 
 
-def break_even_fee_curve(net_at: Callable[[Decimal], float | None]) -> dict[str, Any]:
-    """f* with root checks (review 1 MAJOR-04, review 2 MAJOR-08/09). `net_at(fee_bps)` is the net log return
-    of a full re-run, or None when that re-run did not end LIQUIDATED.
+@dataclass(frozen=True)
+class FeeEval:
+    """One f* re-run: its net log return and, when it did not end LIQUIDATED, its terminal record."""
+    net: float
+    terminal: dict[str, Any] | None = None  # None = LIQUIDATED
 
-    0. Every evaluation (grid, bisection, residual) must be a liquidated re-run. One that is not makes f*
-       unavailable (value None, classification "unavailable_unliquidated_rerun", affected fees listed).
+
+def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[str, Any]:
+    """f* with root checks (review 1 MAJOR-04, review 2 MAJOR-08/09, review 3 user decision 3).
+    `net_at(fee_bps)` is the net log return of a full re-run: a float (LIQUIDATED) or a FeeEval whose `terminal`
+    is set when the re-run did not end LIQUIDATED (its net then marks the BTC left without exit cost).
+
+    0. Liquidation (narrow rule, user decision 3 on review 3): only the re-runs that determine the crossing
+       must end LIQUIDATED: the two grid points bracketing the first downward crossing and every refinement
+       evaluation between them (bisection and residual). One of those not LIQUIDATED makes f* unavailable
+       (value None, classification "unavailable_unliquidated_rerun", `failed_stage`). Other re-runs that are not
+       LIQUIDATED are recorded in `unliquidated_reruns` (fee, stage, status, reason, BTC value) and do not void
+       f*; their marked net still enters the grid crossing counts and the monotonicity check.
     1. Grid 0, 50, ..., 2000 bp. Net at 0 must be > 0, else no f*.
     2. Sign changes on the grid (downward: > 0 then <= 0; upward: <= 0 then > 0) and monotonicity
        (net never rises by more than FSTAR_MONOTONE_TOL between grid points). Grid-only (FSTAR_GRID_CAVEAT).
@@ -820,54 +842,66 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | None]) -> dict[str,
     "unavailable_unliquidated_rerun". `classification_reason` keeps the reason also when value is numeric
     (review 2 MINOR-05; performance.value() clears `reason` for numeric values)."""
     grid = [FSTAR_GRID_STEP_BPS * i for i in range(int(FSTAR_HI_BPS / FSTAR_GRID_STEP_BPS) + 1)]
-    unliquidated: list[float] = []
 
-    def ev(f: Decimal) -> float | None:
-        n = net_at(f)
-        if n is None:
-            unliquidated.append(float(f))
-        return n
+    def ev(f: Decimal) -> FeeEval:
+        r = net_at(f)
+        return r if isinstance(r, FeeEval) else FeeEval(float(r))
 
-    def unavailable(stage: str, **extra: Any) -> dict[str, Any]:
-        reason = "unliquidated_rerun"
-        return value(None, reason, value_bps=None, classification="unavailable_unliquidated_rerun",
-                     classification_reason=reason, verified_root=False, failed_stage=stage,
-                     unliquidated_fees_bps=list(unliquidated), grid_caveat=FSTAR_GRID_CAVEAT, **extra)
+    def record(f: Decimal, stage: str, e: FeeEval, determines: bool) -> dict[str, Any]:
+        t = e.terminal or {}
+        return {"fee_bps": float(f), "stage": stage, "determines_crossing": determines, "net": e.net,
+                "status": t.get("status"), "reason": t.get("reason"), "quantity": t.get("quantity"),
+                "value_krw": t.get("value_krw")}
 
-    raw = [ev(f) for f in grid]
-    curve = [{"fee_bps": float(f), "net": n} for f, n in zip(grid, raw)]
-    if unliquidated:
-        return unavailable("grid", grid=curve)
-    nets = [float(n) for n in raw if n is not None]
+    evals = [ev(f) for f in grid]
+    nets = [e.net for e in evals]
+    curve = [{"fee_bps": float(f), "net": e.net, "liquidated": e.terminal is None} for f, e in zip(grid, evals)]
     down = [i for i in range(1, len(nets)) if nets[i - 1] > 0 >= nets[i]]
     up = [i for i in range(1, len(nets)) if nets[i - 1] <= 0 < nets[i]]
     monotone = all(nets[i] <= nets[i - 1] + FSTAR_MONOTONE_TOL for i in range(1, len(nets)))
-    common = {"net_at_zero_fee": nets[0], "grid": curve, "grid_step_bps": float(FSTAR_GRID_STEP_BPS),
-              "downward_crossings": len(down), "upward_crossings": len(up), "monotone_on_grid": monotone,
-              "grid_caveat": FSTAR_GRID_CAVEAT, "unliquidated_fees_bps": []}
+    bracket_idx = {down[0] - 1, down[0]} if down and nets[0] > 0 else set()
+    records = [record(f, "grid", e, k in bracket_idx) for k, (f, e) in enumerate(zip(grid, evals))
+               if e.terminal is not None]
+
+    def common() -> dict[str, Any]:
+        return {"net_at_zero_fee": nets[0], "grid": curve, "grid_step_bps": float(FSTAR_GRID_STEP_BPS),
+                "downward_crossings": len(down), "upward_crossings": len(up), "monotone_on_grid": monotone,
+                "grid_caveat": FSTAR_GRID_CAVEAT, "liquidation_rule": FSTAR_LIQUIDATION_RULE,
+                "unliquidated_reruns": list(records), "unliquidated_fees_bps": [r["fee_bps"] for r in records]}
+
+    def unavailable(stage: str, **extra: Any) -> dict[str, Any]:
+        reason = "unliquidated_rerun_determines_crossing"
+        return value(None, reason, value_bps=None, classification="unavailable_unliquidated_rerun",
+                     classification_reason=reason, verified_root=False, failed_stage=stage, **extra, **common())
+
     if nets[0] <= 0:
         r0 = "net_nonpositive_at_zero_fee"
         return value(None, r0, value_bps=None, classification=r0, classification_reason=r0, verified_root=False,
-                     **common)
+                     **common())
     if not down:
         r1 = f"above_{FSTAR_HI_BPS}_bp"
         return value(None, r1, value_bps=None, classification=r1, classification_reason=r1, verified_root=False,
-                     **common)
+                     **common())
     i = down[0]
     lo, hi, net_lo, net_hi = grid[i - 1], grid[i], nets[i - 1], nets[i]
+    if evals[i - 1].terminal is not None or evals[i].terminal is not None:
+        return unavailable("bracket", bracket_bps=[float(lo), float(hi)])
     for _ in range(FSTAR_ITERATIONS):
         mid = (lo + hi) / 2
-        n = ev(mid)
-        if n is None:
-            return unavailable("bisection", grid=curve, bracket_bps=[float(lo), float(hi)])
-        if n > 0:
-            lo, net_lo = mid, n
+        e = ev(mid)
+        if e.terminal is not None:
+            records.append(record(mid, "bisection", e, True))
+            return unavailable("bisection", bracket_bps=[float(lo), float(hi)])
+        if e.net > 0:
+            lo, net_lo = mid, e.net
         else:
-            hi, net_hi = mid, n
+            hi, net_hi = mid, e.net
     f_ret = (lo + hi) / 2
-    residual = ev(f_ret)
-    if residual is None:
-        return unavailable("residual", grid=curve, bracket_bps=[float(lo), float(hi)])
+    e_res = ev(f_ret)
+    if e_res.terminal is not None:
+        records.append(record(f_ret, "residual", e_res, True))
+        return unavailable("residual", bracket_bps=[float(lo), float(hi)])
+    residual = e_res.net
     jump = net_lo - net_hi
     sign_ok = net_lo > 0 >= net_hi
     zero_ok = abs(residual) <= FSTAR_RESIDUAL_TOL and jump <= FSTAR_JUMP_TOL
@@ -883,22 +917,18 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | None]) -> dict[str,
                  verified_root=cls == "root" and sign_ok, bracket_bps=[float(lo), float(hi)],
                  net_at_bracket=[net_lo, net_hi], jump=jump, residual_net_at_value=residual,
                  residual_tol=FSTAR_RESIDUAL_TOL, method="grid_then_bisection_then_residual",
-                 iterations=FSTAR_ITERATIONS, **common)
+                 iterations=FSTAR_ITERATIONS, **common())
 
 
 def break_even_fee_vt(rerun: Callable[[CostModel], VtRun], base: CostModel) -> dict[str, Any]:
     """f*: symmetric one-way fee with net log return 0 over full re-runs (kappa, iota, scenario, targets fixed).
-    A re-run that does not end LIQUIDATED is never turned into a number (review 2 MAJOR-08)."""
-    terminals: list[dict[str, Any]] = []
-
-    def net_at(fee_bps: Decimal) -> float | None:
+    Each re-run passes its terminal record when it did not end LIQUIDATED; break_even_fee_curve applies the
+    narrow liquidation rule (review 3 user decision 3)."""
+    def net_at(fee_bps: Decimal) -> FeeEval:
         run = rerun(costs_with_fee(base, fee_bps))
-        if not run.terminal_ok:
-            terminals.append({"fee_bps": float(fee_bps), **run.terminal})
-            return None
-        return net_log_return(run)
+        return FeeEval(net_log_return(run), None if run.terminal_ok else dict(run.terminal))
     out = break_even_fee_curve(net_at)
-    out.update(kappa_bps=str(base.slippage_bps), impact_bps=str(base.impact_bps), unliquidated_reruns=terminals)
+    out.update(kappa_bps=str(base.slippage_bps), impact_bps=str(base.impact_bps))
     return out
 
 
@@ -1019,7 +1049,7 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
                       "fstar": {"grid_step_bps": float(FSTAR_GRID_STEP_BPS), "hi_bps": float(FSTAR_HI_BPS),
                                 "iterations": FSTAR_ITERATIONS, "monotone_tol": FSTAR_MONOTONE_TOL,
                                 "jump_tol": FSTAR_JUMP_TOL, "residual_tol": FSTAR_RESIDUAL_TOL,
-                                "grid_caveat": FSTAR_GRID_CAVEAT},
+                                "grid_caveat": FSTAR_GRID_CAVEAT, "liquidation_rule": FSTAR_LIQUIDATION_RULE},
                       "terminal_statuses": [TERMINAL_LIQUIDATED, TERMINAL_UNLIQUIDATED, TERMINAL_EXIT_BAR_MISSING],
                       "fill_minimum_check": "once, at the decision on the C_D notional (no check at the fill)"},
         "missing_target_days": missing, "missing_target_reasons": reasons,
