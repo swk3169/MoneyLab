@@ -16,7 +16,8 @@ PREREG = "prereg"
 ORDINARY = "ordinary"
 
 # Files that define how agents work, what the guard allows and what CI requires. A PR that
-# touches any of them is merged by the user, never by the gate.
+# touches any of them is merged by the user, never by the gate. The guard keeps a copy of these
+# rules (g5_rule_path in .claude/hooks/guard.py); tests/test_agent_guard.py checks that both agree.
 RULE_FILES = frozenset({
     "src/moneylab/__init__.py",  # runs before the gate modules when the gate starts (-m moneylab.ops...)
     "claude.md",
@@ -29,6 +30,13 @@ RULE_FILES = frozenset({
     "pyproject.toml",
     ".gitignore",
     ".gitattributes",
+    # pytest reads these before pyproject.toml: one at the root could narrow the required CI run
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "tox.ini",
+    "setup.cfg",
 })
 RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
 RULE_PATTERN = re.compile(r"requirements[^/]*\.txt")  # every pinned requirements file at the root

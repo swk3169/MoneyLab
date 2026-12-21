@@ -68,6 +68,10 @@ def ls_tree(paths: set[str]) -> str:
     ("docs/research_vt_m60_impl_notes.md", policy.ORDINARY), ("tests/test_vt_m60.py", policy.ORDINARY),
     ("data/raw_notes.md", policy.ORDINARY), ("src/moneylab/opsx/y.py", policy.ORDINARY),
     ("docs/requirements.txt", policy.ORDINARY), ("data/processed/unlocked/x", policy.ORDINARY),
+    # PR #76 review 8: pytest configuration files that pytest reads before pyproject.toml
+    ("pytest.ini", policy.RULES), (".pytest.ini", policy.RULES), ("pytest.toml", policy.RULES),
+    (".pytest.toml", policy.RULES), ("tox.ini", policy.RULES), ("setup.cfg", policy.RULES),
+    ("docs/pytest.ini.md", policy.ORDINARY),
 ])
 def test_classify(path, cls):
     assert policy.classify(path) == cls

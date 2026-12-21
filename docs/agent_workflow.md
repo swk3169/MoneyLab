@@ -96,6 +96,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
+   pytest가 `pyproject.toml`보다 먼저 읽는 루트 설정 파일(`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`,
+   `tox.ini`, `setup.cfg`. 필수 CI가 고르는 테스트를 줄일 수 있다),
    `.gitattributes`(어느 깊이의 `.gitattributes`·`.gitignore`도), 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
    컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
    `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
@@ -161,20 +163,26 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
   - 문자열 규칙 옆에 git 인자 검사가 하나 더 있다. 셸 줄을 따옴표를 지키며 단순 명령으로 나누고(연산자·리다이렉트·괄호·
     백틱 경계), git 전역 옵션을 건너뛰어 실제 하위 명령과 인자를 본다. 모르는 전역 옵션, `-c`·`--config-env`,
     `git update-index`·`git bundle`은 `git-write` ask다. main·`master`로의 push, force·`--mirror`·`--all`·`--prune` push,
-    `send-pack`·`http-push`, `--output`, `git archive -o`, `git format-patch -o`, commit의 `-n`·`--no-verify`·`--amend`
-    (줄임 포함)는 `git` deny다.
+    `send-pack`·`http-push`, `--output`(git이 받는 줄임 `--out` 포함. `-m` 메시지와 `--` 뒤 경로는 제외), `git archive -o`,
+    `git format-patch -o`, commit의 `-n`·`--no-verify`·`--amend`(줄임 포함)는 `git` deny다.
   - `git-history`에 `git replace`가 들어간다.
   - `env`(명령): 경로 구분자·`=`·`:`(예: `HEAD:.env`)·따옴표 뒤의 `.env*` 이름. 정확히 `.env.example`만 제외한다. 파일
     도구의 `env`는 경로의 어느 성분이든 `.env*`이면(정확히 `.env.example` 제외) deny다.
 - 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script`, `rule-file` (ask)
   - `protected-path`에는 보호 경로를 대상으로 한 pytest 보고서 옵션(`--junitxml`, `--log-file`, `--report-log`, `--html`,
-    `--debug` 등)도 들어간다.
-  - `rule-file`: 셸 리다이렉트(`>`, `>>`, `tee`, `Out-File`, `Set-Content`)·pytest 보고서 옵션·파일 변경 명령이 G5의 규칙
-    파일 중 보호 경로가 아닌 것(`CLAUDE.md`, `AGENTS.md`, `.github/`, `src/moneylab/ops/`, `src/moneylab/__init__.py`,
-    `pyproject.toml`, `requirements*.txt`, `.gitignore`, `.gitattributes`, 게이트 테스트)을 쓰면 ask다. 파일 도구의 편집은
-    PR 작업이라 막지 않고, merge는 G5가 사용자에게 남긴다.
+    `--debug` 등)과 pytest 설정 덮어쓰기(`-o`·`--override-ini` `key=<보호 경로>`, 예: `log_file=`)도 들어간다.
+  - `rule-file`: 쓰는 대상이 G5 규칙 경로이면 ask다. 쓰는 대상은 셸 리다이렉트(`>`, `>>`, `2>`, `tee`, `Out-File`,
+    `Set-Content`, `Add-Content`)의 대상, pytest 보고서 옵션과 `-o`·`--override-ini`의 값, 그리고 파일 변경 명령(`cp`,
+    `sed` 등)과 `git checkout`이 있는 단순 명령의 인자다. 판정은 게이트의 G5 분류(`src/moneylab/ops/policy.py`)를 guard에
+    옮긴 `g5_rule_path`로 하며, 절대 경로나 다른 worktree 경로도 뒤쪽 경로 성분으로 판정한다. 두 분류가 같은지는
+    `tests/test_agent_guard.py`가 검사한다. 쓰는 대상 경로에 `.git` 성분이 있으면 `raw-or-git` deny다(파일 변경 명령의
+    인자이면 ask). 파일 도구의 편집은 PR 작업이라 막지 않고, merge는 G5가 사용자에게 남긴다.
+  - `pytest-config` (ask): pytest의 `-o`·`--override-ini`, `-c`·`--config-file`·`--inifile`·`--rootdir`, 환경 변수
+    `PYTEST_ADDOPTS`. 다른 설정이 보고서·캐시 파일을 어디든 쓰게 할 수 있다.
   - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
-    wildcard(`*`) push refspec, 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
+    wildcard(`*`) push refspec(`--repo`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
+  - 한계: 설정 파일 안의 값, 변수·명령 치환으로 만든 경로, 스크립트가 고르는 경로는 문자열 검사가 알 수 없다. 숨긴
+    명령과 마찬가지로 남은 위험으로 둔다.
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
   `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)
 - 파일 도구: `locked`, `env`, `frozen`, `raw-or-git`, `claude-settings`, `run-state` (deny), `protected-edit` (ask),

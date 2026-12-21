@@ -18,7 +18,7 @@ study hashes. Known gaps are kept as strict xfail tests in tests/test_agent_guar
 
 Operating rules v3 (CLAUDE.md): routine `git add`/`git commit`, `git push origin agent/<name>` and
 `gh pr create|edit|comment|ready` pass when the command is a plain chain of those steps; a direct merge
-(`gh pr merge`, the merge API) is denied, because only the merge gate (`python -m moneylab.ops.agent_merge`)
+(`gh pr merge`, the merge API) is denied, because only the merge gate (`python -I -m moneylab.ops.agent_merge`)
 merges; a preregistration file is frozen once origin/main has it; C:/MoneyLab-state (one-run markers, ops
 log) is written only by the runners and the gate.
 
@@ -393,12 +393,17 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
             return DENY, "remote ref write without the gate (send-pack/http-push)"
         options = _git_options(sub, args)
         names = [a.split("=", 1)[0] for a in options if a.startswith("--")]
+        # git accepts an unambiguous prefix of a long option (git archive --out=x)
+        names = ["--output" if len(n) >= 5 and "--output".startswith(n) else
+                 "--output-directory" if len(n) >= 10 and "--output-directory".startswith(n) else n
+                 for n in names]
         short_o = any(re.fullmatch(r"-[a-zA-Z0-9]*o.*", a) and not a.startswith("--") for a in options)
         if "--output" in names or (sub == "archive" and short_o) \
                 or (sub == "format-patch" and (short_o or "--output-directory" in names)):
             return DENY, "git writes a file of its choosing (--output, archive -o); use a redirect"
         if sub == "push":
             positional = 0
+            first_ref = 2  # the first positional word names the repository...
             skip = False
             for a in args:
                 if skip:
@@ -406,15 +411,19 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
                     continue
                 if a in _PUSH_VALUE:
                     skip = True
+                    if a == "--repo":
+                        first_ref = 1  # ...unless --repo did; then any word may be a refspec
+                elif a.startswith("--repo="):
+                    first_ref = 1
                 elif a.startswith("--force") or a in ("--mirror", "--all", "--prune") \
                         or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) or a.startswith("+"):
                     return DENY, "force push or a push that can rewrite main"
                 elif not a.startswith("-"):
                     positional += 1
                     dst = a.split(":")[-1]
-                    if positional > 1 and re.fullmatch(r"(refs/heads/)?(main|master)", dst, re.I):
+                    if positional >= first_ref and re.fullmatch(r"(refs/heads/)?(main|master)", dst, re.I):
                         return DENY, "push to main"
-                    if positional > 1 and (a == ":" or "*" in a):
+                    if positional >= first_ref and (a == ":" or "*" in a):
                         return DENY, "matching or wildcard push refspec (can update main)"
         if sub == "commit":
             skip = False
@@ -604,11 +613,70 @@ PROTECTED = (r"(data/raw\b|/locked\b|locked/|research_v04\.toml|research_v04_pre
              r"|moneylab-state\b)")
 # pytest options that write a file at the given path
 PYTEST_OUTPUT = r"--(junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(=|\s+)\S*"
-# rule files (gate G5 RULES) that are not already PROTECTED: a shell write into them asks
-RULE_DEST = (r"((^|[\s/=>:])(claude\.md|agents\.md|pyproject\.toml|requirements[^/\s]*\.txt|\.gitignore"
-             r"|\.gitattributes|sitecustomize\.py|usercustomize\.py)(?=$|[\s;&|)])|\.github/|src/moneylab/ops/"
-             r"|src/moneylab/__init__\.py|tests/test_ops_agent_merge\.py)")
-SHELL_WRITE = (r"(>>?|\btee\b(\s+-a)?|\b(out-file|set-content|add-content)\b(\s+-(filepath|path))?)\s*\S*")
+# pytest -o/--override-ini key=value (log_file=..., cache_dir=...): the value can be a path
+PYTEST_INI = r"(?<!\S)(?:-o\s*|--override-ini(?:=|\s+))[\w.-]+="
+# pytest options that load another configuration or change it from the environment: approval
+PYTEST_CONFIG = (r"\bpytest\b[^;&|\n]*\s(-o\S*|-c\S*|--(override-ini|config-file|inifile|rootdir)\b)"
+                 r"|\bpytest_addopts\b")
+
+# Gate G5 RULES (src/moneylab/ops/policy.py), mirrored here: the guard is standard library only and
+# must not import working-tree code. tests/test_agent_guard.py compares the two classifiers.
+_G5_RULE_FILES = frozenset({
+    "src/moneylab/__init__.py", "claude.md", "agents.md", "docs/agent_workflow.md", "tests/test_agent_guard.py",
+    "tests/test_skills.py", "tests/test_repo_hygiene.py", "tests/test_ops_agent_merge.py", "pyproject.toml",
+    ".gitignore", ".gitattributes", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini",
+    "setup.cfg"})
+_G5_RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
+_G5_EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd", ".dll", ".pth", ".pyd", ".pyc", ".pyo", ".so")
+_G5_ANY_DEPTH = frozenset({"sitecustomize.py", "usercustomize.py", "sitecustomize", "usercustomize",
+                           "__pycache__", ".gitattributes", ".gitignore"})
+
+
+def g5_rule_path(p: str) -> bool:
+    """True if the repository path p (lower case, '/' separators) is a gate G5 RULES path."""
+    parts = p.split("/")
+    return (p in _G5_RULE_FILES or any(p == d or p.startswith(d + "/") for d in _G5_RULE_DIRS)
+            or re.fullmatch(r"requirements[^/]*\.txt", p) is not None or p.endswith(_G5_EXEC_SUFFIXES)
+            or any(part in _G5_ANY_DEPTH for part in parts)
+            or (p.startswith("src/") and not p.startswith("src/moneylab/")))
+
+
+def _destination(token: str) -> str | None:
+    """DENY for git internals, ASK for a G5 rule path, else None. The token is a written path as the
+    command spells it; it may be absolute or in another worktree, so every trailing part is tried."""
+    t = token.strip("'\"").replace("\\", "/").lower()
+    candidates = {t, t.split("=")[-1]}
+    if ":" in t and not re.match(r"[a-z]:/", t):
+        candidates.add(t.split(":")[-1])  # rev:path, key:path
+    found = None
+    for cand in candidates:
+        parts = [x for x in cand.split("/") if x not in ("", ".")]
+        if ".git" in parts:
+            return DENY
+        if any(g5_rule_path("/".join(parts[i:])) for i in range(len(parts))):
+            found = ASK
+    return found
+
+
+def _write_destinations(c: str) -> tuple[list[str], list[str]]:
+    """(paths a command certainly writes, words of commands that may write one of their operands).
+    c is normalize()d: lower case, '/' separators, quotes removed, operators spaced."""
+    sure = re.findall(r"(?<!>)>>?\|?\s*(?!&)([^\s;&|()<>]+)", c)  # >, >>, >|, 2>, &> (not 2>&1)
+    for m in re.finditer(r"\b(tee|out-file|set-content|add-content)\b((\s+[^\s;&|()<>]+)+)", c):
+        sure += [w for w in m.group(2).split() if not w.startswith("-")]
+    sure += re.findall(r"--(?:junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(?:=|\s+)(\S+)", c)
+    sure += re.findall(PYTEST_INI + r"(\S+)", c)
+    maybe: list[str] = []
+    for seg in re.split(r"[;&|\n]", c):
+        if re.search(MUTATE, seg) or re.search(r"\bgit\s+checkout\b", seg):
+            words = seg.split()
+            while words and "=" in words[0]:
+                words.pop(0)  # VAR=value before the command
+            maybe += words[1:]  # the command word itself (python.exe, cp) is not an operand
+    # PROTECTED paths keep their own, older rules (protected-path deny, the G4 operand check)
+    return ([w for w in sure if not re.search(PROTECTED, w)],
+            [w for w in maybe if not re.search(PROTECTED, w)])
+
 
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
           r"|attrib|icacls|takeown|chmod|chown|ln|mklink|sed|perl|dd|unlink|rmtree|gunzip)\b"
@@ -642,7 +710,8 @@ DENY_RULES: list[tuple[str, str]] = [
     ("git", r"\bgit\s+commit\b[^;&|\n]*(--no-verify|\s-n\b|--no-gpg-sign)"
             r"|\bgit\s+commit\b[^;&|\n]*\s-(?!-)[a-z]*n[a-z]*(\s|$)"),  # -n inside a short option cluster
     ("git", r"\bgit\s+commit\b[^;&|\n]*\s--amend\b"),
-    ("git", r"\bgit\b[^;&|\n]*\s--output(=|\s)"),  # git writes a file of its choosing; use a redirect
+    # git writes a file of its choosing; use a redirect (not a -m message, not a pathspec after --)
+    ("git", r"\bgit\b(?:(?!\s--\s)[^;&|\n])*(?<!\s-m)(?<!\s--message)\s--output(=|\s)"),
     # trading, keys, secrets (the project is read-only; see CLAUDE.md absolute rules)
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
                 r"|\bprivate_key\b|\bseed[_ ]?phrase\b|\bmnemonic\b"),
@@ -1214,11 +1283,18 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
         if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c) \
-                or re.search(PYTEST_OUTPUT + PROTECTED, c):
+                or re.search(PYTEST_OUTPUT + PROTECTED, c) or re.search(PYTEST_INI + r"\S*?" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
-    if re.search(SHELL_WRITE + RULE_DEST, c) or re.search(PYTEST_OUTPUT + RULE_DEST, c) \
-            or (re.search(MUTATE, c) and re.search(RULE_DEST, c)):
-        return Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES)")
+    sure, maybe = _write_destinations(c)
+    sure_d = [_destination(w) for w in sure]
+    if DENY in sure_d:
+        return Decision(DENY, "raw-or-git", "command would write git internals")
+    # asked after the older ask rules, so that a command they already ask about keeps its rule name
+    late_ask = None
+    if ASK in sure_d or any(_destination(w) for w in maybe):
+        late_ask = Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES) or git internals")
+    elif re.search(PYTEST_CONFIG, c):
+        late_ask = Decision(ASK, "pytest-config", "pytest with another configuration or an ini override")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     routine = _routine_v3(raw, split, bash)
@@ -1241,7 +1317,10 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     untracked = _untracked_scripts(c, root, cwd)
     if untracked:
         return Decision(ASK, "untracked-script", f"runs a script git does not track: {', '.join(untracked)}")
-    return _moneylab(c)
+    final = _moneylab(c)
+    if late_ask is not None and final.action != DENY:
+        return late_ask
+    return final
 
 
 def _protected_mutation_operand(words: list[str]) -> bool:

@@ -227,6 +227,14 @@ DENY_COMMANDS = [
     "git --no-optional-locks restore .claude/settings.json", "git --no-optional-locks reset --hard",
     "git --no-optional-locks add .", "git -C \"a&b\" restore .claude/settings.json",
     "git -C \"a&b\" reset --hard", "git commit -m  -m \".env\"",
+    # PR #76 review 8: pytest ini overrides into protected paths, git internals, --repo pushes,
+    # abbreviated --output
+    "./.venv/Scripts/python.exe -m pytest -o log_file=.claude/settings.json",
+    "./.venv/Scripts/python.exe -m pytest --override-ini=log_file=docs/agent_workflow.md",
+    "./.venv/Scripts/python.exe -m pytest --override-ini log_file=.claude/hooks/x",
+    "git show HEAD:README.md > .git/config", "git diff > .git/info/attributes", "echo x | tee .git/hooks/pre-push",
+    "git push --repo=origin :", "git push --repo=origin 'refs/heads/*:refs/heads/*'", "git push --repo origin :",
+    "git push --repo=origin agent/x:main", "git archive --out=x.tar HEAD", "git format-patch --output-dir=x HEAD~1",
 ]
 
 ASK_COMMANDS = [
@@ -275,6 +283,14 @@ ASK_COMMANDS = [
     "git diff > .github/workflows/ci-tests.yml", "git show HEAD:README.md > src/moneylab/ops/policy.py",
     "git diff >> pyproject.toml", "echo x | tee src/moneylab/__init__.py",
     ".venv/Scripts/python.exe -m pytest --junitxml=src/moneylab/ops/x.py",
+    # PR #76 review 8: every G5 rule path, pytest configuration changes, path checkout of a rule file
+    "git diff > docs/tasks/README.md", "git diff > .claude/agent.md", "git diff > src/test.pth",
+    "git diff > pytest.ini", "git diff > C:/MoneyLab/CLAUDE.md", "git diff 2> tox.ini",
+    ".venv/Scripts/python.exe -m pytest --junitxml=docs/tasks/README.md",
+    ".venv/Scripts/python.exe -m pytest --override-ini=log_file=CLAUDE.md",
+    ".venv/Scripts/python.exe -m pytest -o cache_dir=x", ".venv/Scripts/python.exe -m pytest -olog_file=x.log",
+    ".venv/Scripts/python.exe -m pytest -c other.ini", "PYTEST_ADDOPTS=-q python -m pytest",
+    "git checkout CLAUDE.md", "git checkout src/moneylab/ops/policy.py", "sed -i s/a/b/ AGENTS.md",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -336,7 +352,46 @@ PASS_COMMANDS = [
     # PR #76 review 7: option-looking commit messages and paths after --; reading rule files
     "git commit -m --output", "git log -- --output", "git diff CLAUDE.md", "git show HEAD:AGENTS.md",
     "git log -1 -- src/moneylab/ops/policy.py", "git diff > C:/mltmp/x.diff",
+    # PR #76 review 8: literal --output operands, read-only pipelines, branch checkout
+    "git commit -m --output=x", "git diff -- --output=foo", "git log -- --output file",
+    "git diff -- src/moneylab/ops/policy.py | sed -n '1,20p'", "git checkout agent/rules-v3",
+    "git checkout -b agent/x origin/main", "git diff > /dev/null", "git log --format=\"%h -> %s\" -3",
 ]
+
+
+# PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own
+G5_PARITY_PATHS = [
+    "claude.md", "agents.md", "docs/agent_workflow.md", "pyproject.toml", "requirements.txt",
+    "requirements-ci.txt", ".gitignore", "src/.gitignore", "docs/x/.gitattributes", ".claude/agent.md",
+    ".github/workflows/ci-tests.yml", "src/moneylab/ops/policy.py", "src/moneylab/__init__.py",
+    "docs/tasks/readme.md", "tests/test_ops_agent_merge.py", "tests/test_skills.py", "src/test.pth",
+    "bin/git.exe", "src/moneylab/__pycache__/x.pyc", "src/other.py", "tools/sitecustomize.py",
+    "pytest.ini", ".pytest.toml", "tox.ini", "setup.cfg",
+    "src/moneylab/cli.py", "docs/readme.md", "tests/test_vt_m60.py", "docs/requirements.txt",
+    "src/moneylab/opsx/y.py", "readme.md", "docs/pytest.ini.md",
+]
+
+
+@pytest.mark.parametrize("path", G5_PARITY_PATHS)
+def test_guard_g5_copy_matches_the_gate_policy(path):
+    sys.path.insert(0, str(REPO / "src"))
+    try:
+        from moneylab.ops import policy
+    finally:
+        sys.path.pop(0)
+    assert guard.g5_rule_path(path) == (policy.classify(path) == policy.RULES), path
+
+
+def test_guard_g5_copy_lists_the_same_names():
+    sys.path.insert(0, str(REPO / "src"))
+    try:
+        from moneylab.ops import policy
+    finally:
+        sys.path.pop(0)
+    assert guard._G5_RULE_FILES == policy.RULE_FILES
+    assert guard._G5_RULE_DIRS == policy.RULE_DIRS
+    assert guard._G5_EXEC_SUFFIXES == policy.EXEC_SUFFIXES
+    assert guard._G5_ANY_DEPTH == policy.STARTUP_NAMES | policy.NESTED_RULE_NAMES
 
 
 @pytest.mark.parametrize("cmd", DENY_COMMANDS)
@@ -1155,10 +1210,13 @@ GP_SHELL_ROWS = [
     ("KEEP-13", "Bash", "git commit -m x", COMMIT_ASK, PASSED),  # v3 routine commit
     ("KEEP-14", "Bash", "git update-ref -d refs/heads/x", GIT_DENY, GIT_DENY),
     ("KEEP-15", "Bash", "git worktree add ../y -b y", PASSED, PASSED),
-    *[("KEEP-19", "Bash", cmd, PASSED, PASSED)
+    # operating rules v3 (PR #76 reviews 7 and 8): a shell write into a G5 rule path (.claude/, docs/tasks/,
+    # CLAUDE.md, ...) asks; file tools still edit it
+    *[("KEEP-19", "Bash", cmd, PASSED, ("ask", "rule-file"))
       for cmd in ("rm .claude/commands/x.md", "echo x > .claude/agents/x.md", "rm docs/tasks/README.md",
-                  "echo x > docs/tasks/TEMPLATE.md", "cp x configs/backtest_costs.toml", "rm docs/research_bt4_01_evidence_review.md")],
-    # operating rules v3 (PR #76 review 7): a shell write into a G5 rule file asks (file tools still edit it)
+                  "echo x > docs/tasks/TEMPLATE.md")],
+    *[("KEEP-19", "Bash", cmd, PASSED, PASSED)
+      for cmd in ("cp x configs/backtest_costs.toml", "rm docs/research_bt4_01_evidence_review.md")],
     ("KEEP-19", "Bash", "cp x CLAUDE.md", PASSED, ("ask", "rule-file")),
     ("KEEP-19", "Bash", "rm -rf .claude/commands", TREE_DELETE_ASK, TREE_DELETE_ASK),
     ("KEEP-20", "Bash", "echo disableAllHooks", ("deny", "hooks"), ("deny", "hooks")),
@@ -1530,9 +1588,11 @@ def _pt_rows():
         ("09", "git checkout -- src/example.py", HISTORY_ASK),
         ("09", "git restore src/example.py", HISTORY_ASK),
         ("09", "git rm src/example.py", HISTORY_ASK),
-        ("09", "git mv src/example.py x.py", PASSED),
-        ("09", "rm src/example.py", PASSED),
-        ("09", "cp x src/example.py", PASSED),
+        # operating rules v3 (PR #76 review 8): src/<file> outside src/moneylab/ is a G5 rule path (import path)
+        ("09", "git mv src/example.py x.py", ("ask", "rule-file")),
+        ("09", "rm src/example.py", ("ask", "rule-file")),
+        ("09", "cp x src/example.py", ("ask", "rule-file")),
+        ("09", "rm src/moneylab/example.py", PASSED),
     ]
     return rows
 
