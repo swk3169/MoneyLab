@@ -354,6 +354,28 @@ def test_flat_exit_states_quantity_zero_and_reason():
     assert recs[-1]["status"]["change"]["reason"] == "final_record_date"
 
 
+def test_refused_liquidation_is_recorded_as_refused():
+    # review 3 MINOR-01: a holding below the minimum order at the exit is a refused plan, not a flat book
+    full_d, full_h = YEAR_SERIES
+    st = lf.CellState.initial("B2", "E0")
+    st.qty, st.last_day = Decimal("0.00000001"), CAL.final - DAY
+    r = lf.step(st, CAL.final, full_d, full_h, CAL, now=None)
+    dec, fill = r.records["decision"], r.records["e0_fill"]
+    assert dec["result"] == lf.EXIT_PLAN and dec["new"] == lf.REFUSED and dec["refused"]
+    assert fill["status"] == lf.NO_ORDER_DUE and fill["reason"] == dec["refused"]
+    assert r.state.terminal["status"] == lf.UNLIQUIDATED
+
+
+def test_risk_and_final_date_on_one_measurement_keep_both_reasons():
+    # review 3 MINOR-03: the first exceedance at M_364 records both transitions
+    full_d, full_h = YEAR_SERIES
+    st = lf.CellState.initial("A", "E0")
+    st.last_day, st.peak, st.prev_equity = CAL.final - DAY, 1.0, float(lf.CAPITAL)
+    r = lf.step(st, CAL.final, full_d, full_h, CAL, now=None)
+    assert (r.state.progress, r.state.risk) == (lf.TERMINAL, lf.RISK_STOP_PENDING)
+    assert r.records["status"]["change"]["reason"] == "e0_daily_mdd_above_30pct+final_record_date"
+
+
 def test_measurement_without_any_price_is_null_not_zero():
     closes = [100] * 230 + [200] * 400
     days, hours = bars(closes)

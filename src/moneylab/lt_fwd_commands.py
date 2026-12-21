@@ -129,9 +129,10 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
     now = datetime.now(UTC)
     commit, clean = _git_state()
     start, cal = rec.load_start(roots)
-    _, prev = rec.last_end_state(roots)
-    first = cal.j0 if prev is None else datetime.fromisoformat(
-        prev["record_date"].replace("Z", "+00:00")) + lf.DAY
+    cps = rec.cell_checkpoints(roots)  # each cell restarts after its own checkpoint (D13)
+    cells = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
+    first = cal.j0 if len(cps) < len(cells) else min(
+        datetime.fromisoformat(cps[k][1].replace("Z", "+00:00")) for k in cells) + lf.DAY
     plan = [f"{lf.STUDY_ID} record ({start['label']}, mode {args.mode}, R {start['r_day']})",
             f"  record dates: {first.strftime('%Y-%m-%d')} .. {now.strftime('%Y-%m-%d')} (earlier ones RECOVERED)",
             f"  inputs: every verified pull under {roots.candles}", f"  code: {commit} clean={clean}",

@@ -591,11 +591,11 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
     st.last_day = day
     status = status_record(st)
     if (st.progress, st.risk) != (progress0, risk0):
-        if st.risk != risk0:
-            reason, basis = "e0_daily_mdd_above_30pct", st.risk_exceed_time
-        else:
-            reason, basis = "final_record_date", val_time
-        status["change"] = {"from": {"progress": progress0, "risk": risk0}, "reason": reason,
+        # both transitions of one date are kept: the risk exceedance and the final record date
+        reasons = (["e0_daily_mdd_above_30pct"] if st.risk != risk0 else []) + (
+            ["final_record_date"] if st.progress != progress0 else [])
+        basis = st.risk_exceed_time if st.risk != risk0 else val_time
+        status["change"] = {"from": {"progress": progress0, "risk": risk0}, "reason": "+".join(reasons),
                             "measure_time": _dt(basis)}
     rec |= {"decision": decision_rec, "e0_fill" if st.scenario == "E0" else "fill": fill_rec,
             "measure": measure_rec, "status": status, "fills_booked": booked}
@@ -630,11 +630,11 @@ def _exit_step(st: CellState, day: datetime, p_dec: Decimal | None, decided_at: 
         out |= {"exit_quantity": "0", "reason": "no_holding"}
     else:
         if p_dec is None:
-            out["refused"] = "no_decision_price"
+            out |= {"new": REFUSED, "refused": "no_decision_price"}
         else:
             splan = plan_sell(st.qty, p_dec, costs, rules)
             if splan.leg is None:
-                out["refused"] = str(splan.refused)
+                out |= {"new": REFUSED, "refused": str(splan.refused)}  # a refused liquidation, not a flat book
                 splan = None
             else:
                 exit_order = Pending(day, "sell", decided_at, MEASURE.order_time(day), p_dec,

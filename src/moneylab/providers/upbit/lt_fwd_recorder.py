@@ -423,10 +423,10 @@ def _manifests(roots: Roots) -> list[tuple[Path, dict[str, Any]]]:
 
 
 def _listed(roots: Roots) -> dict[str, tuple[str, str]]:
-    """Every file path listed in the study's daily hash files: (SHA-256, UTC date the hash file was made)."""
+    """Every file path listed in the study's daily hash files: (SHA-256, UTC time the hash file was made)."""
     out: dict[str, tuple[str, str]] = {}
     for _, doc in _manifests(roots):
-        made = str(doc.get("created_utc", ""))[:10]
+        made = _made(doc)
         for item in doc.get("files", []):
             out.setdefault(item["path"], (item["sha256"], made))
     return out
@@ -437,34 +437,80 @@ def _abs(rel: str, roots: Roots) -> Path:
     return (roots.raw if name == "raw" else roots.processed) / rest
 
 
-def _checkpoint(f: Path, roots: Roots, listed: dict[str, tuple[str, str]]) -> dict[str, Any] | None:
-    """The end state if it may start the next run: a hash file lists it with the same SHA-256, and its run is a
-    recovery or an original whose hash file was made on the record date and whose candidates were all recorded.
-    An incomplete original (a G1 missing date) is recovered by the next run instead (prereg "누락 뒤 복구")."""
-    entry = listed.get(_rel(f, roots))
-    if entry is None or entry[0] != sha256_file(f):
+ON_TIME_BEFORE = timedelta(hours=23, minutes=59)  # a hash file stamped later gets no on-time credit (D14)
+
+
+def _verified_run(f: Path, roots: Roots, listed: dict[str, tuple[str, str]]) -> tuple[dict, dict, str] | None:
+    """(end state, run, hash-file date) of a listed end-state file, after checking the evidence. None for an end
+    state no hash file lists (a run stopped before its hash file: not evidence). A listed file whose bytes, run
+    file or identifying fields disagree raises: a broken record is reported, never skipped."""
+    rel = _rel(f, roots)
+    entry = listed.get(rel)
+    if entry is None:
         return None
+    if entry[0] != sha256_file(f):
+        raise RecorderError(f"integrity: {rel} differs from its daily hash file")
     doc = json.loads(f.read_text(encoding="utf-8"))
-    run = json.loads(_abs(doc["run_file"], roots).read_text(encoding="utf-8"))
+    run_rel = doc.get("run_file", "")
+    run_path = _abs(run_rel, roots)
+    run_entry = listed.get(run_rel)
+    run_sha = sha256_file(run_path) if run_path.is_file() else None
+    if run_entry is None or run_sha is None or run_entry[0] != run_sha or doc.get("run_sha256") != run_sha:
+        raise RecorderError(f"integrity: run file {run_rel} of {rel} is missing, unlisted or changed")
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    if run.get("record_date") != doc.get("record_date") or run.get("run_utc") != doc.get("run_utc") \
+            or run.get("study") != lf.STUDY_ID or doc.get("study") != lf.STUDY_ID:
+        raise RecorderError(f"integrity: {rel} and {run_rel} do not belong to the same run")
+    return doc, run, entry[1]
+
+
+def _cell_good(key: str, run: dict[str, Any], made: str) -> bool:
+    """An end-state cell may start the next run (D13): a recovery run's cells, or an original's cell whose hash
+    file was made on the record date before ON_TIME_BEFORE and, for a judged candidate cell, whose candidate
+    was recorded (or no longer required). Candidates are judged one by one (prereg G1 per candidate)."""
     if run["recovered"]:
-        return doc
-    if entry[1] != doc["record_date"][:10]:
-        return None  # the hash file was not made within the record date (a run that crossed midnight)
-    return doc if all(g.get("recorded", True) for g in run["g1"].values()) else None
+        return True
+    made_at = datetime.fromisoformat(made.replace("Z", "+00:00")) if made else None
+    day = datetime.fromisoformat(run["record_date"].replace("Z", "+00:00"))
+    if made_at is None or not day <= made_at < day + ON_TIME_BEFORE:
+        return False  # made after the record date, or too close to midnight to be sure it was within it
+    strategy, scenario = key.split("/")
+    if strategy in lf.CANDIDATES and scenario == lf.SCENARIO_JUDGED:
+        return run["g1"].get(strategy, {}).get("recorded", True) is not False
+    return True
 
 
-def last_end_state(roots: Roots) -> tuple[Path | None, dict[str, Any] | None]:
-    """The checkpoint: the latest end-state file `_checkpoint` accepts. Later end states stay on disk; their
-    dates are computed again (RECOVERED when the run is on a later date)."""
+def cell_checkpoints(roots: Roots) -> dict[str, tuple[Path, str, dict[str, Any]]]:
+    """For every cell: (end-state file, record date, cell state) of its latest good end state. Each cell has its
+    own checkpoint, so recovering one candidate never recomputes another candidate's complete originals."""
     listed = _listed(roots)
     rec = roots.study / "records"
     dates = sorted(p.name for p in rec.iterdir() if p.is_dir()) if rec.exists() else []
+    out: dict[str, tuple[Path, str, dict[str, Any]]] = {}
     for name in reversed(dates):
         for f in sorted((rec / name).glob("end_state_*.json"), reverse=True):
-            doc = _checkpoint(f, roots, listed)
-            if doc is not None:
-                return f, doc
-    return None, None
+            found = _verified_run(f, roots, listed)
+            if found is None:
+                continue
+            doc, run, made = found
+            for key, cell in doc["cells"].items():
+                if key not in out and _cell_good(key, run, made):
+                    out[key] = (f, doc["record_date"], cell)
+    return out
+
+
+# a manifest's "created_utc" is "YYYY-MM-DDTHH:MM:SS...": the hash-file date and time used by _cell_good
+def _made(doc: dict[str, Any]) -> str:
+    return str(doc.get("created_utc", ""))
+
+
+def last_end_state(roots: Roots) -> tuple[Path | None, dict[str, Any] | None]:
+    """The latest end-state file that is good for every cell it holds (kept for reports and tests)."""
+    cps = cell_checkpoints(roots)
+    if not cps:
+        return None, None
+    f, date, _ = max(cps.values(), key=lambda v: v[1])
+    return f, json.loads(f.read_text(encoding="utf-8"))
 
 
 # required fields of the four G1 items by status ("일별 기록 항목과 상태 값"); a missing, null or empty field,
@@ -480,7 +526,14 @@ def _present(d: Any, *keys: str) -> bool:
 
 
 def _order_ok(o: Any) -> bool:
-    return _present(o, "decision_day", "side") and (_present(o, "krw") or _present(o, "quantity"))
+    """An order reference: a buy is sized in KRW, a sell in BTC quantity (lt_fwd._ref)."""
+    if not _present(o, "decision_day", "side"):
+        return False
+    return (o["side"] == "buy" and _present(o, "krw")) or (o["side"] == "sell" and _present(o, "quantity"))
+
+
+_TERMINAL = {lf.LIQUIDATED: (), lf.UNLIQUIDATED: ("reason", "quantity", "value_krw"),
+             lf.EXIT_BAR_MISSING: ("quantity",)}
 
 
 def candidate_problems(cell: dict[str, Any], strategy: str, *, trial: bool = False) -> list[str]:
@@ -525,6 +578,9 @@ def candidate_problems(cell: dict[str, Any], strategy: str, *, trial: bool = Fal
             out.append("e0_fill deadline")
         if s in (lf.FILL_REFUSED,) and not _present(fill, "reason"):
             out.append("e0_fill reason")
+        if s == lf.NO_ORDER_DUE and isinstance(dec, dict) and dec.get("result") == lf.EXIT_PLAN \
+                and not _present(fill, "reason"):
+            out.append("e0_fill NO_ORDER_DUE reason")  # the terminal rule requires the reason
     need = ("cash", "quantity", "mark_price", "mark_bar_end") + (() if trial else ("equity", "weight"))
     if not isinstance(meas, dict) or meas.get("status") not in (lf.BAR, lf.FALLBACK) or not _present(
             meas, *need) or (trial and meas.get("performance") != "NOT_COMPUTED_DRY_RUN"):
@@ -536,7 +592,10 @@ def candidate_problems(cell: dict[str, Any], strategy: str, *, trial: bool = Fal
     else:
         if st["risk"] == lf.RISK_STOP_PENDING and not _present(st, "exceed_time", "scheduled_check"):
             out.append("status RISK_STOP_PENDING fields")
-        if st["progress"] == lf.TERMINAL and not _present(st.get("terminal"), "status"):
+        term = st.get("terminal")
+        term_ok = isinstance(term, dict) and term.get("status") in _TERMINAL and _present(
+            term, "status", *_TERMINAL[term["status"]])
+        if st["progress"] == lf.TERMINAL and not term_ok:
             out.append("status TERMINAL fields")
         if "change" in st and not _present(st["change"], "from", "reason", "measure_time"):
             out.append("status change fields")
@@ -638,16 +697,21 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
         raise RecorderError(f"record runs between 01:05 and 23:50 UTC, not {utc_iso(now)}")
-    prev_path, prev = last_end_state(roots)
-    if prev is None:
-        states = {f"{s}/{e}": lf.CellState.initial(s, e) for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY}
-        next_date = cal.j0
-        prev_sha = None
-    else:
-        states = {k: lf.state_from_doc(v) for k, v in prev["cells"].items()}
-        next_date = datetime.fromisoformat(prev["record_date"].replace("Z", "+00:00")) + lf.DAY
-        assert prev_path is not None
-        prev_sha = sha256_file(prev_path)
+    cps = cell_checkpoints(roots)
+    keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
+    states: dict[str, lf.CellState] = {}
+    done: dict[str, datetime] = {}  # the last record date each cell has
+    source: dict[str, dict[str, str]] = {}  # the end state each cell starts the next date from (G4)
+    for key in keys:
+        if key in cps:
+            f, rdate, cell = cps[key]
+            states[key] = lf.state_from_doc(cell)
+            done[key] = datetime.fromisoformat(rdate.replace("Z", "+00:00"))
+            source[key] = {"file": _rel(f, roots), "sha256": sha256_file(f)}
+        else:
+            s, e = key.split("/")
+            states[key], done[key] = lf.CellState.initial(s, e), cal.j0 - lf.DAY
+    next_date = min(done.values()) + lf.DAY
     last_date = min(today, cal.final + lf.DAY)
     if next_date > last_date:
         raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
@@ -660,10 +724,12 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         recovered = date < today
         check = first_decision_check(inputs, cal) if day == cal.d0 else None
         force = None if check is None or check["passed"] else "first_decision_check:" + "+".join(check["failures"])
+        stepped = [k for k in keys if done[k] < date]  # cells whose own checkpoint is before this date
         cells = {}
         new_states = {}
-        for key, st in states.items():
-            r = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=now, trial=trial, force_missing=force)
+        for key in stepped:
+            r = lf.step(states[key], day, inputs.daily, inputs.hourly, cal, now=now, trial=trial,
+                        force_missing=force)
             new_states[key] = r.state
             cells[key] = r.records
             if recovered:
@@ -671,6 +737,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         g1: dict[str, Any] = {}
         for c in lf.CANDIDATES:
             key = f"{c}/{lf.SCENARIO_JUDGED}"
+            if key not in new_states:
+                continue  # this date's original record of the candidate stands
             if states[key].progress in (lf.STOPPED_RISK, lf.NOT_EVALUABLE):
                 g1[c] = {"required": False, "reason": states[key].progress}
                 continue
@@ -686,8 +754,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                    "record_date": utc_iso(date), "signal_day": utc_iso(day), "run_utc": utc_iso(now),
                    "recovered": recovered, "recovery_run_date": utc_iso(today) if recovered else None,
                    "code_commit": code_commit, "start_record_sha256": sha256_file(roots.study / "start.json"),
-                   "start_state_file": None if prev_path is None else _rel(prev_path, roots),
-                   "start_state_sha256": prev_sha, "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
+                   "start_states": {k: source.get(k) for k in stepped},  # None: the initial state
+                   "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
                    "input_conflicts": inputs.conflicts, "first_decision_check": check,
                    "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
                    "decisions": list(lf.DECISIONS), "cells": cells}
@@ -697,9 +765,11 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                    "cells": {k: lf.state_to_doc(v) for k, v in new_states.items()}}
         end_path = _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
         written += [run_file, end_path]
-        states, prev_path, prev_sha = new_states, end_path, sha256_file(end_path)
+        end_ref = {"file": _rel(end_path, roots), "sha256": sha256_file(end_path)}
+        for key in stepped:
+            states[key], done[key], source[key] = new_states[key], date, end_ref
         date += lf.DAY
-    written.append(write_daily_hashes(roots, now=utcnow()))
+    written.append(write_daily_hashes(roots, utcnow=utcnow))
     return written
 
 
@@ -730,12 +800,15 @@ def unlisted_files(roots: Roots) -> list[Path]:
     return sorted(p for p in out if _rel(p, roots) not in listed)
 
 
-def write_daily_hashes(roots: Roots, *, now: datetime) -> Path:
-    now = _now_utc(now)
+def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+    """The daily hash file. Files are listed and hashed first; the clock is read right before the create-new
+    write, so "created_utc" is the publication time. A file stamped at or after ON_TIME_BEFORE gives no
+    on-time credit (_cell_good), which leaves the write itself a minute before midnight (D14)."""
+    files = [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in unlisted_files(roots)]
+    now = _now_utc(utcnow())
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "date": utc_iso(today),
-           "created_utc": utc_iso(now),
-           "files": [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in unlisted_files(roots)]}
+           "created_utc": utc_iso(now), "files": files}
     return _create(roots.study / "hashes" / today.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",
                    _json_bytes(doc))
 
