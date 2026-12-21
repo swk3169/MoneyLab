@@ -53,6 +53,11 @@ def normalize(path: str) -> str:
     return p.rstrip("/").lower()
 
 
+# at any depth: compiled-module caches, and git files that change checkout or status behaviour in
+# their subtree (a nested .gitattributes can change the working-tree bytes of frozen files)
+NESTED_RULE_NAMES = frozenset({"__pycache__", ".gitattributes", ".gitignore"})
+
+
 def _in_dir(p: str, dirs: tuple[str, ...]) -> bool:
     return any(p == d or p.startswith(d + "/") for d in dirs)
 
@@ -69,7 +74,7 @@ def classify(path: str) -> str:
     if _in_dir(p, RAW_DIRS) or "locked" in parts or any(_is_env(part) for part in parts):
         return RAW
     if (p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p) or p.endswith(EXEC_SUFFIXES)
-            or any(part in STARTUP_NAMES or part == "__pycache__" for part in parts)
+            or any(part in STARTUP_NAMES or part in NESTED_RULE_NAMES for part in parts)
             or (p.startswith("src/") and not p.startswith("src/moneylab/"))):
         return RULES
     if PREREG_PATTERN.fullmatch(p):

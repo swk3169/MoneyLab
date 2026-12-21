@@ -205,6 +205,18 @@ DENY_COMMANDS = [
     "gh pr comment 1 --body \"`gh pr merge 3`\"", "bash -c \"git push --force origin agent/x\"",
     "git add a && git commit -m -m \"--no-verify\"", "git add a && git commit -m -m \"--amend\"",
     "git commit -m -m '--no-verify'",
+    # PR #76 review 6: unknown global options, a quoted -C value with an operator, quoted options,
+    # quoted operators before an option, archive/format-patch output, an executable wrapper with --,
+    # abbreviated long options, a value-taking cluster
+    "git --no-optional-locks push origin HEAD:main", "git --no-optional-locks send-pack origin HEAD:main",
+    "git -C \"a&b\" push origin HEAD:main", "git -C \"a&b\" send-pack origin HEAD:main",
+    "git --unknown-opt push --force origin agent/x", "git push origin agent/x:refs/heads/main",
+    "git push --mirror origin", "git push --all origin", "git push -uf origin agent/x",
+    "git diff \"--output=.claude/hooks/my file\"", "git log --format=\"%h|%s\" --output=.claude/hooks/guard.py",
+    "git log --format=\"a|b\" --output=.claude/settings.json", "git archive -o .claude/settings.json HEAD",
+    "git archive -o.claude/x HEAD", "git archive --output=x.tar HEAD", "git format-patch -o out HEAD~1",
+    "bash -c -- \"gh pr merge 3\"", "git commit --amen -m x", "git commit --no-verif -m x",
+    "git commit -anm x", "git commit -m x -n",
 ]
 
 ASK_COMMANDS = [
@@ -242,6 +254,12 @@ ASK_COMMANDS = [
     # PR #76 review 5: a shell operator right after the option
     "git fetch -p&&git status", "git fetch --all -P; git status", "git fetch --prune;git status",
     "git diff --ext-diff|cat", "git show --textconv|cat", "git fetch -f||git status",
+    # PR #76 review 6: attached redirects, quoted operators before the option, index flags,
+    # unknown global options
+    "git fetch -p>/dev/null", "git diff --ext-diff>/dev/null", "git log --format=\"%h | %s\" --ext-diff",
+    "git log --format=\"%h | %s\" --textconv", "git update-index --skip-worktree src/moneylab/ops/policy.py",
+    "git update-index --assume-unchanged src/moneylab/ops/agent_merge.py", "git --no-such-option status",
+    "git bundle create x.bundle HEAD",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -294,6 +312,12 @@ PASS_COMMANDS = [
     "git add a && git commit -m \"ok\" && gh pr create -t x -b \"fix --amend\"",
     "gh pr create --title \"fix\" --body \"gh pr merge is blocked\"",
     "gh pr comment 3 --body \"git push origin main\"", "git status 2>&1", "git log -1 >&2",
+    # PR #76 review 6: single-word prose after a commit, a mention of main that is not a destination,
+    # known global options
+    "git add a && git commit -m \"ok\" && gh pr comment 1 --body \"--amend\"",
+    "git add a && git commit -m \"ok\" && gh pr comment 1 --body \"--no-verify\"",
+    "git --no-pager log -1", "git -C sub status",
+    "git --no-optional-locks status", "git push -u origin agent/main-fix", "git log --format=\"%h|%s\" -3",
 ]
 
 

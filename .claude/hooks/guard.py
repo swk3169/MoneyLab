@@ -208,8 +208,10 @@ def _on_origin_main(rel: str, path: str) -> bool | None:
 
 _HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?\n.*?\n\s*\1\b", re.S)
 # a quoted message that starts with '-' is kept: after `-m -m`, git reads "--no-verify" as an option
-_COMMIT_MSG = re.compile(r"(?<![\w-])(-m|--message)(=|\s*)(\"(?!-)[^\"$`]*\"|'(?!-)[^']*')")
-_SEGMENT_COMMIT_MSG = re.compile(r"(\bgit\s+commit\b(?:[^;&|\n\"']|\"[^\"]*\"|'[^']*')*?\s)(?:-m|--message)(?:=|\s*)"
+_AFTER_VALUE_OPTION = r"(?<!-m\s)(?<!-F\s)(?<!-C\s)(?<!-c\s)(?<!-t\s)(?<!--message\s)"
+_COMMIT_MSG = re.compile(_AFTER_VALUE_OPTION + r"(?<![\w-])(-m|--message)(=|\s*)(\"(?!-)[^\"$`]*\"|'(?!-)[^']*')")
+_SEGMENT_COMMIT_MSG = re.compile(r"(\bgit\s+commit\b(?:[^;&|\n\"']|\"[^\"]*\"|'[^']*')*?\s)" + _AFTER_VALUE_OPTION
+                                 + r"(?:-m|--message)(?:=|\s*)"
                                  r"(?:\"(?!-)[^\"$`]*\"|'(?!-)[^']*')")
 
 
@@ -224,7 +226,7 @@ def _strip_commit_messages(cmd: str) -> str:
 
 # a quoted string right after one of these is a program to run, not prose
 _RUNS_ARGUMENT = re.compile(r"(^|[\s;&|(])(-\w*c|-command|/c|eval|exec|iex|invoke-expression|xargs|watch|nohup"
-                            r"|sudo|env|time|start|start-process|-exec|-execdir|-ex)\s*$", re.I)
+                            r"|sudo|env|time|start|start-process|-exec|-execdir|-ex)(\s+--)?\s*$", re.I)
 
 
 def _blank_prose(cmd: str) -> str:
@@ -241,6 +243,187 @@ def _blank_prose(cmd: str) -> str:
         return text if re.search(r"[/\\](git|python[\d.]*|py|powershell|pwsh|bash|sh|cmd|node|gh)(\.exe)?['\"]$",
                                  text, re.I) else " _ "
     return re.sub(r"'[^']*'|\"[^\"]*\"", blank, cmd)
+
+
+def _shell_segments(cmd: str) -> list[list[str]]:
+    """Simple commands of a shell line as word lists, quotes resolved and kept as word boundaries.
+    Operators (; & && | || newline, parentheses, backticks) end a command; a redirect's operator and
+    target are dropped, attached (`-p>/dev/null`) or not, and a leading fd number (`2>`) with it.
+    Heredoc bodies are removed first. Backslashes stay literal (Windows paths)."""
+    cmd = _HEREDOC.sub(" ", cmd)
+    segs: list[list[str]] = [[]]
+    word: str | None = None
+    skip_next = False  # the next word is a redirect target
+    quote = ""
+    i, n = 0, len(cmd)
+
+    def flush() -> None:
+        nonlocal word, skip_next
+        if word is not None:
+            if skip_next:
+                skip_next = False
+            else:
+                segs[-1].append(word)
+        word = None
+
+    while i < n:
+        ch = cmd[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and i + 1 < n and cmd[i + 1] in '"\\$`':
+                i += 1
+                word = (word or "") + cmd[i]
+            else:
+                word = (word or "") + ch
+        elif ch in "'\"":
+            quote = ch
+            word = word or ""
+        elif ch.isspace():
+            flush()
+            if ch == "\n":
+                segs.append([])
+        elif ch in "<>" or (ch == "&" and cmd[i + 1:i + 2] == ">"):
+            if word is not None and word.isdigit():
+                word = None  # 2>file: the fd number belongs to the redirect
+            flush()
+            j = i
+            while j < n and cmd[j] in "<>&|":
+                j += 1
+            op = cmd[i:j]
+            i = j
+            # >&2, 2>&1: the target is an fd number; otherwise the next word is the target
+            m = re.match(r"\d+|-", cmd[i:]) if op.endswith("&") else None
+            if m:
+                i += m.end()
+            else:
+                skip_next = True
+            continue
+        elif ch in ";&|()`":
+            flush()
+            skip_next = False
+            segs.append([])
+        else:
+            word = (word or "") + ch
+        i += 1
+    flush()
+    return [s for s in segs if s]
+
+
+_GIT_EXE = re.compile(r"(?:^|[/\\])(git|git-send-pack|git-http-push)(?:\.exe)?$", re.I)
+# git global options that take the next word as their value
+_GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+_GIT_GLOBAL_KNOWN = {"--no-pager", "-p", "--paginate", "-P", "--bare", "--no-replace-objects", "--literal-pathspecs",
+                     "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
+                     "--no-lazy-fetch", "--no-advice", "--version", "--help"}
+_GIT_ATTACHED_GLOBAL = ("--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=", "--exec-path=")
+_GIT_RUN_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--ext-diff", "--textconv", "--prune",
+                    "--prune-tags")
+_COMMIT_VALUE = {"-m", "-F", "-C", "-c", "-t", "--author", "--date", "--cleanup", "--fixup", "--squash",
+                 "--message", "--file", "--template", "--reuse-message", "--reedit-message", "--trailer",
+                 "--pathspec-from-file"}
+_COMMIT_DENY = {"--amend": 4, "--no-verify": 6, "--no-gpg-sign": 6}  # long option: shortest prefix git accepts
+_PUSH_VALUE = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
+
+
+def _git_argument_check(cmd: str) -> tuple[str, str] | None:
+    """(DENY or ASK, reason) for git invocations found word by word, else None. The text rules
+    read a flattened line; this reads arguments with their quoting, so an unknown global option,
+    a quoted option or an attached redirect cannot hide the subcommand or an option."""
+    result: tuple[str, str] | None = None
+    for words in _shell_segments(cmd):
+        k = next((i for i, w in enumerate(words) if _GIT_EXE.search(w)), None)
+        if k is None:
+            continue
+        exe = _GIT_EXE.search(words[k]).group(1).lower()  # type: ignore[union-attr]
+        if exe != "git":
+            return DENY, "remote ref write without the gate (send-pack/http-push)"
+        rest = words[k + 1:]
+        i, unknown, config = 0, False, False
+        while i < len(rest) and rest[i].startswith("-"):
+            o = rest[i]
+            if o in _GIT_GLOBAL_VALUE:
+                config = config or o in ("-c", "--config-env")
+                i += 2
+                continue
+            if o.startswith("--config-env="):
+                config = True
+            elif not (o in _GIT_GLOBAL_KNOWN or o.startswith(_GIT_ATTACHED_GLOBAL)):
+                unknown = True
+            i += 1
+        if i >= len(rest):
+            continue
+        sub, args = rest[i].lower(), rest[i + 1:]
+        if sub in ("send-pack", "http-push"):
+            return DENY, "remote ref write without the gate (send-pack/http-push)"
+        names = [a.split("=", 1)[0] for a in args if a.startswith("--")]
+        if "--output" in names or (sub == "archive" and any(a == "-o" or a.startswith("-o") for a in args)) \
+                or (sub == "format-patch" and any(a.startswith("-o") or a.startswith("--output-directory")
+                                                  for a in args)):
+            return DENY, "git writes a file of its choosing (--output, archive -o); use a redirect"
+        if sub == "push":
+            positional = 0
+            skip = False
+            for a in args:
+                if skip:
+                    skip = False
+                    continue
+                if a in _PUSH_VALUE:
+                    skip = True
+                elif a.startswith("--force") or a in ("--mirror", "--all", "--prune") \
+                        or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) or a.startswith("+"):
+                    return DENY, "force push or a push that can rewrite main"
+                elif not a.startswith("-"):
+                    positional += 1
+                    dst = a.split(":")[-1]
+                    if positional > 1 and re.fullmatch(r"(refs/heads/)?(main|master)", dst, re.I):
+                        return DENY, "push to main"
+        if sub == "commit":
+            skip = False
+            for a in args:
+                if skip:
+                    skip = False
+                    continue
+                if a == "--":
+                    break
+                if a in _COMMIT_VALUE:
+                    skip = True
+                elif a.startswith("--"):
+                    name = a.split("=", 1)[0]
+                    if any(full.startswith(name) and len(name) >= m for full, m in _COMMIT_DENY.items()):
+                        return DENY, "commit without hooks or signing, or amend"
+                elif re.fullmatch(r"-[a-zA-Z].*", a):
+                    for j, ch in enumerate(a[1:]):
+                        if ch == "n":
+                            return DENY, "commit without hooks (-n)"
+                        if ch in "mFCct":
+                            skip = j == len(a) - 2  # the value is the next word
+                            break
+        ask = None
+        if config:
+            ask = "git -c / --config-env can name a program"
+        elif unknown:
+            ask = "unknown git global option"
+        elif sub in ("update-index", "bundle"):
+            ask = f"git {sub} changes the index or writes a file"
+        elif any(name in _GIT_RUN_OPTIONS for name in names):
+            ask = "git option that runs a program or prunes refs"
+        elif sub == "fetch":
+            positional = 0
+            for a in args:
+                if a.startswith("--"):
+                    if a.split("=", 1)[0] in ("--force", "--update-head-ok", "--refmap", "--recurse-submodules"):
+                        ask = "git fetch that forces, prunes or updates local refs"
+                elif re.fullmatch(r"-[a-zA-Z]+", a):
+                    if re.search(r"[pPfu]", a):
+                        ask = "git fetch that forces, prunes or updates local refs"
+                else:
+                    positional += 1
+                    if positional > 1 and re.search(r":(?![/\\])\S", a):
+                        ask = "git fetch into a local ref"
+        if ask and result is None:
+            result = (ASK, ask)
+    return result
 
 
 def normalize(cmd: str) -> str:
@@ -407,9 +590,9 @@ DENY_RULES: list[tuple[str, str]] = [
     ("git", r"\bgit(\s+|-)(send-pack|http-push)\b"),
     ("git", r"\bgit\s+(clean|filter-branch|filter-repo)\b|\bgit\s+reset\s+.*--hard\b|\bgit\s+reset\s+--hard\b"),
     ("git", r"\bgit\s+stash\s+(drop|clear)\b|\bgit\s+branch\s+.*--delete\s+--force\b|\bgit\s+update-ref\s+-d\b"),
-    ("git", r"\bgit\s+commit\b.*(--no-verify|\s-n\b|--no-gpg-sign)"
+    ("git", r"\bgit\s+commit\b[^;&|\n]*(--no-verify|\s-n\b|--no-gpg-sign)"
             r"|\bgit\s+commit\b[^;&|\n]*\s-(?!-)[a-z]*n[a-z]*(\s|$)"),  # -n inside a short option cluster
-    ("git", r"\bgit\s+commit\b.*\s--amend\b"),
+    ("git", r"\bgit\s+commit\b[^;&|\n]*\s--amend\b"),
     ("git", r"\bgit\b[^;&|\n]*\s--output(=|\s)"),  # git writes a file of its choosing; use a redirect
     # trading, keys, secrets (the project is read-only; see CLAUDE.md absolute rules)
     ("trading", r"/v1/orders?\b|\b(place|create|submit|cancel)_order\b|\bupbit_(access|secret)_key\b"
@@ -962,6 +1145,9 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     for rule, pattern in DENY_RULES:
         if re.search(pattern, c_code if rule == "git" else c):
             return Decision(DENY, rule, f"blocked by guard rule '{rule}'")
+    git_args = _git_argument_check(cmd)
+    if git_args is not None and git_args[0] == DENY:
+        return Decision(DENY, "git", f"blocked by guard rule 'git' ({git_args[1]})")
     if split is not None:
         b = plain_text(body)
         for rule, pattern in DENY_RULES:
@@ -987,6 +1173,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if routine and rule in ("git-commit", "git-push", "github"):
             continue
         matches = basetemp == ASK if rule == "basetemp" else re.search(pattern, c)
+        if rule == "git-write" and not matches and git_args is not None:
+            matches = True
         if rule == "git-write" and not matches:
             # normalize() folds `git -c key=value` away so that the rules see the subcommand; a config
             # override can still name a program (core.pager, diff.external, ...)

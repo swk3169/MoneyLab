@@ -231,6 +231,27 @@ def test_freeze_on_real_repo_from_a_subdirectory_with_relative_diff(tmp_path):
     assert len(problems) == 1 and "docs/research_x_preregistration.md" in problems[0]
 
 
+def test_real_repo_hash_object_matches_the_committed_blob(tmp_path):
+    """G1's content check relies on hash-object --path giving the blob id of an unchanged file."""
+    def git(*a: str) -> str:
+        return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    (tmp_path / "src" / "moneylab").mkdir(parents=True)
+    f = tmp_path / "src" / "moneylab" / "__init__.py"
+    f.write_bytes(b"x = 1\n")
+    git("add", "src/moneylab/__init__.py")
+    git("commit", "-q", "-m", "base")
+    rel = "src/moneylab/__init__.py"
+    assert git("hash-object", f"--path={rel}", str(f)) == git("rev-parse", f"HEAD:{rel}")
+    git("update-index", "--assume-unchanged", rel)
+    f.write_bytes(b"x = 2\n")
+    assert git("status", "--porcelain") == ""  # what G1's status check alone would see
+    assert git("hash-object", f"--path={rel}", str(f)) != git("rev-parse", f"HEAD:{rel}")
+    assert any(line.startswith("h ") for line in git("ls-files", "-v").splitlines())
+
+
 @pytest.mark.parametrize("ignore", ["all", "dirty", "untracked"])
 def test_real_repo_gitlink_is_listed_even_when_config_ignores_submodules(tmp_path, ignore):
     def git(*a: str) -> str:
@@ -317,6 +338,8 @@ class FakeWorld:
         self.origin = "https://github.com/swk3169/MoneyLab.git"
         self.status = ""
         self.replace_refs = ""
+        self.ls_files_v = "H src/moneylab/ops/agent_merge.py\nH README.md\n"
+        self.disk_blobs: dict[str, str] = {}  # TRUSTED_FILES whose bytes on disk differ from HEAD
         self.head_rev = MAIN
         self.main_revs = [MAIN]  # successive answers for refs/remotes/origin/main; the last one repeats
         self.last_main = MAIN
@@ -379,6 +402,13 @@ class FakeWorld:
                 return done(self.status)
             if sub[:1] == ["for-each-ref"]:
                 return done(self.replace_refs)
+            if sub[:2] == ["ls-files", "-v"]:
+                return done(self.ls_files_v)
+            if sub[:1] == ["hash-object"]:
+                rel = sub[1].removeprefix("--path=")
+                return done(self.disk_blobs.get(rel, "b" * 40) + "\n")
+            if sub[:1] == ["rev-parse"] and sub[-1].startswith("HEAD:"):
+                return done("b" * 40 + "\n")
             if sub[:1] == ["rev-parse"]:
                 if sub[-1] == agent_merge.MAIN_REF + "^{commit}":
                     self.last_main = self.main_revs.pop(0) if len(self.main_revs) > 1 else self.main_revs[0]
@@ -499,6 +529,10 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "status", "?? src/moneylab/ops/evil.py\n"), "G1: the gate checkout has uncommitted"),
     (lambda w: setattr(w, "replace_refs", "refs/replace/" + HEAD + "\n"), "G1: the gate checkout has git replacement"),
     (lambda w: setattr(w, "head_rev", "e" * 40), "G1: checkout HEAD"),
+    (lambda w: setattr(w, "ls_files_v", "S src/moneylab/ops/policy.py\n"), "G1: files are hidden from git status"),
+    (lambda w: setattr(w, "ls_files_v", "h src/moneylab/ops/agent_merge.py\n"), "G1: files are hidden from git status"),
+    (lambda w: w.disk_blobs.update({"src/moneylab/ops/policy.py": "c" * 40}), "policy.py on disk is not the committed"),
+    (lambda w: w.disk_blobs.update({"src/moneylab/__init__.py": "c" * 40}), "__init__.py on disk is not the committed"),
     (lambda w: setattr(w, "modules", [w.root.parent / "elsewhere" / "agent_merge.py", *w.modules[1:]]),
      "G1: the gate code"),
     (lambda w: setattr(w, "modules", w.modules[:2]), "G1: the gate code"),

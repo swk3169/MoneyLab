@@ -43,7 +43,8 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
 7. 사전등록(`docs/research_v04_preregistration.md`, `configs/research_v04.toml`)을 바꾸면 새 study다. Skill은 이를 바꾸지 않는다.
 8. 운영 규칙 v3부터 PR 생성·수정·댓글은 `[A]`이고, merge는 아래 §3a의 merge 게이트로만 한다. 에이전트의 직접
    merge(`gh pr merge`, `gh api …/pulls/<N>/merge`)는 `merge-direct` deny다. 이전 작업 기록의 v1.2 Work Order 절차
-   (`docs/tasks/README.md` §13)는 그 기록에만 남는다.
+   (`docs/tasks/README.md` §13)는 그 기록에만 남는다. `[A]`는 guard가 pass하고 settings에 ask·deny가 없다는 뜻이다.
+   settings의 allow 목록에 없는 명령이 실제로 확인 창 없이 실행되는지는 Claude Code의 권한 모드에 달렸다.
 9. v1.3 `BUNDLE_AUTHORIZATION`(docs/tasks/README.md §14) 안에서도 `[B]` 명령은 gate당 1회이고 승인 창에서 다시 승인받는다. BGA는 settings·guard 승인 창을 대신하지 않는다. 묶음 안에서 재실행할 수 있는 것은 `[A]` 명령뿐이다.
 
 ## 3a. 운영 규칙 v3: 일상 단계, merge 게이트, 동결, 판정 실행
@@ -75,7 +76,8 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    (`https://github.com/swk3169/MoneyLab`, `git@github.com:swk3169/MoneyLab`, `ssh://git@github.com/swk3169/MoneyLab`,
    `.git` 생략 가능)여야 한다. main을 `refs/remotes/origin/main`으로 받아 그 SHA가 GitHub API의 main과 같아야 하고, HEAD가
    그 SHA여야 한다. 실행 중인 게이트 모듈 3개(`agent_merge.py`, `policy.py`, `freeze_check.py`)가 그 checkout의
-   `src/moneylab/ops/` 파일이어야 한다. 이 commit이 이후 검사의 base다. 이후의 git 호출은 하위 폴더에서 시작했더라도
+   `src/moneylab/ops/` 파일이어야 하고, 그 모듈과 두 패키지 `__init__.py`의 디스크 내용이 HEAD의 blob과 같아야 하며
+   (`git hash-object`), assume-unchanged·skip-worktree로 `git status`에서 숨긴 파일이 없어야 한다. 이 commit이 이후 검사의 base다. 이후의 git 호출은 하위 폴더에서 시작했더라도
    저장소 최상위에서 하고, diff는 `--no-relative`로 최상위 기준 경로를 받는다.
 2. G2: PR이 OPEN, main 대상, draft 아님, `mergeable == MERGEABLE`, head SHA가 `--head`와 같다.
 3. G3: 그 head에 대해 이 PR이 main을 대상으로 할 때(run의 `pull_requests[].base.ref == main`) `pull_request` 이벤트로
@@ -94,7 +96,7 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
-   `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
+   `.gitattributes`(어느 깊이의 `.gitattributes`·`.gitignore`도), 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
    컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
    `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
    어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든; diff는 `--no-relative`와 `--ignore-submodules=none`으로 설정과 무관하게 전부 본다), base에 이미 있는
@@ -156,6 +158,11 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     옵션 바로 뒤의 셸 연산자(`;`·`&&`·`|`)도 공백처럼 옵션의 끝이다. `git … --output`(git이 파일을 직접 씀)과 원격 ref를
     직접 쓰는 `git send-pack`·`git http-push`는 `git` deny다. `git commit`의 `-m`·`--message` 메시지는 명령으로 읽지 않지만,
     `-`로 시작하는 메시지는 옵션일 수 있어(`-m -m "--no-verify"`) 그대로 검사한다.
+  - 문자열 규칙 옆에 git 인자 검사가 하나 더 있다. 셸 줄을 따옴표를 지키며 단순 명령으로 나누고(연산자·리다이렉트·괄호·
+    백틱 경계), git 전역 옵션을 건너뛰어 실제 하위 명령과 인자를 본다. 모르는 전역 옵션, `-c`·`--config-env`,
+    `git update-index`·`git bundle`은 `git-write` ask다. main·`master`로의 push, force·`--mirror`·`--all`·`--prune` push,
+    `send-pack`·`http-push`, `--output`, `git archive -o`, `git format-patch -o`, commit의 `-n`·`--no-verify`·`--amend`
+    (줄임 포함)는 `git` deny다.
   - `git-history`에 `git replace`가 들어간다.
   - `env`(명령): 경로 구분자·`=`·`:`(예: `HEAD:.env`)·따옴표 뒤의 `.env*` 이름. 정확히 `.env.example`만 제외한다. 파일
     도구의 `env`는 경로의 어느 성분이든 `.env*`이면(정확히 `.env.example` 제외) deny다.

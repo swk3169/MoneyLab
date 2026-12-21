@@ -63,6 +63,9 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_PREFIX = "CODEX-REVIEW"
 REVIEW_RE = re.compile(r"CODEX-REVIEW v1 head=([0-9a-f]{40}) sha256=([0-9a-f]{64}) verdict=([A-Z_]+)")
 GATE_MODULES = ("agent_merge.py", "policy.py", "freeze_check.py")
+# files whose bytes on disk must be the committed main version before the gate trusts itself
+TRUSTED_FILES = ("src/moneylab/__init__.py", "src/moneylab/ops/__init__.py",
+                 *(f"src/moneylab/ops/{name}" for name in GATE_MODULES))
 MAIN_REF = "refs/remotes/origin/main"
 # Replacement objects (refs/replace/*) would let local git see other objects under the same SHAs
 # than GitHub merges; every gate git call turns them off, and G1 refuses a checkout that has any.
@@ -171,6 +174,16 @@ class Gate:
             raise GateError(f"G1: the gate code is not this checkout's src/moneylab/ops ({top})")
         # every later git call runs at the repository root (paths are root-relative, not --root-relative)
         self.root = top
+        # git status trusts index flags: assume-unchanged (lower-case tag) and skip-worktree (S) hide edits
+        hidden = [line[2:] for line in self._git("ls-files", "-v").splitlines()
+                  if line[:1].islower() or line[:1] == "S"]
+        if hidden:
+            raise GateError(f"G1: files are hidden from git status (assume-unchanged or skip-worktree): {hidden[:3]}")
+        for rel in TRUSTED_FILES:
+            want = self._git("rev-parse", "--verify", "--end-of-options", f"HEAD:{rel}")
+            got = self._git("hash-object", f"--path={rel}", str(top / rel))
+            if not SHA_RE.fullmatch(want) or got != want:
+                raise GateError(f"G1: {rel} on disk is not the committed main version")
         self.base = main
         self.passed.append("G1")
 
