@@ -459,16 +459,16 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         "decision_price_source": "daily_close" if from_close else ("last_measured" if p_dec is not None else None),
         "current_weight": None if w_cur is None else str(w_cur)}
     fill_rec: dict[str, Any]
+    view = AsOfView(daily, decided_at, horizon=next_decision, confirm_delay=CONFIRM_DELAY)
+    window = view.last(1 if day == cal.final else INPUT_BARS.get(st.strategy, 1))  # the exit reads only C_D
+    decision_rec["input_bars"] = {"interval": "day", "count": len(window),
+                                  "first_start": utc_iso(window[0].start_utc) if window else None,
+                                  "last_start": utc_iso(window[-1].start_utc) if window else None}
 
     if day == cal.final:
         decision_rec |= _exit_step(st, day, p_dec, decided_at, val_time, daily, hourly, costs, rules, fills, cal)
         fill_rec = decision_rec.pop("_fill_rec")
     else:
-        view = AsOfView(daily, decided_at, horizon=next_decision, confirm_delay=CONFIRM_DELAY)
-        window = view.last(INPUT_BARS.get(st.strategy, 1))
-        decision_rec["input_bars"] = {"interval": "day", "count": len(window),
-                                      "first_start": utc_iso(window[0].start_utc) if window else None,
-                                      "last_start": utc_iso(window[-1].start_utc) if window else None}
         if force_missing is not None and st.strategy in CANDIDATES:
             dec = Decision(INPUT_MISSING, reason=force_missing)  # the daily-ledger first-decision check failed
         else:
@@ -556,7 +556,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         mark_end: datetime | None = val_bar.end_utc
     else:
         price, source, mark_end = st.last_price, FALLBACK, st.last_price_end
-    equity_before = st.cash + st.qty * price if price is not None else st.cash
+    equity_before = st.cash + st.qty * price if price is not None and not trial else st.cash
     for f in sorted(fills, key=lambda x: x[2]):
         if f[2] <= val_time:
             book(*f)
@@ -565,13 +565,13 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
                                    "mark_bar_end": None if mark_end is None else utc_iso(mark_end),
                                    "cash": str(st.cash), "quantity": str(st.qty)}
     if price is not None:
-        equity = st.cash + st.qty * price
         st.last_price, st.last_price_end = price, mark_end
-        ledger.add_daily(DailyRow(val_time, price, "fill_bar" if source == BAR else "last_close",
-                                  1 if st.qty > 0 else 0, st.cash, st.qty, equity_before, equity))
-        if trial:  # D11: no performance in the DRY_RUN trial
+        if trial:  # D11: no performance in the DRY_RUN trial (no equity, valuation row or risk watch)
             measure_rec |= {"equity": None, "weight": None, "performance": "NOT_COMPUTED_DRY_RUN"}
         else:
+            equity = st.cash + st.qty * price
+            ledger.add_daily(DailyRow(val_time, price, "fill_bar" if source == BAR else "last_close",
+                                      1 if st.qty > 0 else 0, st.cash, st.qty, equity_before, equity))
             measure_rec |= {"equity": str(equity), "weight": str(st.qty * price / equity) if equity > 0 else "0"}
             _watch(st, equity, val_time, cal)
     else:  # D10: nothing to value with; never valued at zero
@@ -637,7 +637,9 @@ def _exit_step(st: CellState, day: datetime, p_dec: Decimal | None, decided_at: 
                 out["refused"] = str(splan.refused)
                 splan = None
             else:
-                out |= {"new": ORDER, "exit_quantity": str(splan.quantity)}
+                exit_order = Pending(day, "sell", decided_at, MEASURE.order_time(day), p_dec,
+                                     quantity=splan.quantity)
+                out |= {"new": ORDER, "exit_quantity": str(splan.quantity), "order": _ref(exit_order)}
     found = find_fill(MEASURE, daily, hourly, day, "sell", val_time, "none")
     if found is None:
         out["_fill_rec"] = {"status": NO_ORDER_DUE, "reason": "exit_bar_missing"}
@@ -653,8 +655,7 @@ def _exit_step(st: CellState, day: datetime, p_dec: Decimal | None, decided_at: 
         else:
             st.terminal = {"status": LIQUIDATED}
     else:
-        assert p_dec is not None
-        order = Pending(day, "sell", decided_at, MEASURE.order_time(day), p_dec, quantity=splan.quantity)
+        order = exit_order
         fills.append((order, costs.sell(splan.quantity, found.price), found.fill_time, found.bar_start,
                       "virtual_exit", True))
         out["_fill_rec"] = {"status": VIRTUAL_EXIT, "order": _ref(order)}

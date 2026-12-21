@@ -374,3 +374,19 @@ def test_peak_time_is_kept_and_round_trips():
     best = max(range(len(eq)), key=lambda i: (eq[i], -i))
     assert st.peak_time == datetime.fromisoformat(recs[best]["measure"]["time"].replace("Z", "+00:00"))
     assert lf.state_from_doc(json.loads(json.dumps(lf.state_to_doc(st)))).peak_time == st.peak_time
+
+
+def test_every_candidate_record_of_a_year_passes_the_g1_check():
+    from moneylab.providers.upbit import lt_fwd_recorder as rec
+    full_d, full_h = YEAR_SERIES
+    for strategy in lf.CANDIDATES:
+        _, _, recs = lf.run_path(strategy, "E0", full_d, full_h, CAL)
+        assert [i for i, r in enumerate(recs) if rec.candidate_problems(r, strategy)] == []
+        assert recs[-1]["decision"]["result"] == lf.EXIT_PLAN
+    # the exit bar missing: NO_ORDER_DUE with the reason, still complete
+    days, hours = YEAR
+    exit_bar = CAL.final + DAY
+    d, h = series(days, [b for b in hours if b.start_utc != exit_bar])
+    _, _, recs = lf.run_path("A", "E0", d, h, CAL)
+    assert recs[-1]["e0_fill"] == {"status": lf.NO_ORDER_DUE, "reason": "exit_bar_missing"}
+    assert rec.candidate_problems(recs[-1], "A") == []

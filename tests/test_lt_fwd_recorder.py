@@ -48,12 +48,13 @@ def roots(tmp_path):
     return rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
 
 
-def day_run(ro, date, *, lookback=False):
-    """collect at date 01:06, record at 01:10."""
+def day_run(ro, date, *, lookback=False, at=timedelta(hours=1, minutes=10), published=None):
+    """collect at date 01:06, record at `at` (01:10); the hash file is made at `published` (default: then)."""
     t_collect = date + timedelta(hours=1, minutes=6)
     rec.collect(candle_client(t_collect), ro, now=t_collect, lookback=lookback, max_pages=60,
                 utcnow=lambda: t_collect)
-    return rec.record(ro, now=date + timedelta(hours=1, minutes=10), code_commit="0" * 40, clean=False)
+    t = date + at
+    return rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: published or t)
 
 
 def test_parse_orderbook_and_window():
@@ -285,17 +286,25 @@ def test_g1_fixes_not_evaluable_at_three_consecutive_or_eight_total():
 
 def test_candidate_problems_finds_empty_items():
     good = {"decision": {"result": lf.NOT_DECISION_DAY, "existing": lf.NONE, "new": lf.NO_ORDER,
-                         "decision_day": "d", "information_limit": "t", "input_bars": {"count": 1}},
+                         "decision_day": "d", "information_limit": "t",
+                         "input_bars": {"count": 1, "first_start": "a", "last_start": "a"}},
             "e0_fill": {"status": lf.NO_ORDER_DUE},
             "measure": {"status": lf.BAR, "equity": "1", "cash": "1", "quantity": "0", "weight": "0",
                         "mark_price": "5", "mark_bar_end": "t"},
             "status": {"progress": lf.ACTIVE, "risk": lf.RISK_NONE}}
-    assert rec.candidate_problems(good) == []
+    assert rec.candidate_problems(good, "A") == []
     bad = json.loads(json.dumps(good))
     bad["measure"]["mark_price"] = None
     bad["e0_fill"] = {"status": lf.FILLED, "order": {"side": "buy"}}
     bad["decision"]["result"] = lf.INPUT_MISSING
-    assert rec.candidate_problems(bad) == ["decision INPUT_MISSING reason", "e0_fill fill", "measure"]
+    assert rec.candidate_problems(bad, "A") == ["decision INPUT_MISSING reason", "e0_fill order", "e0_fill fill",
+                                                 "measure"]
+    target = json.loads(json.dumps(good))
+    target["decision"] |= {"result": lf.TARGET, "target": "0.5", "current_weight": "0", "decision_price": "1",
+                           "rule": "enter", "signal": {"close": "1"}}
+    assert rec.candidate_problems(target, "A") == ["decision TARGET fields"]  # A needs sma200 and the signal
+    target["decision"]["signal"] |= {"sma200": "1", "signal": 0}
+    assert rec.candidate_problems(target, "A") == []
 
 
 def test_first_decision_check_q6_q7_and_missing_hours():
@@ -336,3 +345,107 @@ def test_trial_records_have_no_performance(tmp_path):
     assert m["equity"] is None and m["weight"] is None and m["performance"] == "NOT_COMPUTED_DRY_RUN"
     end = json.loads(written[1].read_text(encoding="utf-8"))
     assert end["cells"]["B2/E0"]["mdd"] == 0.0 and end["cells"]["B2/E0"]["logcum"] == 0.0
+
+
+# --- review 2 regressions --------------------------------------------------------------------------------------
+
+def test_g1_thresholds_apply_on_the_final_date_too():
+    d = datetime(2027, 6, 1, tzinfo=UTC)
+    st = lf.CellState.initial("A", "E0")
+    st.g1_missing = [f"2027-01-{i:02d}" for i in range(1, 8)]
+    st.progress, st.terminal = lf.TERMINAL, {"status": lf.LIQUIDATED}
+    change = rec.g1_update(st, d, False)
+    assert st.progress == lf.NOT_EVALUABLE and change["reason"] == "g1_missing_over_7"
+    assert st.terminal == {"status": lf.LIQUIDATED}  # the exit stays recorded
+    st = lf.CellState.initial("B", "E0")
+    st.g1_missing = [f"2027-01-{i:02d}" for i in range(1, 8)]
+    st.progress, st.risk, st.risk_exceed_time, st.risk_check = lf.TERMINAL, lf.RISK_STOP_PENDING, d, "final"
+    assert rec.g1_update(st, d, False) is None and st.deferred == "g1_missing_over_7"
+    status = rec._final_status({"recovered": {"marker": "RECOVERED"}}, st, None)
+    assert status["deferred_not_evaluable"] == "g1_missing_over_7" and status["recovered"]["marker"] == "RECOVERED"
+
+
+def test_final_status_merges_engine_and_g1_changes():
+    st = lf.CellState.initial("A", "E0")
+    st.progress, st.not_evaluable, st.terminal = lf.NOT_EVALUABLE, {"reason": "g1_missing_3_consecutive"}, {
+        "status": lf.LIQUIDATED}
+    before = {"change": {"from": {"progress": lf.ACTIVE, "risk": lf.RISK_NONE}, "reason": "final_record_date",
+                         "measure_time": "t0"}, "recovered": {"marker": "RECOVERED"}}
+    out = rec._final_status(before, st, {"from": {"progress": lf.TERMINAL, "risk": lf.RISK_NONE},
+                                         "reason": "g1_missing_3_consecutive", "measure_time": "t1"})
+    assert out["change"] == {"from": {"progress": lf.ACTIVE, "risk": lf.RISK_NONE},
+                             "reason": "final_record_date+g1_missing_3_consecutive", "measure_time": "t1"}
+    assert out["progress"] == lf.NOT_EVALUABLE and out["recovered"]["marker"] == "RECOVERED"
+
+
+def test_incomplete_original_is_recovered_by_the_next_run(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    real = rec.candidate_problems
+    monkeypatch.setattr(rec, "candidate_problems", lambda cell, c, trial=False: ["measure"] if c == "A" else
+                        real(cell, c, trial=trial))
+    incomplete = day_run(ro, cal.j0 + DAY)  # an original of J0 + 1 whose A record is empty
+    monkeypatch.setattr(rec, "candidate_problems", real)
+    written = day_run(ro, cal.j0 + 2 * DAY)
+    runs = [json.loads(p.read_text(encoding="utf-8")) for p in written if p.name.startswith("run_")]
+    assert [(r["record_date"], r["recovered"]) for r in runs] == [
+        (lf.utc_iso(cal.j0 + DAY), True), (lf.utc_iso(cal.j0 + 2 * DAY), False)]
+    assert all(p.exists() for p in incomplete)  # the original stays
+    end = json.loads([p for p in written if p.name.startswith("end_state_")][-1].read_text(encoding="utf-8"))
+    assert end["cells"]["A/E0"]["g1"]["missing_dates"] == [(cal.j0 + DAY).strftime("%Y-%m-%d")]
+    assert end["cells"]["B/E0"]["g1"]["missing_dates"] == [(cal.j0 + DAY).strftime("%Y-%m-%d")]  # recovered
+
+
+def test_hash_file_made_after_midnight_does_not_count_for_the_record_date(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    late = day_run(ro, cal.j0, lookback=True, at=timedelta(hours=23, minutes=49),
+                   published=cal.j0 + DAY + timedelta(seconds=30))
+    assert late[-1].parent.name == (cal.j0 + DAY).strftime("%Y-%m-%d")
+    assert rec.last_end_state(ro) == (None, None)
+    written = day_run(ro, cal.j0 + DAY)
+    runs = [json.loads(p.read_text(encoding="utf-8")) for p in written if p.name.startswith("run_")]
+    assert [(r["record_date"], r["recovered"]) for r in runs] == [
+        (lf.utc_iso(cal.j0), True), (lf.utc_iso(cal.j0 + DAY), False)]
+    with pytest.raises(rec.RecorderError, match="23:50"):
+        rec.record(ro, now=cal.j0 + DAY + timedelta(hours=23, minutes=51), code_commit="0" * 40, clean=False)
+
+
+def test_a_pull_still_being_written_is_hashed_only_once_finished(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    running = ro.candles / "hour_KRW-BTC_20260611T010700000000Z"
+    running.mkdir(parents=True)
+    (running / "pull.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    first = day_run(ro, cal.j0, lookback=True)
+    listed = json.loads(first[-1].read_text(encoding="utf-8"))["files"]
+    assert not any(running.name in f["path"] for f in listed)
+    run = json.loads(first[0].read_text(encoding="utf-8"))
+    assert {"dir": running.name, "reason": "status 'running': None"} in run["inputs_excluded"]
+    # the pull ends (candle_store rewrites its pull.json in place while a pull runs)
+    (running / "pull.json").write_text(json.dumps({"status": "failed", "error": "x", "finished_utc": "t"}),
+                                       encoding="utf-8")
+    second = day_run(ro, cal.j0 + DAY)
+    listed = json.loads(second[-1].read_text(encoding="utf-8"))["files"]
+    assert any(f["path"].endswith(running.name + "/pull.json") for f in listed)
+
+
+def test_three_trial_days_stay_active_without_performance(tmp_path):
+    trial = rec.Roots(tmp_path / "raw", tmp_path / "processed", "trial")
+    rec.create_start(trial, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    for i in range(3):
+        t = cal.j0 + i * DAY + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(t), trial, now=t, lookback=i == 0, max_pages=60, utcnow=lambda: t)
+        t_rec = t + timedelta(minutes=4)
+        written = rec.record(trial, now=t_rec, code_commit="0" * 40, clean=True, utcnow=lambda: t_rec)
+        run = json.loads(written[0].read_text(encoding="utf-8"))
+        assert run["g1"]["A"]["recorded"] and run["g1"]["B"]["recorded"], run["g1"]
+    end = json.loads(written[1].read_text(encoding="utf-8"))
+    for c in ("A/E0", "B/E0"):
+        assert end["cells"][c]["progress"] == lf.ACTIVE and end["cells"][c]["g1"]["missing_total"] == 0
+        assert end["cells"][c]["mdd"] == 0.0 and end["cells"][c]["prev_equity"] is None
