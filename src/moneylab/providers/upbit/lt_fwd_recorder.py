@@ -29,8 +29,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
+
+import requests
+from requests.structures import CaseInsensitiveDict
 
 from moneylab.backtest import lt_fwd as lf
 from moneylab.backtest.data import BarSeries, provenance_for
@@ -46,6 +50,7 @@ from moneylab.providers.upbit.candle_store import (
     verify_candle_pull,
 )
 from moneylab.providers.upbit.candles import UpbitCandleClient, pull_candles
+from moneylab.providers.upbit.endpoints import REST_BASE_URL
 from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file
 
 SCHEMA = "moneylab.lt_fwd_01.recorder/1"
@@ -98,6 +103,7 @@ class Roots:
 
     @property
     def suffix(self) -> str:
+        """Raw data: real (trial and study share it) or synthetic."""
         return "-fixture" if self.mode == "fixture" else ""
 
     @property
@@ -110,7 +116,40 @@ class Roots:
 
     @property
     def study(self) -> Path:
-        return self.processed / f"lt_fwd_01{self.suffix}"
+        """Records: the DRY_RUN trial and the study never share a directory."""
+        return self.processed / ("lt_fwd_01" + {"fixture": "-fixture", "trial": "-trial"}.get(self.mode, ""))
+
+
+# --- synthetic sources (--source fixture) ---------------------------------------------------------------------
+
+FIXTURE_SPEC = {"day": {"first_start": "2025-01-01T00:00:00Z", "open": "50000000", "step": "20000"},
+                "hour": {"first_start": "2025-01-01T00:00:00Z", "open": "50000000", "step": "800"}}
+
+
+def fixture_candle_client(now: datetime) -> UpbitCandleClient:
+    """SYNTHETIC candles up to `now` (a straight line); no network."""
+    from moneylab.providers.upbit.candle_fixture import CandleFixture
+    rows = {iv: CandleFixture._rows(lf.MARKET, iv, spec, now) for iv, spec in FIXTURE_SPEC.items()}
+    fx = CandleFixture(Path("synthetic-lt-fwd-01"), lf.MARKET, now, False, rows)
+    return UpbitCandleClient(HttpClient(REST_BASE_URL, session=fx.session()), sleep=lambda s: None,
+                             utcnow=lambda: now)
+
+
+class FixtureBookSession(requests.Session):
+    """SYNTHETIC /v1/orderbook answer stamped with the clock's time; no network."""
+
+    def __init__(self, utcnow: Callable[[], datetime]):
+        super().__init__()
+        self.utcnow = utcnow
+
+    def request(self, method, url, params=None, **kwargs):  # type: ignore[no-untyped-def,override]
+        ms = int(_now_utc(self.utcnow()).timestamp() * 1000)
+        r = requests.Response()
+        r.status_code, r.url = 200, url
+        r._content = ('[{"market":"KRW-BTC","timestamp":%d,"orderbook_units":[{"ask_price":50001000.0,'
+                      '"bid_price":50000000.0,"ask_size":0.1,"bid_size":0.1}]}]' % ms).encode("utf-8")
+        r.headers = CaseInsensitiveDict({"Date": format_datetime(_now_utc(self.utcnow()), usegmt=True)})
+        return r
 
 
 # --- start record ---------------------------------------------------------------------------------------------
@@ -302,7 +341,9 @@ def load_inputs(roots: Roots, *, before: datetime) -> Inputs:
     series = {}
     for iv in ("day", "hour"):
         bars = sorted((b for b in by[iv].values() if b is not None), key=lambda b: b.start_utc)
-        series[iv] = BarSeries.build(bars, provenance_for(bars, kind, f"{lf.STUDY_ID} pulls"))
+        if not bars:
+            raise RecorderError(f"no {iv} candles under {roots.candles}: run lt-fwd-collect first")
+        series[iv] =BarSeries.build(bars, provenance_for(bars, kind, f"{lf.STUDY_ID} pulls"))
     return Inputs(series["day"], series["hour"], pulls, sorted(set(conflicts)))
 
 
