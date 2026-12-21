@@ -24,7 +24,7 @@ guard는 명령을 텍스트로 매칭하는 한 계층이다. 실행 중에 조
 
 | 태그 | 이름 | guard 판정 | 실행 방식 | 예 |
 |---|---|---|---|---|
-| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | 승인 없이 실행 | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a`, 운영 규칙 v3의 일상 단계(`git commit`, `git push origin agent/<name>`, `gh pr create/edit/comment/ready`, 아래 §3a), merge 게이트 `python -I -m moneylab.ops.agent_merge` |
+| `[A]` | 자동 | pass, 권한 규칙 ask/deny 없음 | guard 승인 없이 실행(settings allow 목록 밖의 명령은 Claude Code 권한 모드에 따라 확인 창이 뜰 수 있다) | `git status`, `git diff`, `pytest`, `record-verify`, `replay-check`, `research-build --dry-run`, `research-stats`, `w32tm /query`, `powercfg /a`, 운영 규칙 v3의 일상 단계(`git commit`, `git push origin agent/<name>`, `gh pr create/edit/comment/ready`, 아래 §3a), merge 게이트 `python -I -m moneylab.ops.agent_merge` |
 | `[B]` | 승인 (강제) | ask, 또는 pass지만 권한 규칙 ask | 승인 창에서 사용자가 승인 | live `record`, fixture `record --provider upbit` (권한 규칙 ask), 정식 `research-build`, `research-final`, `agent/` 밖 branch로의 push, heredoc·명령 치환이 든 commit, `git reset --soft`, `git revert`, `pip install`, `.claude/`·`.github/`·`CLAUDE.md` 수정 |
 | `[B-skill]` | 승인 (절차) | pass, 권한 규칙 ask/deny 없음 | 에이전트가 먼저 묻고 사용자가 대화로 승인 | `git add -- <경로>` (index만 바뀌고 되돌릴 수 있음) |
 | C | 금지 | deny | 실행하지 않음. Skill에 넣지 않음 | force push, main 직접 push, `git add -A`/`.`, `--no-verify`, `git clean`, `reset --hard`, 직접 merge(`gh pr merge`, merge API), `C:/MoneyLab-state` 쓰기, 시계·레지스트리·전원 변경, raw·locked·frozen 파일 변경, 키·주문 관련 문자열 |
@@ -71,13 +71,13 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
 디렉터리와 `PYTHON*` 환경 변수가 import 경로에 끼지 않게 한다. 게이트는 `git`·`gh`를 PATH의 절대 경로로 실행하고 현재
 디렉터리의 실행 파일은 쓰지 않는다):
 
-1. G1: 깨끗한 checkout에서 실행한다(추적 변경·미추적 파일 없음, git 대체 ref `refs/replace/*` 없음. 게이트의 모든 git
+1. G1: `python -I`(격리 모드)로만 실행된다(아니면 종료 코드 2). 인터프리터와 설치 환경은 신뢰 전제다. 깨끗한 checkout에서 실행한다(추적 변경·미추적 파일 없음, git 대체 ref `refs/replace/*` 없음. 게이트의 모든 git
    호출은 `--no-replace-objects`로 대체 객체를 끈다). `origin`은 GitHub 저장소의 정해진 형태
    (`https://github.com/swk3169/MoneyLab`, `git@github.com:swk3169/MoneyLab`, `ssh://git@github.com/swk3169/MoneyLab`,
    `.git` 생략 가능)여야 한다. main을 `refs/remotes/origin/main`으로 받아 그 SHA가 GitHub API의 main과 같아야 하고, HEAD가
    그 SHA여야 한다. 실행 중인 게이트 모듈 3개(`agent_merge.py`, `policy.py`, `freeze_check.py`)가 그 checkout의
    `src/moneylab/ops/` 파일이어야 하고, 그 모듈과 두 패키지 `__init__.py`의 디스크 내용이 HEAD의 blob과 같아야 하며
-   (`git hash-object`), assume-unchanged·skip-worktree로 `git status`에서 숨긴 파일이 없어야 한다. 이 commit이 이후 검사의 base다. 이후의 git 호출은 하위 폴더에서 시작했더라도
+   (게이트가 디스크 바이트를 직접 해시한다. clean filter는 적용하지 않고 CRLF 줄끝만 허용한다), assume-unchanged·skip-worktree로 `git status`에서 숨긴 파일이 없어야 한다. 이 commit이 이후 검사의 base다. 이후의 git 호출은 하위 폴더에서 시작했더라도
    저장소 최상위에서 하고, diff는 `--no-relative`로 최상위 기준 경로를 받는다.
 2. G2: PR이 OPEN, main 대상, draft 아님, `mergeable == MERGEABLE`, head SHA가 `--head`와 같다.
 3. G3: 그 head에 대해 이 PR이 main을 대상으로 할 때(run의 `pull_requests[].base.ref == main`) `pull_request` 이벤트로
@@ -166,7 +166,15 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
   - `git-history`에 `git replace`가 들어간다.
   - `env`(명령): 경로 구분자·`=`·`:`(예: `HEAD:.env`)·따옴표 뒤의 `.env*` 이름. 정확히 `.env.example`만 제외한다. 파일
     도구의 `env`는 경로의 어느 성분이든 `.env*`이면(정확히 `.env.example` 제외) deny다.
-- 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script` (ask)
+- 경로 규칙: `locked`, `protected-path`, `protected-word` (deny), `inline-code`, `untracked-script`, `rule-file` (ask)
+  - `protected-path`에는 보호 경로를 대상으로 한 pytest 보고서 옵션(`--junitxml`, `--log-file`, `--report-log`, `--html`,
+    `--debug` 등)도 들어간다.
+  - `rule-file`: 셸 리다이렉트(`>`, `>>`, `tee`, `Out-File`, `Set-Content`)·pytest 보고서 옵션·파일 변경 명령이 G5의 규칙
+    파일 중 보호 경로가 아닌 것(`CLAUDE.md`, `AGENTS.md`, `.github/`, `src/moneylab/ops/`, `src/moneylab/__init__.py`,
+    `pyproject.toml`, `requirements*.txt`, `.gitignore`, `.gitattributes`, 게이트 테스트)을 쓰면 ask다. 파일 도구의 편집은
+    PR 작업이라 막지 않고, merge는 G5가 사용자에게 남긴다.
+  - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
+    wildcard(`*`) push refspec, 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),
   `controlled-read` (정확한 형태만. 그 밖의 형태는 `controlled-read-form` deny)
 - 파일 도구: `locked`, `env`, `frozen`, `raw-or-git`, `claude-settings`, `run-state` (deny), `protected-edit` (ask),

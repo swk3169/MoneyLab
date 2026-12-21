@@ -217,6 +217,16 @@ DENY_COMMANDS = [
     "git archive -o.claude/x HEAD", "git archive --output=x.tar HEAD", "git format-patch -o out HEAD~1",
     "bash -c -- \"gh pr merge 3\"", "git commit --amen -m x", "git commit --no-verif -m x",
     "git commit -anm x", "git commit -m x -n",
+    # PR #76 review 7: matching/wildcard refspecs, protected pytest reports, archive clusters,
+    # history and restore commands behind global options, repeated spaces before a commit operand
+    "git --no-optional-locks push origin :", "git push origin :", "git push origin 'refs/heads/*:refs/heads/*'",
+    "./.venv/Scripts/python.exe -m pytest --junitxml=.claude/settings.json",
+    ".venv/Scripts/python.exe -m pytest --junit-xml .claude/hooks/guard.py",
+    ".venv/Scripts/python.exe -m pytest --log-file=docs/agent_workflow.md",
+    "git archive -vo .claude/settings.json HEAD", "git archive -vo.claude/x HEAD", "git archive -9o x.zip HEAD",
+    "git --no-optional-locks restore .claude/settings.json", "git --no-optional-locks reset --hard",
+    "git --no-optional-locks add .", "git -C \"a&b\" restore .claude/settings.json",
+    "git -C \"a&b\" reset --hard", "git commit -m  -m \".env\"",
 ]
 
 ASK_COMMANDS = [
@@ -260,6 +270,11 @@ ASK_COMMANDS = [
     "git log --format=\"%h | %s\" --textconv", "git update-index --skip-worktree src/moneylab/ops/policy.py",
     "git update-index --assume-unchanged src/moneylab/ops/agent_merge.py", "git --no-such-option status",
     "git bundle create x.bundle HEAD",
+    # PR #76 review 7: non-routine push behind a global option; shell writes into rule files
+    "git --no-optional-locks push origin topic", "git diff > CLAUDE.md", "git show HEAD:README.md > AGENTS.md",
+    "git diff > .github/workflows/ci-tests.yml", "git show HEAD:README.md > src/moneylab/ops/policy.py",
+    "git diff >> pyproject.toml", "echo x | tee src/moneylab/__init__.py",
+    ".venv/Scripts/python.exe -m pytest --junitxml=src/moneylab/ops/x.py",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -318,6 +333,9 @@ PASS_COMMANDS = [
     "git add a && git commit -m \"ok\" && gh pr comment 1 --body \"--no-verify\"",
     "git --no-pager log -1", "git -C sub status",
     "git --no-optional-locks status", "git push -u origin agent/main-fix", "git log --format=\"%h|%s\" -3",
+    # PR #76 review 7: option-looking commit messages and paths after --; reading rule files
+    "git commit -m --output", "git log -- --output", "git diff CLAUDE.md", "git show HEAD:AGENTS.md",
+    "git log -1 -- src/moneylab/ops/policy.py", "git diff > C:/mltmp/x.diff",
 ]
 
 
@@ -1138,8 +1156,10 @@ GP_SHELL_ROWS = [
     ("KEEP-14", "Bash", "git update-ref -d refs/heads/x", GIT_DENY, GIT_DENY),
     ("KEEP-15", "Bash", "git worktree add ../y -b y", PASSED, PASSED),
     *[("KEEP-19", "Bash", cmd, PASSED, PASSED)
-      for cmd in ("rm .claude/commands/x.md", "echo x > .claude/agents/x.md", "cp x CLAUDE.md", "rm docs/tasks/README.md",
+      for cmd in ("rm .claude/commands/x.md", "echo x > .claude/agents/x.md", "rm docs/tasks/README.md",
                   "echo x > docs/tasks/TEMPLATE.md", "cp x configs/backtest_costs.toml", "rm docs/research_bt4_01_evidence_review.md")],
+    # operating rules v3 (PR #76 review 7): a shell write into a G5 rule file asks (file tools still edit it)
+    ("KEEP-19", "Bash", "cp x CLAUDE.md", PASSED, ("ask", "rule-file")),
     ("KEEP-19", "Bash", "rm -rf .claude/commands", TREE_DELETE_ASK, TREE_DELETE_ASK),
     ("KEEP-20", "Bash", "echo disableAllHooks", ("deny", "hooks"), ("deny", "hooks")),
     ("KEEP-21", "Bash", "git stash list", HISTORY_ASK, HISTORY_ASK),

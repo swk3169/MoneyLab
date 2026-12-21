@@ -326,6 +326,41 @@ _COMMIT_DENY = {"--amend": 4, "--no-verify": 6, "--no-gpg-sign": 6}  # long opti
 _PUSH_VALUE = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
 
 
+def _git_options(sub: str, args: list[str]) -> list[str]:
+    """The option words of a git subcommand: words after `--` and values of options that take the
+    next word (a commit message, a push option) are not options."""
+    takes_value = _COMMIT_VALUE if sub == "commit" else _PUSH_VALUE if sub == "push" else set()
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a == "--":
+            break
+        if a in takes_value:
+            skip = True
+        if a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def _git_without_globals(cmd: str) -> list[str]:
+    """Each git invocation that has global options, rebuilt as `git <subcommand> <args>` with its
+    words quoted, so every text rule can read it as if no global option had been given."""
+    out = []
+    for words in _shell_segments(cmd):
+        k = next((i for i, w in enumerate(words) if _GIT_EXE.search(w)), None)
+        if k is None:
+            continue
+        rest = words[k + 1:]
+        i = 0
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 2 if rest[i] in _GIT_GLOBAL_VALUE else 1
+        if i and i < len(rest):
+            out.append("git " + " ".join(shlex.quote(w) for w in rest[i:]))
+    return out
+
+
 def _git_argument_check(cmd: str) -> tuple[str, str] | None:
     """(DENY or ASK, reason) for git invocations found word by word, else None. The text rules
     read a flattened line; this reads arguments with their quoting, so an unknown global option,
@@ -356,10 +391,11 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
         sub, args = rest[i].lower(), rest[i + 1:]
         if sub in ("send-pack", "http-push"):
             return DENY, "remote ref write without the gate (send-pack/http-push)"
-        names = [a.split("=", 1)[0] for a in args if a.startswith("--")]
-        if "--output" in names or (sub == "archive" and any(a == "-o" or a.startswith("-o") for a in args)) \
-                or (sub == "format-patch" and any(a.startswith("-o") or a.startswith("--output-directory")
-                                                  for a in args)):
+        options = _git_options(sub, args)
+        names = [a.split("=", 1)[0] for a in options if a.startswith("--")]
+        short_o = any(re.fullmatch(r"-[a-zA-Z0-9]*o.*", a) and not a.startswith("--") for a in options)
+        if "--output" in names or (sub == "archive" and short_o) \
+                or (sub == "format-patch" and (short_o or "--output-directory" in names)):
             return DENY, "git writes a file of its choosing (--output, archive -o); use a redirect"
         if sub == "push":
             positional = 0
@@ -378,6 +414,8 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
                     dst = a.split(":")[-1]
                     if positional > 1 and re.fullmatch(r"(refs/heads/)?(main|master)", dst, re.I):
                         return DENY, "push to main"
+                    if positional > 1 and (a == ":" or "*" in a):
+                        return DENY, "matching or wildcard push refspec (can update main)"
         if sub == "commit":
             skip = False
             for a in args:
@@ -429,6 +467,7 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
 def normalize(cmd: str) -> str:
     """Lower case, '/' separators, quotes/escapes removed, whitespace collapsed. Removing quotes
     joins split spellings such as "data"/"raw" or d'a'ta/raw back into one token."""
+    cmd = re.sub(r"[ \t]+", " ", cmd)  # one space: the message lookbehinds are fixed width
     cmd = _strip_commit_messages(_basetemp_command(cmd))  # the message text is not a command
     c = short_executables(plain_text(cmd))
     # a shell operator ends an option as whitespace does (git fetch -p&&x, git diff --ext-diff|cat);
@@ -436,7 +475,9 @@ def normalize(cmd: str) -> str:
     c = re.sub(r"\s*(&&|\|\||;|\||(?<![<>0-9])&(?!>))\s*", r" \1 ", c).strip()
     # git global options before the subcommand (git -C . push, git -c k=v push, git --git-dir=x push)
     return re.sub(r"\bgit((\s+(-c\s+\S+|--git-dir(=|\s+)\S+|--work-tree(=|\s+)\S+|--namespace(=|\s+)\S+"
-                  r"|--no-pager|-p|--paginate|--bare|--no-replace-objects|--literal-pathspecs))+)(?=\s)", "git", c)
+                  r"|--no-pager|-p|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs"
+                  r"|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice"
+                  r"|--config-env(=|\s+)\S+|--super-prefix(=|\s+)\S+|--exec-path=\S+))+)(?=\s)", "git", c)
 
 
 def plain_text(text: str) -> str:
@@ -561,6 +602,14 @@ PROTECTED = (r"(data/raw\b|/locked\b|locked/|research_v04\.toml|research_v04_pre
              r"|docs/research_[^/\s]*_preregistration(_draft)?\.md|configs/(research|bt4)_[^/\s]*\.toml"
              r"|tests/test_(agent_guard|skills|repo_hygiene)\.py|docs/agent_workflow\.md|\.claude/skills"
              r"|moneylab-state\b)")
+# pytest options that write a file at the given path
+PYTEST_OUTPUT = r"--(junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(=|\s+)\S*"
+# rule files (gate G5 RULES) that are not already PROTECTED: a shell write into them asks
+RULE_DEST = (r"((^|[\s/=>:])(claude\.md|agents\.md|pyproject\.toml|requirements[^/\s]*\.txt|\.gitignore"
+             r"|\.gitattributes|sitecustomize\.py|usercustomize\.py)(?=$|[\s;&|)])|\.github/|src/moneylab/ops/"
+             r"|src/moneylab/__init__\.py|tests/test_ops_agent_merge\.py)")
+SHELL_WRITE = (r"(>>?|\btee\b(\s+-a)?|\b(out-file|set-content|add-content)\b(\s+-(filepath|path))?)\s*\S*")
+
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
           r"|attrib|icacls|takeown|chmod|chown|ln|mklink|sed|perl|dd|unlink|rmtree|gunzip)\b"
           r"|\b(remove|move|rename|copy|set|clear|new)-item\b|\b(set|add|clear)-content\b|\bout-file\b"
@@ -1164,8 +1213,12 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c):
+        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c) \
+                or re.search(PYTEST_OUTPUT + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
+    if re.search(SHELL_WRITE + RULE_DEST, c) or re.search(PYTEST_OUTPUT + RULE_DEST, c) \
+            or (re.search(MUTATE, c) and re.search(RULE_DEST, c)):
+        return Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES)")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     routine = _routine_v3(raw, split, bash)
@@ -1354,6 +1407,19 @@ def _compound_protected_mutation(raw: str, bash: bool) -> bool:
 
 
 def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
+    """The decision for a command line. A git invocation with global options is checked once more
+    rebuilt without them, and the stricter decision wins."""
+    first = _check_command_once(cmd, root, cwd, bash)
+    for plain in [] if first.action == DENY else _git_without_globals(cmd):
+        again = _check_command_once(plain, root, cwd, bash)
+        if again.action == DENY or (again.action == ASK and first.action == PASS):
+            first = again
+            if first.action == DENY:
+                break
+    return first
+
+
+def _check_command_once(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
     original = _base_command(cmd, root, cwd, bash)
     if original.action != DENY:
         mutation_words = _simple_bash_words(cmd, bash, allow_markers=True)

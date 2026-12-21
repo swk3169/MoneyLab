@@ -63,6 +63,11 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 REVIEW_PREFIX = "CODEX-REVIEW"
 REVIEW_RE = re.compile(r"CODEX-REVIEW v1 head=([0-9a-f]{40}) sha256=([0-9a-f]{64}) verdict=([A-Z_]+)")
 GATE_MODULES = ("agent_merge.py", "policy.py", "freeze_check.py")
+def blob_id(data: bytes) -> str:
+    """git's object id of a blob with these bytes (SHA-1 repository format)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
 # files whose bytes on disk must be the committed main version before the gate trusts itself
 TRUSTED_FILES = ("src/moneylab/__init__.py", "src/moneylab/ops/__init__.py",
                  *(f"src/moneylab/ops/{name}" for name in GATE_MODULES))
@@ -180,9 +185,14 @@ class Gate:
         if hidden:
             raise GateError(f"G1: files are hidden from git status (assume-unchanged or skip-worktree): {hidden[:3]}")
         for rel in TRUSTED_FILES:
+            # the bytes on disk, hashed here: git hash-object would apply configured clean filters.
+            # Only CRLF line endings (the Windows checkout of an LF blob) are allowed to differ.
             want = self._git("rev-parse", "--verify", "--end-of-options", f"HEAD:{rel}")
-            got = self._git("hash-object", f"--path={rel}", str(top / rel))
-            if not SHA_RE.fullmatch(want) or got != want:
+            try:
+                data = (top / rel).read_bytes()
+            except OSError as exc:
+                raise GateError(f"G1: cannot read {rel}: {exc}") from exc
+            if not SHA_RE.fullmatch(want) or want not in {blob_id(data), blob_id(data.replace(b"\r\n", b"\n"))}:
                 raise GateError(f"G1: {rel} on disk is not the committed main version")
         self.base = main
         self.passed.append("G1")
@@ -426,4 +436,9 @@ def main(argv: Sequence[str] | None = None, run: Run = default_run,
 
 
 if __name__ == "__main__":
+    if not sys.flags.isolated:
+        # -I keeps the current directory and PYTHON* variables off the import path before G1 runs
+        print("agent_merge: run as `python -I -m moneylab.ops.agent_merge ...` (isolated mode); not run",
+              file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())

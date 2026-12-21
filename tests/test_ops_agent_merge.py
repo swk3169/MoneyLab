@@ -231,8 +231,9 @@ def test_freeze_on_real_repo_from_a_subdirectory_with_relative_diff(tmp_path):
     assert len(problems) == 1 and "docs/research_x_preregistration.md" in problems[0]
 
 
-def test_real_repo_hash_object_matches_the_committed_blob(tmp_path):
-    """G1's content check relies on hash-object --path giving the blob id of an unchanged file."""
+def test_blob_id_matches_git_and_ignores_clean_filters(tmp_path):
+    """G1 hashes the bytes itself: a clean filter can make git hash-object and git status agree with
+    HEAD while the file on disk differs."""
     def git(*a: str) -> str:
         return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True, text=True).stdout.strip()
     git("init", "-q")
@@ -244,12 +245,24 @@ def test_real_repo_hash_object_matches_the_committed_blob(tmp_path):
     git("add", "src/moneylab/__init__.py")
     git("commit", "-q", "-m", "base")
     rel = "src/moneylab/__init__.py"
-    assert git("hash-object", f"--path={rel}", str(f)) == git("rev-parse", f"HEAD:{rel}")
-    git("update-index", "--assume-unchanged", rel)
+    assert agent_merge.blob_id(f.read_bytes()) == git("rev-parse", f"HEAD:{rel}")
+    assert agent_merge.blob_id(b"x = 1\n") == git("hash-object", "--no-filters", str(f))
+    # a clean filter that always yields the committed text
+    (tmp_path / ".git" / "info").mkdir(exist_ok=True)
+    (tmp_path / ".git" / "info" / "attributes").write_text("*.py filter=same\n", encoding="utf-8")
+    git("config", "filter.same.clean", "printf 'x = 1\\n'")
     f.write_bytes(b"x = 2\n")
-    assert git("status", "--porcelain") == ""  # what G1's status check alone would see
-    assert git("hash-object", f"--path={rel}", str(f)) != git("rev-parse", f"HEAD:{rel}")
-    assert any(line.startswith("h ") for line in git("ls-files", "-v").splitlines())
+    assert git("hash-object", f"--path={rel}", str(f)) == git("rev-parse", f"HEAD:{rel}")  # fooled
+    assert agent_merge.blob_id(f.read_bytes()) != git("rev-parse", f"HEAD:{rel}")  # not fooled
+
+
+def test_gate_refuses_a_non_isolated_command_line(tmp_path):
+    import os
+    import sys
+    env = {**os.environ, "PYTHONPATH": str(Path(agent_merge.__file__).parents[2])}
+    r = subprocess.run([sys.executable, "-m", "moneylab.ops.agent_merge", "--pr", "1", "--head", "a" * 40,
+                        "--codex-output", "x", "--dry-run"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 2 and "isolated mode" in r.stderr
 
 
 @pytest.mark.parametrize("ignore", ["all", "dirty", "untracked"])
@@ -339,7 +352,9 @@ class FakeWorld:
         self.status = ""
         self.replace_refs = ""
         self.ls_files_v = "H src/moneylab/ops/agent_merge.py\nH README.md\n"
-        self.disk_blobs: dict[str, str] = {}  # TRUSTED_FILES whose bytes on disk differ from HEAD
+        for rel in agent_merge.TRUSTED_FILES:  # the committed bytes, checked out with CRLF
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_bytes(b"code = 1\r\n")
         self.head_rev = MAIN
         self.main_revs = [MAIN]  # successive answers for refs/remotes/origin/main; the last one repeats
         self.last_main = MAIN
@@ -404,11 +419,8 @@ class FakeWorld:
                 return done(self.replace_refs)
             if sub[:2] == ["ls-files", "-v"]:
                 return done(self.ls_files_v)
-            if sub[:1] == ["hash-object"]:
-                rel = sub[1].removeprefix("--path=")
-                return done(self.disk_blobs.get(rel, "b" * 40) + "\n")
             if sub[:1] == ["rev-parse"] and sub[-1].startswith("HEAD:"):
-                return done("b" * 40 + "\n")
+                return done(agent_merge.blob_id(b"code = 1\n") + "\n")
             if sub[:1] == ["rev-parse"]:
                 if sub[-1] == agent_merge.MAIN_REF + "^{commit}":
                     self.last_main = self.main_revs.pop(0) if len(self.main_revs) > 1 else self.main_revs[0]
@@ -493,8 +505,8 @@ def test_older_ci_base_is_accepted_and_recorded(world):
 
 
 def test_git_runs_at_the_repository_root_after_g1(world, tmp_path):
-    sub = world.root / "src"
-    sub.mkdir()
+    sub = world.root / "src"  # FakeWorld already wrote the trusted files under it
+    assert sub.is_dir()
     gate = agent_merge.Gate(77, HEAD, world.codex, sub, world, log_path=world.log)
     gate.g1_clean_main(world.modules)
     assert gate.root == world.root.resolve()
@@ -531,8 +543,9 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "head_rev", "e" * 40), "G1: checkout HEAD"),
     (lambda w: setattr(w, "ls_files_v", "S src/moneylab/ops/policy.py\n"), "G1: files are hidden from git status"),
     (lambda w: setattr(w, "ls_files_v", "h src/moneylab/ops/agent_merge.py\n"), "G1: files are hidden from git status"),
-    (lambda w: w.disk_blobs.update({"src/moneylab/ops/policy.py": "c" * 40}), "policy.py on disk is not the committed"),
-    (lambda w: w.disk_blobs.update({"src/moneylab/__init__.py": "c" * 40}), "__init__.py on disk is not the committed"),
+    (lambda w: (w.root / "src/moneylab/ops/policy.py").write_bytes(b"code = 2\n"), "policy.py on disk is not the committed"),
+    (lambda w: (w.root / "src/moneylab/__init__.py").write_bytes(b"code = 1\n\n"), "__init__.py on disk is not the committed"),
+    (lambda w: (w.root / "src/moneylab/ops/__init__.py").unlink(), "cannot read src/moneylab/ops/__init__.py"),
     (lambda w: setattr(w, "modules", [w.root.parent / "elsewhere" / "agent_merge.py", *w.modules[1:]]),
      "G1: the gate code"),
     (lambda w: setattr(w, "modules", w.modules[:2]), "G1: the gate code"),
