@@ -241,6 +241,10 @@ DENY_COMMANDS = [
     "git diff >| .claude/settings.json", "git diff >| .git/config", "git diff >| data/raw/x",
     "git diff > data/./raw/x", "git diff > data/x/../raw/y", ".venv/Scripts/python.exe -m pytest --log-file=data/./raw/x",
     "git push --rep=origin :", "git push --rep origin :",
+    # PR #76 review 10: a quoted write target with a space is read whole
+    ".venv/Scripts/python.exe -m pytest --junitxml=\"tmp dir/../.claude/settings.json\"",
+    ".venv/Scripts/python.exe -m pytest --junitxml=\"tmp dir/../.git/config\"",
+    "git diff > 'a b/../data/raw/x'",
 ]
 
 ASK_COMMANDS = [
@@ -302,6 +306,11 @@ ASK_COMMANDS = [
     ".venv/Scripts/python.exe -m pytest -qo log_file=CLAUDE.md", ".venv/Scripts/python.exe -m pytest -qc other.ini",
     "git diff >| CLAUDE.md", "git checkout docs", "git checkout tests", "git checkout *.md", "git checkout -p",
     "git diff > coverage.py", "git diff > mypy.ini", "cp x conftest.py", "git diff > ruff.toml",
+    # PR #76 review 10: quoted targets with a space, checkout option clusters and tree-ish + path
+    ".venv/Scripts/python.exe -m pytest --junitxml=\"tmp dir/../.github/workflows/ci-tests.yml\"",
+    "echo x > \"a b/../CLAUDE.md\"", ".venv/Scripts/python.exe -m pytest --junitxml=tmp\\ dir/../.github/x.yml",
+    "git checkout -qp", "git checkout -f main", "git checkout -qf main", "git checkout --force main",
+    "git checkout HEAD docs/missing.md", "git checkout -m main",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -370,7 +379,28 @@ PASS_COMMANDS = [
     # PR #76 review 9: branch and commit checkout, writes outside the repository, a plain pipe
     "git checkout main", "git checkout 2820fca", "cp x C:/mltmp/rules-v3/backup.py",
     "cd C:/mltmp/rules-v3 && cp guard_v3.py guard_v3_x.py", "git log --oneline | head -3",
+    # PR #76 review 10: quoted paths with spaces outside the repository, new-branch checkout forms
+    ".venv/Scripts/python.exe -m pytest --junitxml=\"C:/mltmp/my dir/junit.xml\"",
+    "git checkout -qb agent/new origin/main", "git checkout -", "git commit -m \"note > x and a b\"",
 ]
+
+
+# PR #76 review 10: an absolute path into the repository is classified like the relative one
+@pytest.mark.parametrize("target", ["coverage.py", "{root}/coverage.py", "{root}/ruff.toml",
+                                    "{root}/src/moneylab/ops/x.py", "{root}/conftest.py"])
+def test_absolute_write_targets_in_the_repository_ask(target):
+    root = str(REPO).replace("\\", "/")
+    d = guard.check_command(".venv/Scripts/python.exe -m pytest --junitxml=" + target.format(root=root),
+                            REPO, str(REPO))
+    assert (d.action, d.rule) == ("ask", "rule-file"), target
+
+
+@pytest.mark.parametrize("target", ["{root}/out/junit.xml", "{root}/tests/coverage.py", "C:/mltmp/coverage.py"])
+def test_absolute_write_targets_outside_root_rules_pass(target):
+    root = str(REPO).replace("\\", "/")
+    d = guard.check_command(".venv/Scripts/python.exe -m pytest --junitxml=" + target.format(root=root),
+                            REPO, str(REPO))
+    assert d.action == "pass", (target, d)
 
 
 # PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own

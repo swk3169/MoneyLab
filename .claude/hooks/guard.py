@@ -365,6 +365,7 @@ def _checkout_path_operand(args: list[str], bases: list[Path]) -> bool:
     """True if `git checkout` may restore paths: a pattern, `.`, pathspec magic, patch mode, a path
     that exists, or a word that does not look like a branch (git takes it as a path then)."""
     skip = False
+    positional = 0
     for a in args:
         if skip:
             skip = False
@@ -374,10 +375,18 @@ def _checkout_path_operand(args: list[str], bases: list[Path]) -> bool:
         if a in ("-b", "-B", "--orphan"):
             skip = True  # a new branch name
             continue
-        if a.startswith("-"):
-            if a in ("-p", "--patch") or a.startswith("--pathspec-from-file"):
+        if a.startswith("--"):
+            if a in ("--patch", "--force", "--merge") or a.startswith("--pathspec-from-file"):
                 return True
             continue
+        if a.startswith("-") and len(a) > 1:
+            if re.search(r"[pfm]", a[1:]):
+                return True  # patch, force (discards local changes), merge
+            skip = a[-1] in "bB"  # -qb <new branch>
+            continue
+        positional += 1
+        if positional > 1:
+            return True  # git checkout <tree-ish> <path>..., the path need not exist
         if re.search(r"[*?\[]", a) or a in (".", "..") or a.startswith(":"):
             return True
         try:
@@ -678,13 +687,24 @@ def g5_rule_path(p: str, anchored: bool = True) -> bool:
                               or (len(parts) == 2 and parts[1] == "__init__.py"))))
 
 
-def _destination(token: str, base: str | None = None) -> tuple[str, str] | None:
+_SPACE = "\ue000"  # stands for a space inside a quoted word until the word is classified
+
+
+def _join_quoted(cmd: str) -> str:
+    """cmd with whitespace inside quotes (and an escaped space) replaced by _SPACE, so that a quoted
+    path such as "tmp dir/../x" stays one word after normalize() removes the quotes."""
+    cmd = re.sub(r"\\ ", _SPACE, cmd)
+    return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"\s", _SPACE, m.group(0)), cmd)
+
+
+def _destination(token: str, base: str | None = None, root: str | None = None) -> tuple[str, str] | None:
     """(DENY, rule) for a protected path or git internals, (ASK, "rule-file") for a G5 rule path,
     else None. The token is a written path as the command spells it. `.` and `..` components are
     resolved first. It may be absolute or in another worktree, so every trailing part is tried;
     root-only rules apply when base (the repository path of the directory the command runs in,
-    "" for the root, None if outside or unknown) places it."""
-    t = token.strip("'\"").replace("\\", "/").lower()
+    "" for the root, None if outside or unknown) places it, or when the path is absolute and
+    lies under root (lower case, '/' separators)."""
+    t = token.replace(_SPACE, " ").strip("'\"").replace("\\", "/").lower()
     candidates = {t, t.split("=")[-1]}
     if ":" in t and not re.match(r"[a-z]:/", t):
         candidates.add(t.split(":")[-1])  # rev:path, key:path
@@ -705,6 +725,10 @@ def _destination(token: str, base: str | None = None) -> tuple[str, str] | None:
             return DENY, "raw-or-git"
         relative = not re.match(r"([a-z]:)?/", cand) and ".." not in parts
         if relative and base is not None and g5_rule_path((base + "/" + joined).strip("/")):
+            found = (ASK, "rule-file")
+        absolute = re.sub(r"^/([a-z])/", r"\1:/", ("/" if cand.startswith("/") else "") + joined)
+        if root and ".." not in parts and absolute.startswith(root + "/") \
+                and g5_rule_path(absolute[len(root) + 1:]):
             found = (ASK, "rule-file")
         if any(g5_rule_path("/".join(parts[i:]), anchored=False) for i in range(len(parts))):
             found = (ASK, "rule-file")
@@ -738,9 +762,12 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
             while words and "=" in words[0]:
                 words.pop(0)  # VAR=value before the command
             maybe += words[1:]  # the command word itself (python.exe, cp) is not an operand
-    # PROTECTED paths keep their own, older rules (protected-path deny, the G4 operand check)
-    return ([w for w in sure if not re.search(PROTECTED, w)],
-            [w for w in maybe if not re.search(PROTECTED, w)])
+    # PROTECTED paths keep their own, older rules (protected-path deny, the G4 operand check),
+    # unless the word has a part those rules do not read (a quoted space, a `..`)
+    def own(w: str) -> bool:
+        return _SPACE in w or "/.." in w or w.startswith("..")
+    return ([w for w in sure if own(w) or not re.search(PROTECTED, w)],
+            [w for w in maybe if own(w) or not re.search(PROTECTED, w)])
 
 
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
@@ -1350,10 +1377,11 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\|?\s*\S*" + PROTECTED, c) \
                 or re.search(PYTEST_OUTPUT + PROTECTED, c) or re.search(PYTEST_INI + r"\S*?" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
-    sure, maybe = _write_destinations(c)
+    sure, maybe = _write_destinations(normalize(_join_quoted(cmd)))
     base = _command_base(c, root, cwd)
-    sure_d = [d for w in sure if (d := _destination(w, base)) is not None]
-    maybe_d = [d for w in maybe if (d := _destination(w, base)) is not None]
+    rootn = str(root).replace("\\", "/").lower().rstrip("/")
+    sure_d = [d for w in sure if (d := _destination(w, base, rootn)) is not None]
+    maybe_d = [d for w in maybe if (d := _destination(w, base, rootn)) is not None]
     for action, rule in sure_d + maybe_d:
         if action == DENY:
             return Decision(DENY, rule, "command would write a protected path or git internals")

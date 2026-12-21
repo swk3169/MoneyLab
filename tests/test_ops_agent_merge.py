@@ -832,3 +832,11 @@ def test_crash_after_merge_call_is_incomplete(world, capsys):
 def test_default_module_files_are_the_ops_package():
     names = sorted(p.name for p in agent_merge._module_files())
     assert names == sorted(agent_merge.GATE_MODULES)
+
+
+def test_required_lint_pins_its_configuration():
+    # PR #76 review 10: a ruff.toml nested under src/ or tests/ is an ordinary file; ruff would use
+    # it for the files below it unless the required step names the configuration
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci-tests.yml"
+    lines = [x for x in workflow.read_text(encoding="utf-8").splitlines() if "-m ruff check" in x]
+    assert lines and all("--config pyproject.toml" in x for x in lines)
