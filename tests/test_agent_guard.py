@@ -196,6 +196,15 @@ DENY_COMMANDS = [
     "gh -Ro/r pr merge 3", "gh pr \"merge\" 3", "gh pr 'merge' 3",
     "gh api graphql -f query='mutation { createCommitOnBranch(input: {}) { x } }'",
     "cat .env.example+prod",
+    # PR #76 review 5: ref-writing plumbing; a merge inside a program string or command substitution;
+    # an option-looking message after `-m -m`
+    "git send-pack https://github.com/o/r.git HEAD:refs/heads/main", "git send-pack origin HEAD:refs/heads/x",
+    "git-send-pack origin HEAD:main", "git http-push https://example.invalid/r.git main",
+    "bash -c \"gh pr merge 3\"", "pwsh -Command \"gh pr merge 3\"", "eval \"gh pr merge 3\"",
+    "gh pr comment 1 --body \"$(gh pr merge 3)\"", "git commit -m \"$(gh pr merge 3)\"",
+    "gh pr comment 1 --body \"`gh pr merge 3`\"", "bash -c \"git push --force origin agent/x\"",
+    "git add a && git commit -m -m \"--no-verify\"", "git add a && git commit -m -m \"--amend\"",
+    "git commit -m -m '--no-verify'",
 ]
 
 ASK_COMMANDS = [
@@ -230,6 +239,9 @@ ASK_COMMANDS = [
     # PR #76 review 4: short fetch options that prune, force or update the checked-out branch
     "git fetch -p origin", "git fetch --all -P", "git fetch -f origin", "git fetch -up origin",
     "git fetch --force origin",
+    # PR #76 review 5: a shell operator right after the option
+    "git fetch -p&&git status", "git fetch --all -P; git status", "git fetch --prune;git status",
+    "git diff --ext-diff|cat", "git show --textconv|cat", "git fetch -f||git status",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -277,6 +289,11 @@ PASS_COMMANDS = [
     "git push origin agent/x && gh pr create --base main --title x --body y",
     "git add src/a.py && git commit -m \"fix -n flag\"", "git add src/a.py && git commit -m 'no --amend here'",
     "gh pr comment 1 --body \"gh pr merge is blocked\"", "git fetch -q origin", "git fetch --all",
+    # PR #76 review 5: --message=, prose after a commit, adjacent quoted arguments
+    "git commit --message=\"fix -n flag\"", "git add x && git commit --message=\"fix -n flag\"",
+    "git add a && git commit -m \"ok\" && gh pr create -t x -b \"fix --amend\"",
+    "gh pr create --title \"fix\" --body \"gh pr merge is blocked\"",
+    "gh pr comment 3 --body \"git push origin main\"", "git status 2>&1", "git log -1 >&2",
 ]
 
 

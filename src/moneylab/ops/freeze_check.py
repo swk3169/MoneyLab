@@ -78,8 +78,10 @@ def parse_raw(text: str) -> list[Change]:
 
 
 def diff_args(base: str, head: str) -> list[str]:
-    # --no-relative: paths from the repository root even if diff.relative is configured
-    return ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative", base, head]
+    # --no-relative: paths from the repository root even if diff.relative is configured;
+    # --ignore-submodules=none: diff.ignoreSubmodules cannot hide a gitlink change
+    return ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative", "--ignore-submodules=none",
+            base, head]
 
 
 def changes_between(base: str, head: str, git: Git) -> list[Change]:

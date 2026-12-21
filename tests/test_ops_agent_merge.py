@@ -91,7 +91,8 @@ def fake_git(diff: str, base_files: set[str], diff_rc: int = 0, tree_rc: int = 0
 def test_freeze_allows_new_prereg_and_ordinary_changes():
     git, calls = fake_git(raw(("A", "docs/research_new_preregistration.md"), ("M", "src/x.py")), set())
     assert freeze_check.check(MAIN, "HEAD", git) == []
-    assert calls[0] == ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative", MAIN, "HEAD"]
+    assert calls[0] == ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-relative",
+                        "--ignore-submodules=none", MAIN, "HEAD"]
     assert ["ls-tree", "-r", "-z", "--name-only", "--full-tree", MAIN] in calls
 
 
@@ -228,6 +229,39 @@ def test_freeze_on_real_repo_from_a_subdirectory_with_relative_diff(tmp_path):
     run = lambda args: freeze_check.run_git(args, repo=sub)  # noqa: E731
     problems = freeze_check.check(base, "HEAD", run)
     assert len(problems) == 1 and "docs/research_x_preregistration.md" in problems[0]
+
+
+@pytest.mark.parametrize("ignore", ["all", "dirty", "untracked"])
+def test_real_repo_gitlink_is_listed_even_when_config_ignores_submodules(tmp_path, ignore):
+    def git(*a: str) -> str:
+        return subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    git("config", "diff.ignoreSubmodules", ignore)
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    git("add", "a.py")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    # an ordinary change next to an added gitlink
+    (tmp_path / "a.py").write_text("y\n", encoding="utf-8")
+    git("add", "a.py")
+    git("update-index", "--add", "--cacheinfo", f"160000,{base},vendor/sub")
+    git("commit", "-q", "-m", "gitlink")
+    added = git("rev-parse", "HEAD")
+    # a changed gitlink, then a deleted one
+    git("update-index", "--cacheinfo", f"160000,{added},vendor/sub")
+    git("commit", "-q", "-m", "move gitlink")
+    moved = git("rev-parse", "HEAD")
+    git("update-index", "--force-remove", "vendor/sub")
+    git("commit", "-q", "-m", "drop gitlink")
+    run = lambda args: freeze_check.run_git(args, repo=tmp_path)  # noqa: E731
+    found = {c.path: (c.status, c.old_mode, c.new_mode) for c in freeze_check.changes_between(base, added, run)}
+    assert found["vendor/sub"] == ("A", "000000", "160000") and "a.py" in found
+    found = {c.path: (c.status, c.old_mode, c.new_mode) for c in freeze_check.changes_between(added, moved, run)}
+    assert found["vendor/sub"][1:] == ("160000", "160000")
+    found = {c.path: (c.status, c.old_mode, c.new_mode) for c in freeze_check.changes_between(moved, "HEAD", run)}
+    assert found["vendor/sub"] == ("D", "160000", "000000")
 
 
 def test_freeze_main_passes_repo(monkeypatch):

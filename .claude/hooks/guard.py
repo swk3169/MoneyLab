@@ -207,9 +207,10 @@ def _on_origin_main(rel: str, path: str) -> bool | None:
 # -------------------------------------------------------------------------------------- commands
 
 _HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?\n.*?\n\s*\1\b", re.S)
-_COMMIT_MSG = re.compile(r"(-m|--message)\s*(\"[^\"]*\"|'[^']*')")
-_SEGMENT_COMMIT_MSG = re.compile(r"(\bgit\s+commit\b(?:[^;&|\n\"']|\"[^\"]*\"|'[^']*')*?\s)(?:-m|--message)\s*"
-                                 r"(?:\"[^\"$`]*\"|'[^']*')")
+# a quoted message that starts with '-' is kept: after `-m -m`, git reads "--no-verify" as an option
+_COMMIT_MSG = re.compile(r"(?<![\w-])(-m|--message)(=|\s*)(\"(?!-)[^\"$`]*\"|'(?!-)[^']*')")
+_SEGMENT_COMMIT_MSG = re.compile(r"(\bgit\s+commit\b(?:[^;&|\n\"']|\"[^\"]*\"|'[^']*')*?\s)(?:-m|--message)(?:=|\s*)"
+                                 r"(?:\"(?!-)[^\"$`]*\"|'(?!-)[^']*')")
 
 
 def _strip_commit_messages(cmd: str) -> str:
@@ -221,22 +222,35 @@ def _strip_commit_messages(cmd: str) -> str:
         cmd = new
 
 
+# a quoted string right after one of these is a program to run, not prose
+_RUNS_ARGUMENT = re.compile(r"(^|[\s;&|(])(-\w*c|-command|/c|eval|exec|iex|invoke-expression|xargs|watch|nohup"
+                            r"|sudo|env|time|start|start-process|-exec|-execdir|-ex)\s*$", re.I)
+
+
 def _blank_prose(cmd: str) -> str:
-    """Quoted strings that contain whitespace (a title, a body, a message) replaced by a blank token.
-    A quoted single word is kept, so `gh pr "merge"` is still the merge command."""
+    """Literal quoted prose (a title, a body, a message: a quoted string with whitespace) replaced by a
+    blank token. Quoted strings are taken left to right, so two adjacent arguments never pair up.
+    Kept as they are: a quoted single word (`gh pr "merge"` is still the command), a quoted
+    executable path, anything with a command substitution, backtick or variable, and a string that
+    is the program of bash -c, pwsh -Command, eval, xargs, find -exec, ..."""
     def blank(m: re.Match[str]) -> str:
+        text = m.group(0)
+        if not re.search(r"\s", text) or re.search(r"[$`]", text) or _RUNS_ARGUMENT.search(cmd[:m.start()]):
+            return text
         # a quoted executable path ("C:\Program Files\GitHub CLI\gh.exe") is the command, not prose
-        return m.group(0) if re.search(r"[/\\]gh(\.exe)?['\"]$", m.group(0), re.I) else " _ "
-    return re.sub(r"'[^']*\s[^']*'|\"[^\"]*\s[^\"]*\"", blank, cmd)
+        return text if re.search(r"[/\\](git|python[\d.]*|py|powershell|pwsh|bash|sh|cmd|node|gh)(\.exe)?['\"]$",
+                                 text, re.I) else " _ "
+    return re.sub(r"'[^']*'|\"[^\"]*\"", blank, cmd)
 
 
 def normalize(cmd: str) -> str:
     """Lower case, '/' separators, quotes/escapes removed, whitespace collapsed. Removing quotes
     joins split spellings such as "data"/"raw" or d'a'ta/raw back into one token."""
-    if re.match(r"\s*git\s+commit\b", cmd):  # the message text is not a command
-        cmd = _COMMIT_MSG.sub(" ", _HEREDOC.sub(" ", cmd))
-    cmd = _strip_commit_messages(cmd)
+    cmd = _strip_commit_messages(_basetemp_command(cmd))  # the message text is not a command
     c = short_executables(plain_text(cmd))
+    # a shell operator ends an option as whitespace does (git fetch -p&&x, git diff --ext-diff|cat);
+    # `2>&1`, `>&2` and `&>` stay redirects
+    c = re.sub(r"\s*(&&|\|\||;|\||(?<![<>0-9])&(?!>))\s*", r" \1 ", c).strip()
     # git global options before the subcommand (git -C . push, git -c k=v push, git --git-dir=x push)
     return re.sub(r"\bgit((\s+(-c\s+\S+|--git-dir(=|\s+)\S+|--work-tree(=|\s+)\S+|--namespace(=|\s+)\S+"
                   r"|--no-pager|-p|--paginate|--bare|--no-replace-objects|--literal-pathspecs))+)(?=\s)", "git", c)
@@ -389,6 +403,8 @@ DENY_RULES: list[tuple[str, str]] = [
     ("git", r"\bgit\s+push\b[^;&|\n]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S)"),
     ("git", r"\bgit\s+push\b[^;&|\n]*(\s(origin\s+)?(head:)?|:)(refs/heads/)?(main|master)\b"),
     ("git", r"\bgit\s+add\s+(.*\s)?(-a|--all|\.|\*)(\s|$)"),
+    # plumbing that writes remote refs without git push
+    ("git", r"\bgit(\s+|-)(send-pack|http-push)\b"),
     ("git", r"\bgit\s+(clean|filter-branch|filter-repo)\b|\bgit\s+reset\s+.*--hard\b|\bgit\s+reset\s+--hard\b"),
     ("git", r"\bgit\s+stash\s+(drop|clear)\b|\bgit\s+branch\s+.*--delete\s+--force\b|\bgit\s+update-ref\s+-d\b"),
     ("git", r"\bgit\s+commit\b.*(--no-verify|\s-n\b|--no-gpg-sign)"
@@ -940,10 +956,11 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     if re.search(r"\bgit\s+branch\s+(.*\s)?-[a-zA-Z]*D", cmd):  # case matters: -D force-deletes, -d does not
         return Decision(DENY, "git", "blocked by guard rule 'git' (force branch delete)")
     c = normalize(cmd)
-    if re.search(MERGE_CLI, normalize(_blank_prose(cmd))):
+    c_code = normalize(_blank_prose(cmd))  # literal quoted prose blanked; programs and $(...) kept
+    if re.search(MERGE_CLI, c_code):
         return Decision(DENY, "merge-direct", "blocked by guard rule 'merge-direct'")
     for rule, pattern in DENY_RULES:
-        if re.search(pattern, c):
+        if re.search(pattern, c_code if rule == "git" else c):
             return Decision(DENY, rule, f"blocked by guard rule '{rule}'")
     if split is not None:
         b = plain_text(body)

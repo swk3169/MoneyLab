@@ -97,7 +97,7 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    `.gitattributes`, 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
    컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
    `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
-   어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든), base에 이미 있는
+   어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든; diff는 `--no-relative`와 `--ignore-submodules=none`으로 설정과 무관하게 전부 본다), base에 이미 있는
    사전등록(대소문자 무시)을 건드리지 않는다. 보호
    디렉터리는 그 이름의 항목 자체도 보호된다. 새 사전등록 추가(상태 `A`, 일반 파일, base에 없음)는 허용된다. 깨끗하게
    합쳐지지 않으면 실패다. 목록은 `src/moneylab/ops/policy.py`가 정한다.
@@ -135,8 +135,10 @@ git은 checkout 밖 PATH의 절대 경로, 저장소는 `--repo`로 지정). bas
 guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … pr merge`(전역 옵션 포함), REST `…/pulls/<번호>/merge`·
 `…/merges`, GraphQL `mergePullRequest`·`enablePullRequestAutoMerge`·`mergeBranch` 문자열을 `gh api`와 HTTP 클라이언트
 (`curl`, `wget`, `http`, `Invoke-WebRequest`·`iwr`, `Invoke-RestMethod`·`irm`) 모두에서 막는다. main ref 쓰기
-(`…/git/refs/heads/main`), GraphQL `enqueuePullRequest`·`updateRef`·`updateRefs`·`deleteRef`·`createRef`도 같다. `gh … pr merge`는
-`gh`와 `pr merge` 사이에 저장소 옵션(`-R`·`--repo`)만 있을 때로 본다(제목·본문 안의 "PR merge"라는 말은 해당하지 않는다). 질의를 파일로 넘기는
+(`…/git/refs/heads/main`), GraphQL `enqueuePullRequest`·`updateRef`·`updateRefs`·`deleteRef`·`createRef`·`createCommitOnBranch`도
+같다. `gh … pr merge`는 `gh`와 `pr merge` 사이에 저장소 옵션(`-R x`·`-Rx`·`--repo`)만 있을 때로 보고, 따옴표로 감싼 한 단어
+(`gh pr "merge"`)도 명령이다. 따옴표 안의 문장(공백이 있는 제목·본문·커밋 메시지)은 명령으로 읽지 않지만, `$(…)`·백틱·변수가
+있는 문자열과 `bash -c`·`pwsh -Command`·`eval`·`xargs`·`find -exec` 등이 실행할 문자열은 명령으로 읽는다. 질의를 파일로 넘기는
 `gh api graphql -F query=@file`처럼 명령 텍스트에 mutation 이름이 없는 형태는 `github` ask로만 남는다.
 
 ## 4. Guard 규칙 목록
@@ -149,8 +151,11 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
   - `git-add-broad`: `git add`에 옵션(`-u`, `-p`, `--update` 등), `.`·`..` 경로 성분(`./`, `././`, `x/..`), `:`로 시작하는
     pathspec, glob이 있는 경우. `git add .`·`-A`·`--all`은 그대로 `git` deny다.
   - `git-write`: 읽기처럼 보이지만 쓰거나 프로그램을 실행하는 git 명령. `git -c <설정>`, `--upload-pack`·`--receive-pack`·
-    `--exec`·`--ext-diff`·`--textconv`·`--prune`·`--prune-tags`, 로컬 ref로 받는 `git fetch <원격> <a>:<b>`(URL 제외).
-    `git … --output`(git이 파일을 직접 씀)은 `git` deny다.
+    `--exec`·`--ext-diff`·`--textconv`·`--prune`·`--prune-tags`, 로컬 ref로 받는 `git fetch <원격> <a>:<b>`(URL 제외),
+    `git fetch`의 짧은 옵션 `-p`·`-P`·`-f`·`-u`(묶음 포함)와 `--force`·`--update-head-ok`·`--refmap`·`--recurse-submodules`.
+    옵션 바로 뒤의 셸 연산자(`;`·`&&`·`|`)도 공백처럼 옵션의 끝이다. `git … --output`(git이 파일을 직접 씀)과 원격 ref를
+    직접 쓰는 `git send-pack`·`git http-push`는 `git` deny다. `git commit`의 `-m`·`--message` 메시지는 명령으로 읽지 않지만,
+    `-`로 시작하는 메시지는 옵션일 수 있어(`-m -m "--no-verify"`) 그대로 검사한다.
   - `git-history`에 `git replace`가 들어간다.
   - `env`(명령): 경로 구분자·`=`·`:`(예: `HEAD:.env`)·따옴표 뒤의 `.env*` 이름. 정확히 `.env.example`만 제외한다. 파일
     도구의 `env`는 경로의 어느 성분이든 `.env*`이면(정확히 `.env.example` 제외) deny다.
