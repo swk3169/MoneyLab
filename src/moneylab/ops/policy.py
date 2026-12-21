@@ -37,6 +37,12 @@ RULE_FILES = frozenset({
     ".pytest.toml",
     "tox.ini",
     "setup.cfg",
+    # alternative configurations of the other required CI tools (they would replace pyproject.toml's)
+    "mypy.ini",
+    ".mypy.ini",
+    "ruff.toml",
+    ".ruff.toml",
+    ".coveragerc",
 })
 RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
 RULE_PATTERN = re.compile(r"requirements[^/]*\.txt")  # every pinned requirements file at the root
@@ -83,7 +89,11 @@ def classify(path: str) -> str:
         return RAW
     if (p in RULE_FILES or _in_dir(p, RULE_DIRS) or RULE_PATTERN.fullmatch(p) or p.endswith(EXEC_SUFFIXES)
             or any(part in STARTUP_NAMES or part in NESTED_RULE_NAMES for part in parts)
-            or (p.startswith("src/") and not p.startswith("src/moneylab/"))):
+            or (p.startswith("src/") and not p.startswith("src/moneylab/"))
+            # CI runs `python -m pytest|coverage|mypy|ruff` from the root, which is first on the import
+            # path: a root module (coverage.py, pytest.py, conftest.py) or package (x/__init__.py) can
+            # shadow the installed tool
+            or (len(parts) == 1 and p.endswith(".py")) or (len(parts) == 2 and parts[1] == "__init__.py")):
         return RULES
     if PREREG_PATTERN.fullmatch(p):
         return PREREG

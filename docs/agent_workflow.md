@@ -97,7 +97,9 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
    pytest가 `pyproject.toml`보다 먼저 읽는 루트 설정 파일(`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`,
-   `tox.ini`, `setup.cfg`. 필수 CI가 고르는 테스트를 줄일 수 있다),
+   `tox.ini`, `setup.cfg`. 필수 CI가 고르는 테스트를 줄일 수 있다), 다른 CI 도구의 대체 설정(`mypy.ini`, `.mypy.ini`,
+   `ruff.toml`, `.ruff.toml`, `.coveragerc`), CI가 루트에서 `python -m`으로 시작하는 도구를 가릴 수 있는 루트의 `.py`
+   모듈(`coverage.py`, `conftest.py` 등)과 루트 바로 아래 패키지의 `__init__.py`,
    `.gitattributes`(어느 깊이의 `.gitattributes`·`.gitignore`도), 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
    컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
    `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
@@ -173,14 +175,18 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `--debug` 등)과 pytest 설정 덮어쓰기(`-o`·`--override-ini` `key=<보호 경로>`, 예: `log_file=`)도 들어간다.
   - `rule-file`: 쓰는 대상이 G5 규칙 경로이면 ask다. 쓰는 대상은 셸 리다이렉트(`>`, `>>`, `2>`, `tee`, `Out-File`,
     `Set-Content`, `Add-Content`)의 대상, pytest 보고서 옵션과 `-o`·`--override-ini`의 값, 그리고 파일 변경 명령(`cp`,
-    `sed` 등)과 `git checkout`이 있는 단순 명령의 인자다. 판정은 게이트의 G5 분류(`src/moneylab/ops/policy.py`)를 guard에
-    옮긴 `g5_rule_path`로 하며, 절대 경로나 다른 worktree 경로도 뒤쪽 경로 성분으로 판정한다. 두 분류가 같은지는
-    `tests/test_agent_guard.py`가 검사한다. 쓰는 대상 경로에 `.git` 성분이 있으면 `raw-or-git` deny다(파일 변경 명령의
-    인자이면 ask). 파일 도구의 편집은 PR 작업이라 막지 않고, merge는 G5가 사용자에게 남긴다.
-  - `pytest-config` (ask): pytest의 `-o`·`--override-ini`, `-c`·`--config-file`·`--inifile`·`--rootdir`, 환경 변수
-    `PYTEST_ADDOPTS`. 다른 설정이 보고서·캐시 파일을 어디든 쓰게 할 수 있다.
+    `sed` 등)과 `git checkout`이 있는 단순 명령의 인자다. `>|`도 리다이렉트다. 대상의 `.`·`..` 성분을 먼저 풀고, 그 경로가
+    보호 경로이면 `protected-path`, `.git` 성분이 있으면 `raw-or-git` deny다. 아니면 게이트의 G5 분류
+    (`src/moneylab/ops/policy.py`)를 guard에 옮긴 `g5_rule_path`로 판정한다. 절대 경로나 다른 worktree 경로는 뒤쪽 경로
+    성분으로 판정하고, 루트에서만 성립하는 규칙(루트 `.py`, 루트 패키지)은 명령의 `cd`·작업 디렉터리로 저장소 안
+    위치를 알 때만 쓴다. 두 분류가 같은지는 `tests/test_agent_guard.py`가 검사한다. 파일 도구의 편집은 PR 작업이라 막지
+    않고, merge는 G5가 사용자에게 남긴다.
+  - `git checkout`이 경로를 되돌릴 수 있는 형태(패턴, `.`, `:` pathspec, `-p`, 있는 경로, 브랜치처럼 보이지 않는 단어)는
+    `git-write` ask다. 브랜치 전환은 `git switch`를 쓴다(`git checkout main`, `git checkout agent/x`, `-b`는 그대로 pass).
+  - `pytest-config` (ask): pytest의 `-o`·`--override-ini`, `-c`·`--config-file`·`--inifile`·`--rootdir`(짧은 옵션 묶음
+    `-qo`·`-qc` 포함), 환경 변수 `PYTEST_ADDOPTS`. 다른 설정이 보고서·캐시 파일을 어디든 쓰게 할 수 있다.
   - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
-    wildcard(`*`) push refspec(`--repo`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
+    wildcard(`*`) push refspec(`--repo`나 그 줄임 `--rep`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
   - 한계: 설정 파일 안의 값, 변수·명령 치환으로 만든 경로, 스크립트가 고르는 경로는 문자열 검사가 알 수 없다. 숨긴
     명령과 마찬가지로 남은 위험으로 둔다.
 - MoneyLab CLI (ask): `research-final`, `research-build` (`--dry-run` 제외), `record-live` (`--source fixture` 제외),

@@ -235,6 +235,12 @@ DENY_COMMANDS = [
     "git show HEAD:README.md > .git/config", "git diff > .git/info/attributes", "echo x | tee .git/hooks/pre-push",
     "git push --repo=origin :", "git push --repo=origin 'refs/heads/*:refs/heads/*'", "git push --repo origin :",
     "git push --repo=origin agent/x:main", "git archive --out=x.tar HEAD", "git format-patch --output-dir=x HEAD~1",
+    # PR #76 review 9: pytest short-option clusters, clobber redirects, `.`/`..` components, --rep
+    ".venv/Scripts/python.exe -m pytest -qo log_file=.claude/settings.json",
+    ".venv/Scripts/python.exe -m pytest -qo log_file=.git/config",
+    "git diff >| .claude/settings.json", "git diff >| .git/config", "git diff >| data/raw/x",
+    "git diff > data/./raw/x", "git diff > data/x/../raw/y", ".venv/Scripts/python.exe -m pytest --log-file=data/./raw/x",
+    "git push --rep=origin :", "git push --rep origin :",
 ]
 
 ASK_COMMANDS = [
@@ -291,6 +297,11 @@ ASK_COMMANDS = [
     ".venv/Scripts/python.exe -m pytest -o cache_dir=x", ".venv/Scripts/python.exe -m pytest -olog_file=x.log",
     ".venv/Scripts/python.exe -m pytest -c other.ini", "PYTEST_ADDOPTS=-q python -m pytest",
     "git checkout CLAUDE.md", "git checkout src/moneylab/ops/policy.py", "sed -i s/a/b/ AGENTS.md",
+    # PR #76 review 9: clustered pytest config options, clobber redirect into a rule file, checkout of a
+    # directory or pattern, root modules and tool configurations that CI would pick up
+    ".venv/Scripts/python.exe -m pytest -qo log_file=CLAUDE.md", ".venv/Scripts/python.exe -m pytest -qc other.ini",
+    "git diff >| CLAUDE.md", "git checkout docs", "git checkout tests", "git checkout *.md", "git checkout -p",
+    "git diff > coverage.py", "git diff > mypy.ini", "cp x conftest.py", "git diff > ruff.toml",
     "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
@@ -356,6 +367,9 @@ PASS_COMMANDS = [
     "git commit -m --output=x", "git diff -- --output=foo", "git log -- --output file",
     "git diff -- src/moneylab/ops/policy.py | sed -n '1,20p'", "git checkout agent/rules-v3",
     "git checkout -b agent/x origin/main", "git diff > /dev/null", "git log --format=\"%h -> %s\" -3",
+    # PR #76 review 9: branch and commit checkout, writes outside the repository, a plain pipe
+    "git checkout main", "git checkout 2820fca", "cp x C:/mltmp/rules-v3/backup.py",
+    "cd C:/mltmp/rules-v3 && cp guard_v3.py guard_v3_x.py", "git log --oneline | head -3",
 ]
 
 
@@ -369,6 +383,8 @@ G5_PARITY_PATHS = [
     "pytest.ini", ".pytest.toml", "tox.ini", "setup.cfg",
     "src/moneylab/cli.py", "docs/readme.md", "tests/test_vt_m60.py", "docs/requirements.txt",
     "src/moneylab/opsx/y.py", "readme.md", "docs/pytest.ini.md",
+    "coverage.py", "conftest.py", "tests/__init__.py", "pytest/__init__.py", "mypy.ini", ".coveragerc",
+    "ruff.toml", "tests/conftest.py", "docs/x/__init__.py", "scripts/run.py",
 ]
 
 

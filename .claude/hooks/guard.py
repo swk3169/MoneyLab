@@ -361,7 +361,37 @@ def _git_without_globals(cmd: str) -> list[str]:
     return out
 
 
-def _git_argument_check(cmd: str) -> tuple[str, str] | None:
+def _checkout_path_operand(args: list[str], bases: list[Path]) -> bool:
+    """True if `git checkout` may restore paths: a pattern, `.`, pathspec magic, patch mode, a path
+    that exists, or a word that does not look like a branch (git takes it as a path then)."""
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a == "--":
+            return True
+        if a in ("-b", "-B", "--orphan"):
+            skip = True  # a new branch name
+            continue
+        if a.startswith("-"):
+            if a in ("-p", "--patch") or a.startswith("--pathspec-from-file"):
+                return True
+            continue
+        if re.search(r"[*?\[]", a) or a in (".", "..") or a.startswith(":"):
+            return True
+        try:
+            if any((b / a).exists() for b in bases):
+                return True
+        except (OSError, ValueError):
+            return True
+        if not ("/" in a or a.lower() in ("main", "master", "head", "-") or a.startswith("@")
+                or re.fullmatch(r"[0-9a-fA-F]{7,40}", a)):
+            return True
+    return False
+
+
+def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = None) -> tuple[str, str] | None:
     """(DENY or ASK, reason) for git invocations found word by word, else None. The text rules
     read a flattened line; this reads arguments with their quoting, so an unknown global option,
     a quoted option or an attached redirect cannot hide the subcommand or an option."""
@@ -409,12 +439,12 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
                 if skip:
                     skip = False
                     continue
-                if a in _PUSH_VALUE:
+                name = a.split("=", 1)[0]
+                if len(name) >= 5 and "--repo".startswith(name):  # --repo and its prefixes --rep
+                    first_ref = 1  # ...unless --repo did; then any word may be a refspec
+                    skip = "=" not in a
+                elif a in _PUSH_VALUE:
                     skip = True
-                    if a == "--repo":
-                        first_ref = 1  # ...unless --repo did; then any word may be a refspec
-                elif a.startswith("--repo="):
-                    first_ref = 1
                 elif a.startswith("--force") or a in ("--mirror", "--all", "--prune") \
                         or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) or a.startswith("+"):
                     return DENY, "force push or a push that can rewrite main"
@@ -447,7 +477,10 @@ def _git_argument_check(cmd: str) -> tuple[str, str] | None:
                             skip = j == len(a) - 2  # the value is the next word
                             break
         ask = None
-        if config:
+        if sub == "checkout" and _checkout_path_operand(
+                args, [Path(b) for b in (root, cwd) if b is not None]):
+            ask = "git checkout of a path, directory or pattern (use git switch for branches)"
+        elif config:
             ask = "git -c / --config-env can name a program"
         elif unknown:
             ask = "unknown git global option"
@@ -481,7 +514,7 @@ def normalize(cmd: str) -> str:
     c = short_executables(plain_text(cmd))
     # a shell operator ends an option as whitespace does (git fetch -p&&x, git diff --ext-diff|cat);
     # `2>&1`, `>&2` and `&>` stay redirects
-    c = re.sub(r"\s*(&&|\|\||;|\||(?<![<>0-9])&(?!>))\s*", r" \1 ", c).strip()
+    c = re.sub(r"\s*(&&|\|\||;|(?<!>)\||(?<![<>0-9])&(?!>))\s*", r" \1 ", c).strip()  # `>|` is a redirect
     # git global options before the subcommand (git -C . push, git -c k=v push, git --git-dir=x push)
     return re.sub(r"\bgit((\s+(-c\s+\S+|--git-dir(=|\s+)\S+|--work-tree(=|\s+)\S+|--namespace(=|\s+)\S+"
                   r"|--no-pager|-p|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs"
@@ -614,9 +647,9 @@ PROTECTED = (r"(data/raw\b|/locked\b|locked/|research_v04\.toml|research_v04_pre
 # pytest options that write a file at the given path
 PYTEST_OUTPUT = r"--(junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(=|\s+)\S*"
 # pytest -o/--override-ini key=value (log_file=..., cache_dir=...): the value can be a path
-PYTEST_INI = r"(?<!\S)(?:-o\s*|--override-ini(?:=|\s+))[\w.-]+="
+PYTEST_INI = r"(?<!\S)(?:-[a-z]*o\s*|--override-ini(?:=|\s+))[\w.-]+="  # -o, -qo, -qokey=v
 # pytest options that load another configuration or change it from the environment: approval
-PYTEST_CONFIG = (r"\bpytest\b[^;&|\n]*\s(-o\S*|-c\S*|--(override-ini|config-file|inifile|rootdir)\b)"
+PYTEST_CONFIG = (r"\bpytest\b[^;&|\n]*\s(-[a-z]*[oc]\S*|--(override-ini|config-file|inifile|rootdir)\b)"
                  r"|\bpytest_addopts\b")
 
 # Gate G5 RULES (src/moneylab/ops/policy.py), mirrored here: the guard is standard library only and
@@ -625,37 +658,69 @@ _G5_RULE_FILES = frozenset({
     "src/moneylab/__init__.py", "claude.md", "agents.md", "docs/agent_workflow.md", "tests/test_agent_guard.py",
     "tests/test_skills.py", "tests/test_repo_hygiene.py", "tests/test_ops_agent_merge.py", "pyproject.toml",
     ".gitignore", ".gitattributes", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini",
-    "setup.cfg"})
+    "setup.cfg", "mypy.ini", ".mypy.ini", "ruff.toml", ".ruff.toml", ".coveragerc"})
 _G5_RULE_DIRS = (".claude", ".github", "src/moneylab/ops", "docs/tasks")
 _G5_EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd", ".dll", ".pth", ".pyd", ".pyc", ".pyo", ".so")
 _G5_ANY_DEPTH = frozenset({"sitecustomize.py", "usercustomize.py", "sitecustomize", "usercustomize",
                            "__pycache__", ".gitattributes", ".gitignore"})
 
 
-def g5_rule_path(p: str) -> bool:
-    """True if the repository path p (lower case, '/' separators) is a gate G5 RULES path."""
+def g5_rule_path(p: str, anchored: bool = True) -> bool:
+    """True if the repository path p (lower case, '/' separators) is a gate G5 RULES path. With
+    anchored=False p may be only the tail of a longer path: the rules that hold only at the
+    repository root (a module or package there shadows an installed one) are left out."""
     parts = p.split("/")
     return (p in _G5_RULE_FILES or any(p == d or p.startswith(d + "/") for d in _G5_RULE_DIRS)
             or re.fullmatch(r"requirements[^/]*\.txt", p) is not None or p.endswith(_G5_EXEC_SUFFIXES)
             or any(part in _G5_ANY_DEPTH for part in parts)
-            or (p.startswith("src/") and not p.startswith("src/moneylab/")))
+            or (p.startswith("src/") and not p.startswith("src/moneylab/"))
+            or (anchored and ((len(parts) == 1 and p.endswith(".py"))
+                              or (len(parts) == 2 and parts[1] == "__init__.py"))))
 
 
-def _destination(token: str) -> str | None:
-    """DENY for git internals, ASK for a G5 rule path, else None. The token is a written path as the
-    command spells it; it may be absolute or in another worktree, so every trailing part is tried."""
+def _destination(token: str, base: str | None = None) -> tuple[str, str] | None:
+    """(DENY, rule) for a protected path or git internals, (ASK, "rule-file") for a G5 rule path,
+    else None. The token is a written path as the command spells it. `.` and `..` components are
+    resolved first. It may be absolute or in another worktree, so every trailing part is tried;
+    root-only rules apply when base (the repository path of the directory the command runs in,
+    "" for the root, None if outside or unknown) places it."""
     t = token.strip("'\"").replace("\\", "/").lower()
     candidates = {t, t.split("=")[-1]}
     if ":" in t and not re.match(r"[a-z]:/", t):
         candidates.add(t.split(":")[-1])  # rev:path, key:path
     found = None
     for cand in candidates:
-        parts = [x for x in cand.split("/") if x not in ("", ".")]
+        parts: list[str] = []
+        for x in cand.split("/"):
+            if x in ("", "."):
+                continue
+            if x == ".." and parts and parts[-1] != "..":
+                parts.pop()
+                continue
+            parts.append(x)
+        joined = "/".join(parts)
+        if re.search(PROTECTED, ("/" if cand.startswith("/") else "") + joined):
+            return DENY, "protected-path"
         if ".git" in parts:
-            return DENY
-        if any(g5_rule_path("/".join(parts[i:])) for i in range(len(parts))):
-            found = ASK
+            return DENY, "raw-or-git"
+        relative = not re.match(r"([a-z]:)?/", cand) and ".." not in parts
+        if relative and base is not None and g5_rule_path((base + "/" + joined).strip("/")):
+            found = (ASK, "rule-file")
+        if any(g5_rule_path("/".join(parts[i:]), anchored=False) for i in range(len(parts))):
+            found = (ASK, "rule-file")
     return found
+
+
+def _command_base(c: str, root: Path, cwd: str | None) -> str | None:
+    """The repository path of the directory a command's relative paths start from: the last
+    `cd <dir>` in the line, else the hook's cwd, else the root. None when it is outside root."""
+    cds = re.findall(r"(?:^|[;&|]\s*)cd\s+([^\s;&|]+)", c)
+    where = cds[-1] if cds else (cwd or str(root))
+    w = where.replace("\\", "/").lower().rstrip("/") + "/"
+    r = str(root).replace("\\", "/").lower().rstrip("/") + "/"
+    if not re.match(r"([a-z]:)?/", w):
+        return w.strip("/") if not cds or not cwd else None  # a relative cd: unknown unless from root
+    return w[len(r):].strip("/") if w.startswith(r) else None
 
 
 def _write_destinations(c: str) -> tuple[list[str], list[str]]:
@@ -1263,7 +1328,7 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
     for rule, pattern in DENY_RULES:
         if re.search(pattern, c_code if rule == "git" else c):
             return Decision(DENY, rule, f"blocked by guard rule '{rule}'")
-    git_args = _git_argument_check(cmd)
+    git_args = _git_argument_check(cmd, root, cwd)
     if git_args is not None and git_args[0] == DENY:
         return Decision(DENY, "git", f"blocked by guard rule 'git' ({git_args[1]})")
     if split is not None:
@@ -1282,17 +1347,20 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\s*\S*" + PROTECTED, c) \
+        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\|?\s*\S*" + PROTECTED, c) \
                 or re.search(PYTEST_OUTPUT + PROTECTED, c) or re.search(PYTEST_INI + r"\S*?" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
     sure, maybe = _write_destinations(c)
-    sure_d = [_destination(w) for w in sure]
-    if DENY in sure_d:
-        return Decision(DENY, "raw-or-git", "command would write git internals")
+    base = _command_base(c, root, cwd)
+    sure_d = [d for w in sure if (d := _destination(w, base)) is not None]
+    maybe_d = [d for w in maybe if (d := _destination(w, base)) is not None]
+    for action, rule in sure_d + maybe_d:
+        if action == DENY:
+            return Decision(DENY, rule, "command would write a protected path or git internals")
     # asked after the older ask rules, so that a command they already ask about keeps its rule name
     late_ask = None
-    if ASK in sure_d or any(_destination(w) for w in maybe):
-        late_ask = Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES) or git internals")
+    if sure_d or maybe_d:
+        late_ask = Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES)")
     elif re.search(PYTEST_CONFIG, c):
         late_ask = Decision(ASK, "pytest-config", "pytest with another configuration or an ini override")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):

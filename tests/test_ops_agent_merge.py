@@ -72,6 +72,13 @@ def ls_tree(paths: set[str]) -> str:
     ("pytest.ini", policy.RULES), (".pytest.ini", policy.RULES), ("pytest.toml", policy.RULES),
     (".pytest.toml", policy.RULES), ("tox.ini", policy.RULES), ("setup.cfg", policy.RULES),
     ("docs/pytest.ini.md", policy.ORDINARY),
+    # PR #76 review 9: other CI tool configurations, and root modules or packages that shadow the
+    # installed tools CI starts with `python -m`
+    ("mypy.ini", policy.RULES), (".mypy.ini", policy.RULES), ("ruff.toml", policy.RULES),
+    (".ruff.toml", policy.RULES), (".coveragerc", policy.RULES), ("coverage.py", policy.RULES),
+    ("pytest.py", policy.RULES), ("conftest.py", policy.RULES), ("coverage/__init__.py", policy.RULES),
+    ("tests/conftest.py", policy.ORDINARY), ("scripts/run.py", policy.ORDINARY),
+    ("docs/x/__init__.py", policy.ORDINARY),
 ])
 def test_classify(path, cls):
     assert policy.classify(path) == cls
