@@ -183,12 +183,22 @@ def test_daily_runs_reproduce_the_final_ledger(strategy, scenario):
     final_st, _, final_recs = lf.run_path(strategy, scenario, full_d, full_h, CAL)
     st = lf.CellState.initial(strategy, scenario)
     day = CAL.d0
+    daily_recs = []
     while day <= CAL.final:
         now = day + DAY + timedelta(hours=1, minutes=5)
         d, h = visible(days, hours, now)
         r = lf.step(st, day, d, h, CAL, now=now)
+        daily_recs.append(r.records)
         st = lf.state_from_doc(json.loads(json.dumps(lf.state_to_doc(r.state))))  # through the end-state file
         day += DAY
+    # day by day: the same decisions, measurements and booked fills (bar, price, cost and kind) as the final
+    # ledger; only when a fill is recorded differs (SEARCHING, then a later resolution)
+    assert [r["decision"] for r in daily_recs] == [r["decision"] for r in final_recs]
+    assert [r["measure"] for r in daily_recs] == [r["measure"] for r in final_recs]
+
+    def fills(recs):
+        return sorted((b for r in recs for b in r["fills_booked"]), key=lambda b: (b["fill_time"], b["kind"]))
+    assert fills(daily_recs) == fills(final_recs)
     assert lf.state_to_doc(st) | {"logcum": 0, "peak": 0, "mdd": 0, "prev_equity": 0} == \
         lf.state_to_doc(final_st) | {"logcum": 0, "peak": 0, "mdd": 0, "prev_equity": 0}
     assert st.cash == final_st.cash and st.qty == final_st.qty
@@ -293,3 +303,74 @@ def test_end_state_round_trips():
     st.pending = lf.Pending(CAL.d0, "buy", CAL.d0 + DAY, CAL.d0 + DAY + HOUR, Decimal("123.4"), krw=Decimal(5),
                             entry=True, attempt_day=CAL.d0, deadline=CAL.d0 + 2 * DAY)
     assert lf.state_to_doc(lf.state_from_doc(lf.state_to_doc(st))) == lf.state_to_doc(st)
+
+
+# --- review 1 regressions --------------------------------------------------------------------------------------
+
+def test_b_cap_comparison_is_exact_at_two_thirds():
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec = 50
+        above = Decimal("0." + "6" * 49 + "7")  # > 2/3, but above * 3 rounds to exactly 2 at 50 digits
+        assert above * 3 == 2
+    below = Decimal("0." + "6" * 50)
+    assert lf.b_capped(above) and not lf.b_capped(below) and not lf.b_capped(Decimal(0))
+
+
+def test_a_run_never_books_a_bar_it_could_not_have_seen():
+    days, hours = YEAR
+    full_d, full_h = YEAR_SERIES  # every bar, deliberately not filtered to the run time
+    st = lf.CellState.initial("B2", "E1")
+    now = CAL.d0 + DAY + timedelta(hours=1, minutes=5)
+    r = lf.step(st, CAL.d0, full_d, full_h, CAL, now=now)
+    assert r.records["decision"]["new"] == lf.ORDER
+    assert r.records["fill"]["status"] == lf.SEARCHING and not r.records["fills_booked"]  # 02:00 bar not seen
+    r2 = lf.step(r.state, CAL.d0 + DAY, full_d, full_h, CAL, now=now + DAY)
+    assert r2.records["resolutions"][0]["status"] == lf.FILLED
+
+
+def test_carried_order_resolved_later_keeps_its_carried_kind():
+    closes = [100] * 230 + [200] * 400
+    days, hours = bars(closes)
+    cal = lf.Calendar(START + 240 * DAY)
+    st = lf.CellState.initial("B2", "E1")
+    st.pending = lf.Pending(cal.d0 - DAY, "buy", cal.d0 + CONFIRM, cal.d0 + timedelta(hours=1), Decimal(100),
+                            krw=Decimal(1_000_000), entry=True)
+    st.last_day = cal.d0 - DAY
+    st.entry_phase = True
+    now = cal.d0 + DAY + timedelta(hours=1, minutes=5)
+    cal2 = lf.Calendar(cal.d0 - DAY)
+    r = lf.step(st, cal.d0, *visible(days, hours, now), cal2, now=now)
+    assert r.records["fill"]["status"] == lf.SEARCHING
+    r2 = lf.step(r.state, cal.d0 + DAY, *visible(days, hours, now + DAY), cal2, now=now + DAY)
+    assert r2.records["resolutions"][0]["fill"]["kind"] == "next_reference_primary"
+
+
+def test_flat_exit_states_quantity_zero_and_reason():
+    full_d, full_h = YEAR_SERIES
+    _, _, recs = lf.run_path("B3", "E0", full_d, full_h, CAL)
+    dec = recs[-1]["decision"]
+    assert dec["result"] == lf.EXIT_PLAN and dec["exit_quantity"] == "0" and dec["reason"] == "no_holding"
+    assert recs[-1]["status"]["change"]["reason"] == "final_record_date"
+
+
+def test_measurement_without_any_price_is_null_not_zero():
+    closes = [100] * 230 + [200] * 400
+    days, hours = bars(closes)
+    cal = lf.Calendar(START + 240 * DAY)
+    late = [b for b in hours if b.start_utc >= cal.d0 + DAY + timedelta(hours=1)]  # nothing ends by M_0
+    st = lf.CellState.initial("B2", "E0")
+    st.qty = Decimal("0.5")
+    r = lf.step(st, cal.d0, *series(days, late), cal, now=None)
+    m = r.records["measure"]
+    assert m["mark_price"] is None and m["equity"] is None and m["weight"] is None and m["reason"] == "no_price"
+    assert r.state.prev_equity is None and r.state.logcum == 0.0
+
+
+def test_peak_time_is_kept_and_round_trips():
+    full_d, full_h = YEAR_SERIES
+    st, _, recs = lf.run_path("B2", "E0", full_d, full_h, CAL)
+    eq = [float(r["measure"]["equity"]) for r in recs]
+    best = max(range(len(eq)), key=lambda i: (eq[i], -i))
+    assert st.peak_time == datetime.fromisoformat(recs[best]["measure"]["time"].replace("Z", "+00:00"))
+    assert lf.state_from_doc(json.loads(json.dumps(lf.state_to_doc(st)))).peak_time == st.peak_time

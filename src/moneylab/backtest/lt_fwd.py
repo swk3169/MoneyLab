@@ -27,9 +27,15 @@ from typing import Any
 from moneylab.backtest.costs import PRECISION, CostModel
 from moneylab.backtest.data import CONFIRM_DELAY, AsOfView, BarSeries
 from moneylab.backtest.execution import SCENARIOS, FillSpec, find_fill, prereg_costs
-from moneylab.backtest.ledger import Ledger
+from moneylab.backtest.ledger import DailyRow, Ledger
 from moneylab.backtest.order_rules import OrderRules, plan_buy, plan_sell
-from moneylab.backtest.vt_m60 import fill_rules, order_rules, realized_vol, rebalance_side, target_for
+from moneylab.backtest.vt_m60 import (
+    fill_rules,
+    order_rules,
+    realized_vol,
+    rebalance_side,
+    target_for,
+)
 from moneylab.domain.bars import utc_iso
 
 STUDY_ID = "LT-FWD-01"
@@ -56,6 +62,8 @@ DAY = timedelta(days=1)
 
 STRATEGIES = ("A", "B", "B2", "B3", "VT")  # A = TF-SMA200-M, B = FV-VC60, daily baselines B2, B3, VT-M60 reference
 CANDIDATES = ("A", "B")
+# daily closes a decision can read (the decision record's input bar range): A SMA200, B 61 closes, VT-M60 M60
+INPUT_BARS = {"A": A_SMA_DAYS, "B": B_RETURNS + 1, "VT": 61, "B2": 1, "B3": 1}
 
 # decision record
 TARGET, NOT_DECISION_DAY, INPUT_MISSING, EXIT_PLAN = "TARGET", "NOT_DECISION_DAY", "INPUT_MISSING", "EXIT_PLAN"
@@ -80,10 +88,18 @@ DECISIONS = (
     "D3 the daily cells are E0, E1, E2 at 25 bp and 10,000,000 KRW; E1 and E2 records are written but are not G1 "
     "items; sensitivity cells are computed only in the final ledger",
     "D4 month end = the last UTC daily bar of a calendar month (D + 1 day is in another month)",
-    "D5 B's capped day: sigma * 3 > 2 in Decimal (exact comparison with 2/3); sigma = 0 is not capped",
+    "D5 B's capped day: 3 * p > 2 * q for the exact ratio p / q of the Decimal sigma (no rounded product); "
+    "sigma = 0 is not capped",
     "D6 the risk watch runs on the E0 cell of A and B; the scheduled confirmation check is the first Monday "
     "00:00 UTC later than the exceeding measurement time, or the final check if that Monday is not before "
     "J0 + 365 days",
+    "D9 a run uses only bars confirmed (end + 120 s) by its run time; a fill search whose window is not yet "
+    "visible stays SEARCHING, and a search ends only once its deadline + 120 s has passed",
+    "D10 a measurement with no price at all (no hourly bar ended by M_k and no earlier measured price) records "
+    "price, equity and weight as null and skips the risk watch (VT-M60 writes no daily row then); the first "
+    "fallback may be an hourly close ended before J0 (prereg M66: the valuation is the last price known)",
+    "D11 trial (DRY_RUN) records keep the decisions, orders and mock fills but no equity, weight, return or risk "
+    "watch (no performance is computed)",
 )
 
 
@@ -175,8 +191,14 @@ class CellState:
     risk: str = RISK_NONE
     risk_exceed_time: datetime | None = None
     risk_check: str | None = None
+    deferred: str | None = None  # NOT_EVALUABLE reason held while RISK_STOP_PENDING (stop rule 1)
+    not_evaluable: dict[str, Any] | None = None  # reason and record date once NOT_EVALUABLE is fixed
+    g1_missing: list[str] = field(default_factory=list)  # G1 missing record dates of this candidate (E0 cell)
+    g1_consecutive: int = 0
+    g1_longest: int = 0
     logcum: float = 0.0  # running sum of daily log returns of the measured equity
     peak: float = 0.0
+    peak_time: datetime | None = None  # measurement time of the peak (None: the initial capital)
     prev_equity: float | None = None  # None until M_0 (the initial cash is the level before M_0)
     mdd: float = 0.0
     last_day: datetime | None = None  # signal day of the last step
@@ -235,6 +257,12 @@ def decide_a(view: AsOfView, day: datetime, cal: Calendar, w: Decimal | None, in
     return Decision(TARGET, target, side, rule, sig)
 
 
+def b_capped(sigma: Decimal) -> bool:
+    """sigma > 2/3 exactly (D5): 3 p > 2 q for sigma = p / q; a rounded sigma * 3 could equal 2."""
+    num, den = sigma.as_integer_ratio()
+    return 3 * num > 2 * den
+
+
 def decide_b(view: AsOfView, day: datetime, cal: Calendar, w: Decimal | None, in_cash: bool,
              st: CellState) -> Decision:
     """FV-VC60: target min(30 %, 20 % / sigma60); daily cash entry and daily sell, month-end adjustment."""
@@ -242,7 +270,7 @@ def decide_b(view: AsOfView, day: datetime, cal: Calendar, w: Decimal | None, in
     if closes is None:
         return Decision(INPUT_MISSING, reason="61_contiguous_closes_missing")
     sigma = realized_vol(closes)
-    capped = sigma * 3 > 2
+    capped = b_capped(sigma)
     target = B_TARGET_VOL / sigma if capped else B_BASE
     sig = {"sigma": str(sigma), "capped": capped}
     if w is None:
@@ -319,17 +347,22 @@ def _ref(p: Pending) -> dict[str, Any]:
 
 def step(st: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, cal: Calendar, *,
          now: datetime | None, ledger: Ledger | None = None, decider: Callable[..., Decision] | None = None,
-         costs: CostModel | None = None, rules: OrderRules | None = None) -> StepResult:
-    """Signal day `day` of one cell. `now` is the run time (None: the final ledger, every search ends at once).
-    Returns a new state and the records of this step; `st` is not changed."""
+         costs: CostModel | None = None, rules: OrderRules | None = None, trial: bool = False,
+         force_missing: str | None = None) -> StepResult:
+    """Signal day `day` of one cell. `now` is the run time (None: the final ledger, every search ends at once);
+    with a run time no bar is used that was not confirmed (end + 120 s) by then. trial: DRY_RUN, no performance
+    (no equity, weight or risk watch). force_missing: the daily-ledger first-decision check failed, so a candidate
+    records INPUT_MISSING with this reason. Returns a new state and the records; `st` is not changed."""
     with localcontext() as ctx:
         ctx.prec = PRECISION
         return _step(st, day, daily, hourly, cal, now, ledger if ledger is not None else Ledger(CAPITAL),
-                     decider or DECIDERS[st.strategy], costs or costs_for(st.scenario), rules or order_rules())
+                     decider or DECIDERS[st.strategy], costs or costs_for(st.scenario), rules or order_rules(),
+                     trial, force_missing)
 
 
 def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, cal: Calendar, now: datetime | None,
-          ledger: Ledger, decider: Callable[..., Decision], costs: CostModel, rules: OrderRules) -> StepResult:
+          ledger: Ledger, decider: Callable[..., Decision], costs: CostModel, rules: OrderRules,
+          trial: bool = False, force_missing: str | None = None) -> StepResult:
     day = _midnight(day, "day")
     if not cal.d0 <= day <= cal.final:
         raise LtFwdError(f"{utc_iso(day)} is outside D_0 .. J0 + 363")
@@ -343,8 +376,18 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
     decided_at = day + DAY + CONFIRM_DELAY
     next_decision = decided_at + DAY
     val_time = MEASURE.ref_time(day)
-    if now is not None and now < decided_at:
-        raise LtFwdError(f"run time {utc_iso(now)} is before the decision time {utc_iso(decided_at)}")
+    if now is not None and now < val_time + CONFIRM_DELAY:
+        raise LtFwdError(f"run time {utc_iso(now)} is before the measurement bar is confirmed "
+                         f"({utc_iso(val_time + CONFIRM_DELAY)})")
+
+    def seen_by(t: datetime) -> datetime:
+        """A fill search window ends at t, or earlier at what the run can have seen (end + 120 s <= now, D9);
+        find_fill never returns a bar ending after it."""
+        return t if now is None else min(t, now - CONFIRM_DELAY)
+
+    def search_over(deadline: datetime) -> bool:
+        return now is None or now - CONFIRM_DELAY >= deadline
+    progress0, risk0 = st0.progress, st0.risk
     rec: dict[str, Any] = {"signal_day": utc_iso(day), "record_date": utc_iso(day + DAY),
                            "decision_time": utc_iso(decided_at), "k": cal.k(day), "resolutions": []}
     fills: list[tuple[Pending, Any, datetime, datetime, str, bool]] = []
@@ -375,21 +418,29 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
     if st.pending is not None and st.pending.attempt_day is not None:
         p = st.pending
         assert p.deadline is not None and p.attempt_day is not None
-        found = find_fill(spec, daily, hourly, p.attempt_day, p.side, p.deadline, FILL_SUBSTITUTION)
+        found = find_fill(spec, daily, hourly, p.attempt_day, p.side, seen_by(p.deadline), FILL_SUBSTITUTION)
         res: dict[str, Any] = {"order": _ref(p), "attempt_day": utc_iso(p.attempt_day),
                                "deadline": utc_iso(p.deadline)}
         if found is None:
-            res["status"] = SEARCH_ENDED
-            p.attempt_day, p.deadline = None, None
+            if search_over(p.deadline):
+                res["status"] = SEARCH_ENDED
+                p.attempt_day, p.deadline = None, None
+            else:
+                res["status"] = SEARCHING
         else:
             leg, refused = leg_for(p, found.price)
             if leg is None:
                 res |= {"status": FILL_REFUSED, "reason": refused}
             else:
-                book(p, leg, found.fill_time, found.bar_start, found.kind, False)
+                carried = p.day != p.attempt_day  # same classification as an immediate fill (VT-M60)
+                book(p, leg, found.fill_time, found.bar_start,
+                     ("next_reference_" + found.kind) if carried else found.kind, False)
                 res |= {"status": FILLED if found.kind == "primary" else SUBSTITUTED, "fill": booked[-1]}
             st.pending = None
         rec["resolutions"].append(res)
+    if st.pending is not None and st.pending.attempt_day is not None:
+        raise LtFwdError(f"the search of the {utc_iso(st.pending.day)} order is still open at "
+                         f"{utc_iso(day)}: the run is before its deadline")
 
     # 1. decision price C_D (confirmed before the decision time), else the last measured price
     d_bar = daily.at_start(day)
@@ -414,7 +465,14 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         fill_rec = decision_rec.pop("_fill_rec")
     else:
         view = AsOfView(daily, decided_at, horizon=next_decision, confirm_delay=CONFIRM_DELAY)
-        dec = decider(view, day, cal, w_cur, in_cash, st)
+        window = view.last(INPUT_BARS.get(st.strategy, 1))
+        decision_rec["input_bars"] = {"interval": "day", "count": len(window),
+                                      "first_start": utc_iso(window[0].start_utc) if window else None,
+                                      "last_start": utc_iso(window[-1].start_utc) if window else None}
+        if force_missing is not None and st.strategy in CANDIDATES:
+            dec = Decision(INPUT_MISSING, reason=force_missing)  # the daily-ledger first-decision check failed
+        else:
+            dec = decider(view, day, cal, w_cur, in_cash, st)
         existing, new = NONE, NO_ORDER
         side = dec.side if dec.result == TARGET and p_dec is not None else None
         decision_rec |= {"result": dec.result, "signal": dec.signal, "target": None if dec.target is None else str(
@@ -460,7 +518,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         else:
             p = st.pending
             carried = p.day != day
-            found = find_fill(spec, daily, hourly, day, p.side, next_decision, FILL_SUBSTITUTION)
+            found = find_fill(spec, daily, hourly, day, p.side, seen_by(next_decision), FILL_SUBSTITUTION)
             if found is not None and found.kind == "primary":
                 leg, refused = leg_for(p, found.price)
                 if leg is None:
@@ -484,7 +542,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
                         res |= {"status": SUBSTITUTED, "_pending_fill": True}
                         rec["resolutions"].append(res)
                     st.pending = None
-                elif now is None or now >= next_decision:
+                elif search_over(next_decision):
                     rec["resolutions"].append({"order": _ref(p), "attempt_day": utc_iso(day),
                                                "deadline": utc_iso(next_decision), "status": SEARCH_ENDED})
                 else:
@@ -498,6 +556,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         mark_end: datetime | None = val_bar.end_utc
     else:
         price, source, mark_end = st.last_price, FALLBACK, st.last_price_end
+    equity_before = st.cash + st.qty * price if price is not None else st.cash
     for f in sorted(fills, key=lambda x: x[2]):
         if f[2] <= val_time:
             book(*f)
@@ -507,12 +566,16 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
                                    "cash": str(st.cash), "quantity": str(st.qty)}
     if price is not None:
         equity = st.cash + st.qty * price
-        measure_rec |= {"equity": str(equity), "weight": str(st.qty * price / equity) if equity > 0 else "0"}
         st.last_price, st.last_price_end = price, mark_end
-        _watch(st, equity, val_time, cal)
-    else:
-        measure_rec |= {"equity": str(st.cash), "weight": "0"}
-        _watch(st, st.cash, val_time, cal)
+        ledger.add_daily(DailyRow(val_time, price, "fill_bar" if source == BAR else "last_close",
+                                  1 if st.qty > 0 else 0, st.cash, st.qty, equity_before, equity))
+        if trial:  # D11: no performance in the DRY_RUN trial
+            measure_rec |= {"equity": None, "weight": None, "performance": "NOT_COMPUTED_DRY_RUN"}
+        else:
+            measure_rec |= {"equity": str(equity), "weight": str(st.qty * price / equity) if equity > 0 else "0"}
+            _watch(st, equity, val_time, cal)
+    else:  # D10: nothing to value with; never valued at zero
+        measure_rec |= {"equity": None, "weight": None, "reason": "no_price"}
     for f in sorted(fills, key=lambda x: x[2]):
         if f[2] > val_time:
             book(*f)
@@ -523,11 +586,19 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         FILLED, VIRTUAL_EXIT)]
     if for_fill:
         fill_rec["fill"] = for_fill[0]
-    if day == cal.final:
+    if day == cal.final and st.progress == ACTIVE:  # a fixed NOT_EVALUABLE or STOPPED_RISK stays
         st.progress = TERMINAL
     st.last_day = day
+    status = status_record(st)
+    if (st.progress, st.risk) != (progress0, risk0):
+        if st.risk != risk0:
+            reason, basis = "e0_daily_mdd_above_30pct", st.risk_exceed_time
+        else:
+            reason, basis = "final_record_date", val_time
+        status["change"] = {"from": {"progress": progress0, "risk": risk0}, "reason": reason,
+                            "measure_time": _dt(basis)}
     rec |= {"decision": decision_rec, "e0_fill" if st.scenario == "E0" else "fill": fill_rec,
-            "measure": measure_rec, "status": status_record(st), "fills_booked": booked}
+            "measure": measure_rec, "status": status, "fills_booked": booked}
     return StepResult(st, rec)
 
 
@@ -536,7 +607,8 @@ def _watch(st: CellState, equity: Decimal, val_time: datetime, cal: Calendar) ->
     level = float(equity)
     prev = st.prev_equity if st.prev_equity is not None else float(CAPITAL)
     st.logcum += math.log(level / prev)
-    st.peak = max(st.peak, st.logcum)
+    if st.logcum > st.peak:
+        st.peak, st.peak_time = st.logcum, val_time
     st.mdd = max(st.mdd, 1 - math.exp(-(st.peak - st.logcum)))
     st.prev_equity = level
     if (st.strategy in CANDIDATES and st.scenario == SCENARIO_JUDGED and st.progress == ACTIVE
@@ -554,7 +626,9 @@ def _exit_step(st: CellState, day: datetime, p_dec: Decimal | None, decided_at: 
         out |= {"existing": CANCELLED, "cancelled": _ref(st.pending) | {"reason": "virtual_exit"}}
         st.pending = None
     splan = None
-    if st.qty > 0:
+    if st.qty == 0:
+        out |= {"exit_quantity": "0", "reason": "no_holding"}
+    else:
         if p_dec is None:
             out["refused"] = "no_decision_price"
         else:
@@ -594,7 +668,9 @@ def status_record(st: CellState) -> dict[str, Any]:
     out: dict[str, Any] = {"progress": st.progress, "risk": st.risk}
     if st.risk == RISK_STOP_PENDING:
         out |= {"exceed_time": None if st.risk_exceed_time is None else utc_iso(st.risk_exceed_time),
-                "scheduled_check": st.risk_check, "deferred_not_evaluable": None}
+                "scheduled_check": st.risk_check, "deferred_not_evaluable": st.deferred}
+    if st.progress == NOT_EVALUABLE and st.not_evaluable is not None:
+        out["not_evaluable"] = st.not_evaluable
     if st.terminal is not None:
         out["terminal"] = st.terminal
     return out
@@ -626,8 +702,11 @@ def state_to_doc(st: CellState) -> dict[str, Any]:
             "attempt_day": _dt(p.attempt_day), "deadline": _dt(p.deadline)},
         "entry_phase": st.entry_phase, "progress": st.progress, "risk": st.risk,
         "risk_exceed_time": _dt(st.risk_exceed_time), "risk_check": st.risk_check,
-        "logcum": st.logcum, "peak": st.peak, "prev_equity": st.prev_equity, "mdd": st.mdd,
-        "last_day": _dt(st.last_day), "terminal": st.terminal, "version": st.version}
+        "deferred_not_evaluable": st.deferred, "not_evaluable": st.not_evaluable,
+        "g1": {"missing_dates": list(st.g1_missing), "missing_total": len(st.g1_missing),
+               "current_consecutive": st.g1_consecutive, "longest_consecutive": st.g1_longest},
+        "logcum": st.logcum, "peak": st.peak, "peak_time": _dt(st.peak_time), "prev_equity": st.prev_equity,
+        "mdd": st.mdd, "last_day": _dt(st.last_day), "terminal": st.terminal, "version": st.version}
 
 
 def state_from_doc(d: dict[str, Any]) -> CellState:
@@ -636,12 +715,17 @@ def state_from_doc(d: dict[str, Any]) -> CellState:
         _pdt(p["day"]), p["side"], _pdt(p["signal_time"]), _pdt(p["order_time"]),  # type: ignore[arg-type]
         Decimal(p["decision_price"]), _dec(p["krw"]), _dec(p["quantity"]), bool(p["entry"]),
         _pdt(p["attempt_day"]), _pdt(p["deadline"]))
+    g1 = d["g1"]
     return CellState(
-        d["strategy"], d["scenario"], Decimal(d["cash"]), Decimal(d["quantity"]), _dec(d["last_price"]),
-        _pdt(d["last_price_end"]), pending, bool(d["entry_phase"]), d["progress"], d["risk"],
-        _pdt(d["risk_exceed_time"]), d["risk_check"], float(d["logcum"]), float(d["peak"]),
-        None if d["prev_equity"] is None else float(d["prev_equity"]), float(d["mdd"]), _pdt(d["last_day"]),
-        d["terminal"], int(d["version"]))
+        strategy=d["strategy"], scenario=d["scenario"], cash=Decimal(d["cash"]), qty=Decimal(d["quantity"]),
+        last_price=_dec(d["last_price"]), last_price_end=_pdt(d["last_price_end"]), pending=pending,
+        entry_phase=bool(d["entry_phase"]), progress=d["progress"], risk=d["risk"],
+        risk_exceed_time=_pdt(d["risk_exceed_time"]), risk_check=d["risk_check"],
+        deferred=d["deferred_not_evaluable"], not_evaluable=d["not_evaluable"],
+        g1_missing=list(g1["missing_dates"]), g1_consecutive=int(g1["current_consecutive"]),
+        g1_longest=int(g1["longest_consecutive"]), logcum=float(d["logcum"]), peak=float(d["peak"]),
+        peak_time=_pdt(d["peak_time"]), prev_equity=None if d["prev_equity"] is None else float(d["prev_equity"]),
+        mdd=float(d["mdd"]), last_day=_pdt(d["last_day"]), terminal=d["terminal"], version=int(d["version"]))
 
 
 # --- whole-path runs (final ledger, development sample) -------------------------------------------------------

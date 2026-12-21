@@ -155,7 +155,7 @@ class FixtureBookSession(requests.Session):
 # --- start record ---------------------------------------------------------------------------------------------
 
 def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
-    """start.json (create-new): the mode and R. trial: R is the first trial date and the records are DRY_RUN."""
+    """start.json (create-new): the mode and R; the first record date is R + 1. trial records are DRY_RUN."""
     if roots.mode not in MODES:
         raise RecorderError(f"mode must be one of {MODES}")
     cal = lf.Calendar(r_day)
@@ -198,9 +198,13 @@ def parse_orderbook(body: bytes) -> dict[str, Any]:
     return {"best_bid": str(bid), "best_ask": str(ask), "server_ms": int(ts)}
 
 
-def snapshot_valid(server_ms: int) -> bool:
+STOP_STATUSES = (401, 403, 451)  # CLAUDE.md: never retried; the step stops at once
+
+
+def snapshot_valid(server_ms: int, date: datetime) -> bool:
+    """Server time in [date 00:59:00.000, date 00:59:59.999] UTC."""
     t = datetime.fromtimestamp(server_ms / 1000, UTC)
-    return (t.hour, t.minute) == SNAPSHOT_MINUTE
+    return t.date() == date.date() and (t.hour, t.minute) == SNAPSHOT_MINUTE
 
 
 def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime]) -> tuple[Path, dict[str, Any]]:
@@ -222,7 +226,7 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
     if resp.status_code == 200:
         try:
             meta["parsed"] = parse_orderbook(body)
-            meta["valid"] = snapshot_valid(meta["parsed"]["server_ms"])
+            meta["valid"] = snapshot_valid(meta["parsed"]["server_ms"], sent)
         except (RecorderError, ValueError, UnicodeDecodeError) as exc:
             meta["parse_error"] = f"{type(exc).__name__}: {exc}"
     meta_path = _create(day_dir / f"{stamp}.json", _json_bytes(meta))
@@ -244,6 +248,9 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
         if _now_utc(utcnow()) >= base + timedelta(minutes=1):
             break
         out.append(take_snapshot(client, roots, utcnow=utcnow)[1])
+        if out[-1]["status_code"] in STOP_STATUSES:
+            raise RecorderError(f"HTTP {out[-1]['status_code']} from {ORDERBOOK_PATH}: stopped, not retried "
+                                "(the response is kept; the cause is not assumed)")
         if out[-1]["valid"]:
             break
     return out
@@ -262,19 +269,52 @@ def collect_plan(now: datetime, *, lookback: bool) -> list[dict[str, Any]]:
             {"interval": "hour", "start": hour_end - timedelta(hours=hours), "end": hour_end}]
 
 
-def check_collect_time(now: datetime) -> None:
+def check_collect_time(now: datetime, *, lookback: bool = True) -> None:
+    """Blocked windows (00:00-00:05 UTC, the first 3 minutes of an hour) for every request; a daily (not
+    lookback) collection also waits for 01:05 UTC, after the E0 bar and M_k are confirmed."""
     now = _now_utc(now)
     if in_forbidden_window(now):
         raise RecorderError(f"{utc_iso(now)} is in a blocked window (00:00-00:05 UTC or the first 3 minutes of "
                             "an hour)")
+    if not lookback and now < now.replace(hour=0, minute=0, second=0, microsecond=0) + RECORD_NOT_BEFORE:
+        raise RecorderError(f"a daily collection runs after 01:05 UTC, not {utc_iso(now)}")
+
+
+def pages_needed(plan: dict[str, Any], page_count: int = 200) -> int:
+    """Pages a pull may need: one per page_count buckets, plus one (a page can end exactly at the start)."""
+    step = lf.DAY if plan["interval"] == "day" else timedelta(hours=1)
+    return -(-((plan["end"] - plan["start"]) // step) // page_count) + 1
+
+
+class WindowGuardSession(requests.Session):
+    """Checks the blocked windows before every request (pages and retries included)."""
+
+    def __init__(self, utcnow: Callable[[], datetime]):
+        super().__init__()
+        self.utcnow = utcnow
+
+    def request(self, method, url, *args, **kwargs):  # type: ignore[no-untyped-def,override]
+        check_collect_time(self.utcnow())
+        return super().request(method, url, *args, **kwargs)
+
+
+def guarded_candle_client(timeout: float, user_agent: str,
+                          utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> UpbitCandleClient:
+    """The live candle client: public GET only, the blocked windows checked before each request."""
+    return UpbitCandleClient(HttpClient(REST_BASE_URL, timeout=timeout, retries=0, user_agent=user_agent,
+                                        session=WindowGuardSession(utcnow)))
 
 
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
             utcnow: Callable[[], datetime]) -> list[dict[str, Any]]:
-    check_collect_time(now)
+    check_collect_time(now, lookback=lookback)
+    plans = collect_plan(now, lookback=lookback)
+    short = [f"{p['interval']} needs {pages_needed(p)}" for p in plans if pages_needed(p) > max_pages]
+    if short:
+        raise RecorderError(f"--max-pages {max_pages} is too small ({', '.join(short)} pages); nothing requested")
     provenance = "fixture" if roots.mode == "fixture" else "real"
     out = []
-    for p in collect_plan(now, lookback=lookback):
+    for p in plans:
         pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
                                     provenance=provenance, origin=f"{lf.STUDY_ID} collect", max_pages=max_pages,
                                     utcnow=utcnow)
@@ -312,28 +352,47 @@ class Inputs:
     daily: BarSeries
     hourly: BarSeries
     pulls: list[dict[str, Any]]  # name, interval, pull_json_sha256, candles
-    conflicts: list[str]  # buckets with different values in two pulls: left out of the inputs (decision D7)
+    conflicts: list[str]  # "<interval> <start>": different values in two pulls, left out (decision D7)
+    excluded: list[dict[str, Any]]  # pull directories not used, with the reason (kept on disk as evidence)
+
+
+def _bar_valid(b: Bar) -> bool:
+    return 0 < b.low <= min(b.open, b.close) and max(b.open, b.close) <= b.high
 
 
 def load_inputs(roots: Roots, *, before: datetime) -> Inputs:
-    """Every pull under the study's candle root created before `before`, merged by bucket. Identical
-    duplicates collapse; a bucket whose pulls disagree is left out and listed."""
+    """Every complete pull under the study's candle root that finished before `before` and matches the mode's
+    provenance, merged by bucket. Identical duplicates collapse; a bucket whose pulls disagree, or an invalid
+    bar, is left out and listed. A failed or unfinished pull is listed as excluded and not used (D7)."""
     by: dict[str, dict[datetime, Bar | None]] = {"day": {}, "hour": {}}
-    pulls = []
+    pulls: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
     conflicts = []
+    want = "fixture" if roots.mode == "fixture" else "real"
     for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
         if not _PULL_DIR.match(d.name) or not (d / PULL_FILE).exists():
             continue
-        created = _pull_created(d.name)
-        if created >= before:
+        try:
+            head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            excluded.append({"dir": d.name, "reason": f"unreadable pull.json: {exc}"})
             continue
+        finished = head.get("finished_utc")
+        if head.get("status") != "complete" or not finished:
+            excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
+            continue
+        if datetime.fromisoformat(str(finished).replace("Z", "+00:00")) >= before:
+            continue  # finished after this run started: not an input of this run
+        if (head.get("provenance"), head.get("market"), head.get("interval")) != (want, lf.MARKET,
+                                                                                 d.name.split("_")[0]):
+            raise RecorderError(f"{d.name}: provenance {head.get('provenance')!r}, market or interval does not "
+                                f"match the {roots.mode} candle root")
         doc, bars, sha = read_pull(d)
         pulls.append({"dir": d.name, "interval": doc["interval"], "pull_json_sha256": sha, "candles": len(bars)})
         for b in bars:
             have = by[doc["interval"]].get(b.start_utc, b)
-            if have is None or have != b:
-                if have is not None:
-                    conflicts.append(f"{doc['interval']} {utc_iso(b.start_utc)}")
+            if have is None or have != b or not _bar_valid(b):
+                conflicts.append(f"{doc['interval']} {utc_iso(b.start_utc)}")
                 by[doc["interval"]][b.start_utc] = None
             else:
                 by[doc["interval"]][b.start_utc] = b
@@ -344,32 +403,179 @@ def load_inputs(roots: Roots, *, before: datetime) -> Inputs:
         if not bars:
             raise RecorderError(f"no {iv} candles under {roots.candles}: run lt-fwd-collect first")
         series[iv] =BarSeries.build(bars, provenance_for(bars, kind, f"{lf.STUDY_ID} pulls"))
-    return Inputs(series["day"], series["hour"], pulls, sorted(set(conflicts)))
+    return Inputs(series["day"], series["hour"], pulls, sorted(set(conflicts)), excluded)
 
 
 # --- records --------------------------------------------------------------------------------------------------
 
-def _latest(dir_: Path, prefix: str) -> Path | None:
-    files = sorted(dir_.glob(f"{prefix}_*.json")) if dir_.exists() else []
-    return files[-1] if files else None
+def _manifests(roots: Roots) -> list[tuple[Path, dict[str, Any]]]:
+    base = roots.study / "hashes"
+    out = []
+    for f in sorted(base.rglob("daily_hashes_*.json")) if base.exists() else []:
+        try:
+            out.append((f, json.loads(f.read_text(encoding="utf-8"))))
+        except (OSError, ValueError) as exc:
+            raise RecorderError(f"cannot read {f}: {exc}") from exc
+    return out
+
+
+def _listed(roots: Roots) -> dict[str, str]:
+    """Every file path listed in the study's daily hash files, with its SHA-256."""
+    out: dict[str, str] = {}
+    for _, doc in _manifests(roots):
+        for item in doc.get("files", []):
+            out[item["path"]] = item["sha256"]
+    return out
 
 
 def last_end_state(roots: Roots) -> tuple[Path | None, dict[str, Any] | None]:
+    """The checkpoint: the latest end-state file that a daily hash file lists with the same SHA-256. An end
+    state whose run stopped before its hash file was written is not a checkpoint; its dates are computed
+    again (the files stay)."""
+    listed = _listed(roots)
     rec = roots.study / "records"
     dates = sorted(p.name for p in rec.iterdir() if p.is_dir()) if rec.exists() else []
     for name in reversed(dates):
-        f = _latest(rec / name, "end_state")
-        if f is not None:
-            return f, json.loads(f.read_text(encoding="utf-8"))
+        for f in sorted((rec / name).glob("end_state_*.json"), reverse=True):
+            if listed.get(_rel(f, roots)) == sha256_file(f):
+                return f, json.loads(f.read_text(encoding="utf-8"))
     return None, None
 
 
+# required fields of the four G1 items by status ("일별 기록 항목과 상태 값"); a missing, null or empty field,
+# or a status not in the table, makes the item empty
+_DECISION_RESULTS = {lf.TARGET, lf.NOT_DECISION_DAY, lf.INPUT_MISSING, lf.EXIT_PLAN}
+_FILL_STATUSES = {lf.FILLED, lf.SEARCHING, lf.NO_ORDER_DUE, lf.FILL_REFUSED, lf.VIRTUAL_EXIT}
+
+
+def _present(d: dict[str, Any], *keys: str) -> bool:
+    return all(d.get(k) not in (None, "", [], {}) for k in keys)
+
+
+def candidate_problems(cell: dict[str, Any]) -> list[str]:
+    """Why a candidate's E0 record is not complete (empty list: complete)."""
+    out = []
+    dec, fill, meas, st = (cell.get(k) for k in ("decision", "e0_fill", "measure", "status"))
+    if not isinstance(dec, dict) or dec.get("result") not in _DECISION_RESULTS \
+            or dec.get("existing") not in (lf.NONE, lf.KEPT, lf.CANCELLED) \
+            or dec.get("new") not in (lf.ORDER, lf.NO_ORDER, lf.REFUSED) \
+            or not _present(dec, "decision_day", "information_limit", "input_bars"):
+        out.append("decision")
+    else:
+        r = dec["result"]
+        if r == lf.TARGET and not (_present(dec, "signal", "target", "current_weight", "decision_price", "rule")):
+            out.append("decision TARGET fields")
+        if r == lf.INPUT_MISSING and not _present(dec, "reason"):
+            out.append("decision INPUT_MISSING reason")
+        if r == lf.EXIT_PLAN and not (_present(dec, "decision_price") and (
+                _present(dec, "exit_quantity") or _present(dec, "refused"))):
+            out.append("decision EXIT_PLAN fields")
+        if dec["existing"] == lf.KEPT and not _present(dec, "kept"):
+            out.append("decision KEPT reference")
+        if dec["existing"] == lf.CANCELLED and not (_present(dec, "cancelled")
+                                                    and _present(dec["cancelled"], "reason")):
+            out.append("decision CANCELLED reference")
+        if dec["new"] == lf.ORDER and not _present(dec, "order"):
+            out.append("decision ORDER")
+        if dec["new"] == lf.REFUSED and not _present(dec, "refused"):
+            out.append("decision REFUSED reason")
+    if not isinstance(fill, dict) or fill.get("status") not in _FILL_STATUSES:
+        out.append("e0_fill")
+    else:
+        s = fill["status"]
+        if s != lf.NO_ORDER_DUE and not _present(fill, "order"):
+            out.append("e0_fill order")
+        if s in (lf.FILLED, lf.VIRTUAL_EXIT) and not (_present(fill, "fill") and _present(
+                fill["fill"], "fill_bar_start", "exec_price", "fee")):
+            out.append("e0_fill fill")
+        if s == lf.SEARCHING and not _present(fill, "deadline"):
+            out.append("e0_fill deadline")
+        if s == lf.FILL_REFUSED and not _present(fill, "reason"):
+            out.append("e0_fill reason")
+    if not isinstance(meas, dict) or meas.get("status") not in (lf.BAR, lf.FALLBACK) or not _present(
+            meas, "equity", "cash", "quantity", "weight", "mark_price", "mark_bar_end"):
+        out.append("measure")
+    if not isinstance(st, dict) or st.get("progress") not in (lf.ACTIVE, lf.STOPPED_RISK, lf.NOT_EVALUABLE,
+                                                               lf.TERMINAL) \
+            or st.get("risk") not in (lf.RISK_NONE, lf.RISK_STOP_PENDING):
+        out.append("status")
+    else:
+        if st["risk"] == lf.RISK_STOP_PENDING and not _present(st, "exceed_time", "scheduled_check"):
+            out.append("status RISK_STOP_PENDING fields")
+        if "change" in st and not _present(st["change"], "reason", "measure_time"):
+            out.append("status change fields")
+    return out
+
+
+def g1_update(st: lf.CellState, date: datetime, recorded: bool) -> dict[str, Any] | None:
+    """G1 for one candidate and one record date (E0 cell state): count a missing date, then fix NOT_EVALUABLE
+    at the 3rd consecutive or the 8th missing date, or hold the reason while RISK_STOP_PENDING. Dates after
+    STOPPED_RISK or NOT_EVALUABLE are not counted. Returns the status change, if any."""
+    if st.progress in (lf.STOPPED_RISK, lf.NOT_EVALUABLE):
+        return None
+    if recorded:
+        st.g1_consecutive = 0
+        return None
+    st.g1_missing.append(date.strftime("%Y-%m-%d"))
+    st.g1_consecutive += 1
+    st.g1_longest = max(st.g1_longest, st.g1_consecutive)
+    reason = ("g1_missing_3_consecutive" if st.g1_consecutive >= 3 else
+              "g1_missing_over_7" if len(st.g1_missing) > 7 else None)
+    if reason is None or st.progress == lf.TERMINAL:
+        return None
+    if st.risk == lf.RISK_STOP_PENDING:
+        st.deferred = st.deferred or reason
+        return None
+    before = {"progress": st.progress, "risk": st.risk}
+    st.progress, st.not_evaluable = lf.NOT_EVALUABLE, {"reason": reason, "record_date": utc_iso(date)}
+    return {"from": before, "reason": reason, "measure_time": utc_iso(date + timedelta(hours=1))}
+
+
+def first_decision_check(inputs: Inputs, cal: lf.Calendar) -> dict[str, Any]:
+    """The daily ledger's check of R before the D_0 decision ("첫 판단 확인"): the R daily bar, Q6 (conflicting
+    or invalid buckets of that day) and Q7 (the 24 hourly bars aggregate to the daily OHLC exactly). Missing
+    hourly bars are not a failure: Q7 is then NOT_COMPARABLE with the missing count."""
+    r = cal.r_day
+    hours = [r + timedelta(hours=h) for h in range(24)]
+    d_bar = inputs.daily.at_start(r)
+    q6 = [c for c in inputs.conflicts if c == f"day {utc_iso(r)}" or c in {f"hour {utc_iso(h)}" for h in hours}]
+    h_bars = [inputs.hourly.at_start(h) for h in hours]
+    have = [b for b in h_bars if b is not None]
+    if d_bar is None or len(have) < 24:
+        q7 = "NOT_COMPARABLE"
+    else:
+        agg = (have[0].open, max(b.high for b in have), min(b.low for b in have), have[-1].close)
+        q7 = "MATCH" if agg == (d_bar.open, d_bar.high, d_bar.low, d_bar.close) else "MISMATCH"
+    failures = (["r_daily_bar_missing"] if d_bar is None else []) + (["q6"] if q6 else []) + (
+        ["q7_mismatch"] if q7 == "MISMATCH" else [])
+    return {"r_day": utc_iso(r), "daily_bar": d_bar is not None, "q6_buckets": q6, "q7": q7,
+            "hourly_missing": 24 - len(have), "passed": not failures, "failures": failures,
+            "input_hashes": inputs.pulls}
+
+
+def snapshot_record(roots: Roots, date: datetime) -> dict[str, Any]:
+    """The record date's order-book snapshot (G2): of the valid snapshots, the earliest server time
+    (ties: the first received); VALID or NONE."""
+    best: tuple[int, str, Path, dict[str, Any]] | None = None
+    day_dir = roots.orderbook / date.strftime("%Y-%m-%d")
+    for f in sorted(day_dir.glob("*.json")) if day_dir.exists() else []:
+        m = json.loads(f.read_text(encoding="utf-8"))
+        if m.get("valid") and m.get("parsed"):
+            key = (int(m["parsed"]["server_ms"]), m["received_utc"], f, m)
+            if best is None or key[:2] < best[:2]:
+                best = key
+    if best is None:
+        return {"status": "NONE"}
+    return {"status": "VALID", "file": _rel(best[2], roots), "sha256": sha256_file(best[2])} | best[3]["parsed"]
+
+
 def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool) -> list[Path]:
-    """Records of every record date from the one after the last end state through today (UTC). Earlier dates
-    are recovered first (RECOVERED with today's date); then the daily hash file of today."""
+    """Records of every record date from the one after the checkpoint through today (UTC). Earlier dates are
+    recovered first (RECOVERED with today's date; G1 missing dates); then the daily hash file of today, which
+    lists every file of the study not listed before."""
     now = _now_utc(now)
-    if roots.mode != "fixture" and not clean:
-        raise RecorderError("records are made only from committed code (a clean worktree)")
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("records are made only from committed code (a clean worktree, known commit)")
     start_doc, cal = load_start(roots)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     if now < today + RECORD_NOT_BEFORE:
@@ -377,7 +583,7 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool) -> lis
     prev_path, prev = last_end_state(roots)
     if prev is None:
         states = {f"{s}/{e}": lf.CellState.initial(s, e) for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY}
-        next_date = cal.d0 + lf.DAY
+        next_date = cal.j0
         prev_sha = None
     else:
         states = {k: lf.state_from_doc(v) for k, v in prev["cells"].items()}
@@ -386,89 +592,79 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool) -> lis
         prev_sha = sha256_file(prev_path)
     last_date = min(today, cal.final + lf.DAY)
     if next_date > last_date:
-        raise RecorderError(f"nothing to record: the last end state is for {utc_iso(next_date - lf.DAY)}")
+        raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
     inputs = load_inputs(roots, before=now)
+    trial = roots.mode == "trial"
     written: list[Path] = []
     date = next_date
     while date <= last_date:
         day = cal.day_of_record_date(date)
+        recovered = date < today
+        check = first_decision_check(inputs, cal) if day == cal.d0 else None
+        force = None if check is None or check["passed"] else "first_decision_check:" + "+".join(check["failures"])
         cells = {}
         new_states = {}
         for key, st in states.items():
-            r = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=now)
+            r = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=now, trial=trial, force_missing=force)
             new_states[key] = r.state
             cells[key] = r.records
+            if recovered:
+                cells[key]["status"]["recovered"] = {"marker": "RECOVERED", "recovery_run_date": utc_iso(today)}
+        g1 = {}
+        for c in lf.CANDIDATES:
+            key = f"{c}/{lf.SCENARIO_JUDGED}"
+            problems = ["recovered"] if recovered else candidate_problems(cells[key])
+            if not inputs.pulls:
+                problems.append("input hashes")
+            change = g1_update(new_states[key], date, not problems)
+            if change is not None:
+                cells[key]["status"] = lf.status_record(new_states[key]) | {"change": change}
+            g1[c] = {"recorded": not problems, "problems": problems}
         stamp = _stamp(now)
         date_dir = roots.study / "records" / date.strftime("%Y-%m-%d")
-        recovered = date < today
         run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"], "mode": roots.mode,
                    "record_date": utc_iso(date), "signal_day": utc_iso(day), "run_utc": utc_iso(now),
                    "recovered": recovered, "recovery_run_date": utc_iso(today) if recovered else None,
                    "code_commit": code_commit, "start_record_sha256": sha256_file(roots.study / "start.json"),
-                   "start_state_file": None if prev_path is None else prev_path.relative_to(roots.study).as_posix(),
-                   "start_state_sha256": prev_sha, "inputs": inputs.pulls, "input_conflicts": inputs.conflicts,
+                   "start_state_file": None if prev_path is None else _rel(prev_path, roots),
+                   "start_state_sha256": prev_sha, "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
+                   "input_conflicts": inputs.conflicts, "first_decision_check": check,
+                   "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
                    "decisions": list(lf.DECISIONS), "cells": cells}
-        run_path = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
+        run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
         end_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "record_date": utc_iso(date), "run_utc": utc_iso(now),
-                   "g1": g1_counts(roots, cal, through=date),
+                   "run_file": _rel(run_file, roots), "run_sha256": sha256_file(run_file),
                    "cells": {k: lf.state_to_doc(v) for k, v in new_states.items()}}
         end_path = _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
-        written += [run_path, end_path]
+        written += [run_file, end_path]
         states, prev_path, prev_sha = new_states, end_path, sha256_file(end_path)
         date += lf.DAY
     written.append(write_daily_hashes(roots, now=now))
     return written
 
 
-def g1_counts(roots: Roots, cal: lf.Calendar, *, through: datetime) -> dict[str, Any]:
-    """G1 missing record dates in [J0, through): no daily hash file made on that date, or no record of that
-    date written on that date (a recovered record does not count). Every cell's four items come from one run
-    file, so a date is missing for all candidates together."""
-    missing = []
-    date = cal.j0
-    while date < through:
-        ymd, compact = date.strftime("%Y-%m-%d"), date.strftime("%Y%m%d")
-        hashes = list((roots.study / "hashes" / ymd).glob("daily_hashes_*.json"))
-        runs = [p for p in (roots.study / "records" / ymd).glob("run_*.json")
-                if p.name[len("run_"):].startswith(compact)]
-        if not hashes or not runs:
-            missing.append(ymd)
-        date += lf.DAY
-    run = 0
-    date = through - lf.DAY
-    while date >= cal.j0 and date.strftime("%Y-%m-%d") in missing:
-        run += 1
-        date -= lf.DAY
-    return {"missing_total": len(missing), "current_consecutive": run, "missing_dates": missing}
-
-
-def files_made_on(roots: Roots, date: datetime) -> list[Path]:
-    """Files of the study made on UTC `date`, read from the names: snapshot files under that date, pull
-    directories stamped that date, record and hash files stamped that date."""
-    ymd, compact = date.strftime("%Y-%m-%d"), date.strftime("%Y%m%d")
+def unlisted_files(roots: Roots) -> list[Path]:
+    """Files of the study (snapshots, pulls, start record, records) that no earlier daily hash file lists."""
+    listed = _listed(roots)
     out: list[Path] = []
-    snap = roots.orderbook / ymd
-    if snap.exists():
-        out += [p for p in snap.iterdir() if p.is_file()]
-    if roots.candles.exists():
-        for d in roots.candles.iterdir():
-            if d.is_dir() and _PULL_DIR.match(d.name) and d.name.split("_")[-1].startswith(compact):
-                out += [p for p in d.rglob("*") if p.is_file()]
-    rec = roots.study / "records"
-    if rec.exists():
-        out += [p for p in rec.rglob("*.json") if p.name.split("_")[-1].startswith(compact)]
-    return sorted(out)
+    for base in (roots.orderbook, roots.candles):
+        if base.exists():
+            out += [p for p in base.rglob("*") if p.is_file()]
+    if (roots.study / "start.json").exists():
+        out.append(roots.study / "start.json")
+    if (roots.study / "records").exists():
+        out += [p for p in (roots.study / "records").rglob("*.json")]
+    return sorted(p for p in out if _rel(p, roots) not in listed)
 
 
 def write_daily_hashes(roots: Roots, *, now: datetime) -> Path:
     now = _now_utc(now)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    files = files_made_on(roots, today)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "date": utc_iso(today),
            "created_utc": utc_iso(now),
-           "files": [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in files]}
-    return _create(roots.study / "hashes" / today.strftime("%Y-%m-%d") /
-                                   f"daily_hashes_{_stamp(now)}.json", _json_bytes(doc))
+           "files": [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in unlisted_files(roots)]}
+    return _create(roots.study / "hashes" / today.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",
+                   _json_bytes(doc))
 
 
 def _rel(p: Path, roots: Roots) -> str:

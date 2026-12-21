@@ -60,8 +60,9 @@ def test_parse_orderbook_and_window():
     t = datetime(2026, 6, 10, 0, 59, 3, tzinfo=UTC)
     p = rec.parse_orderbook(BookSession(int(t.timestamp() * 1000)).body)
     assert p == {"best_bid": "90000000.0", "best_ask": "90010000.0", "server_ms": int(t.timestamp() * 1000)}
-    assert rec.snapshot_valid(p["server_ms"])
-    assert not rec.snapshot_valid(int((t + timedelta(minutes=1)).timestamp() * 1000))
+    assert rec.snapshot_valid(p["server_ms"], t)
+    assert not rec.snapshot_valid(int((t + timedelta(minutes=1)).timestamp() * 1000), t)
+    assert not rec.snapshot_valid(p["server_ms"], t + DAY)  # a stale (yesterday's) 00:59 is not today's
     with pytest.raises(rec.RecorderError):
         rec.parse_orderbook(b'[{"market":"KRW-BTC"}]')
 
@@ -114,7 +115,13 @@ def test_record_days_hashes_and_recovery(tmp_path):
     assert set(run["cells"]) == {f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY}
     a = run["cells"]["A/E0"]
     assert {"decision", "e0_fill", "measure", "status"} <= set(a)
-    assert a["decision"]["result"] == lf.TARGET  # D_0 is a decision day for A
+    # the synthetic day and hour lines do not aggregate to each other: the first-decision check fails on Q7, so
+    # both candidates record INPUT_MISSING on D_0 (the baselines decide as usual)
+    assert run["first_decision_check"]["q7"] == "MISMATCH" and not run["first_decision_check"]["passed"]
+    assert a["decision"]["result"] == lf.INPUT_MISSING and "q7_mismatch" in a["decision"]["reason"]
+    assert run["cells"]["B2/E0"]["decision"]["result"] == lf.TARGET
+    assert run["g1"]["A"] == {"recorded": True, "problems": []}
+    assert run["orderbook_snapshot"] == {"status": "NONE"}
     assert {p["interval"] for p in run["inputs"]} == {"day", "hour"}
     hashes = json.loads(written[-1].read_text(encoding="utf-8"))
     listed = {f["path"]: f["sha256"] for f in hashes["files"]}
@@ -131,9 +138,12 @@ def test_record_days_hashes_and_recovery(tmp_path):
         (lf.utc_iso(cal.j0 + 2 * DAY), True), (lf.utc_iso(cal.j0 + 3 * DAY), False)]
     first_end = [p for p in written if p.name.startswith("end_state_")][0]
     assert runs[1]["start_state_sha256"] == sha256_file(first_end)
+    assert runs[0]["g1"]["A"] == {"recorded": False, "problems": ["recovered"]}
+    assert runs[0]["cells"]["A/E0"]["status"]["recovered"]["marker"] == "RECOVERED"
     end = json.loads([p for p in written if p.name.startswith("end_state_")][-1].read_text(encoding="utf-8"))
-    assert end["g1"]["missing_dates"] == [(cal.j0 + 2 * DAY).strftime("%Y-%m-%d")]
-    assert end["g1"]["current_consecutive"] == 1  # J0 + 2, the date just before this run's own date
+    g1 = end["cells"]["A/E0"]["g1"]
+    assert g1["missing_dates"] == [(cal.j0 + 2 * DAY).strftime("%Y-%m-%d")]
+    assert (g1["current_consecutive"], g1["longest_consecutive"]) == (0, 1)  # J0 + 3 itself was recorded
 
 
 def test_record_refuses_before_0105_and_dirty_code_outside_fixture(tmp_path):
@@ -158,7 +168,171 @@ def test_daily_records_equal_the_final_ledger_on_the_same_bars(tmp_path):
     inputs = rec.load_inputs(ro, before=cal.j0 + 6 * DAY)
     st = lf.CellState.initial("B", "E0")
     day = cal.d0
+    force = "first_decision_check:q7_mismatch"  # the one daily-ledger-only input (prereg "원장의 지위")
     while day <= cal.d0 + 4 * DAY:
-        st = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=None).state
+        st = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=None,
+                     force_missing=force if day == cal.d0 else None).state
         day += DAY
     assert end["cells"]["B/E0"]["cash"] == str(st.cash) and end["cells"]["B/E0"]["quantity"] == str(st.qty)
+
+
+# --- review 1 regressions --------------------------------------------------------------------------------------
+
+class CountingSession(requests.Session):
+    def __init__(self, status):
+        super().__init__()
+        self.status, self.calls = status, 0
+
+    def request(self, method, url, params=None, **kw):  # type: ignore[override]
+        self.calls += 1
+        r = requests.Response()
+        r.status_code, r._content, r.url = self.status, b'{"error":"x"}', url
+        r.headers = CaseInsensitiveDict({"Date": "Wed, 10 Jun 2026 00:59:03 GMT"})
+        return r
+
+
+@pytest.mark.parametrize("status", [401, 403, 451])
+def test_snapshot_window_stops_at_once_on_401_403_451(tmp_path, status):
+    clock = [datetime(2026, 6, 10, 0, 58, 50, tzinfo=UTC)]
+
+    def sleep(s):
+        clock[0] += timedelta(seconds=s)
+    session = CountingSession(status)
+    with pytest.raises(rec.RecorderError, match=str(status)):
+        rec.snapshot_window(HttpClient(REST_BASE_URL, session=session), roots(tmp_path), utcnow=lambda: clock[0],
+                            sleep=sleep)
+    assert session.calls == 1
+    metas = list((roots(tmp_path).orderbook / "2026-06-10").glob("*.json"))
+    assert len(metas) == 1 and json.loads(metas[0].read_text(encoding="utf-8"))["status_code"] == status
+
+
+def test_collect_checks_the_page_budget_before_any_request(tmp_path):
+    t = datetime(2026, 6, 10, 1, 6, tzinfo=UTC)
+    ro = roots(tmp_path)
+    with pytest.raises(rec.RecorderError, match="max-pages"):
+        rec.collect(candle_client(t), ro, now=t, lookback=True, max_pages=5, utcnow=lambda: t)
+    assert not ro.candles.exists()
+    with pytest.raises(rec.RecorderError, match="01:05"):  # a daily collection waits for 01:05
+        rec.collect(candle_client(t), ro, now=t - timedelta(minutes=50), lookback=False, max_pages=5,
+                    utcnow=lambda: t)
+
+
+def test_window_guard_checks_every_request():
+    clock = [datetime(2026, 6, 10, 1, 59, 59, tzinfo=UTC)]
+    s = rec.WindowGuardSession(lambda: clock[0])
+    clock[0] = datetime(2026, 6, 10, 2, 0, 30, tzinfo=UTC)
+    with pytest.raises(rec.RecorderError, match="blocked"):
+        s.request("GET", "https://invalid.example/")
+
+
+def test_failed_pull_is_excluded_and_does_not_block_recording(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    failed = ro.candles / "hour_KRW-BTC_20260611T005000000000Z"
+    failed.mkdir(parents=True)
+    (failed / "pull.json").write_text(json.dumps({"status": "failed", "error": "page limit"}), encoding="utf-8")
+    written = day_run(ro, cal.j0, lookback=True)
+    run = json.loads(written[0].read_text(encoding="utf-8"))
+    assert run["inputs_excluded"] == [{"dir": failed.name, "reason": "status 'failed': page limit"}]
+
+
+def test_fixture_pull_in_a_real_root_is_refused(tmp_path):
+    import shutil
+    fx = roots(tmp_path)
+    t = datetime(2026, 6, 11, 1, 6, tzinfo=UTC)
+    rec.collect(candle_client(t), fx, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+    trial = rec.Roots(tmp_path / "raw", tmp_path / "processed", "trial")
+    for d in fx.candles.iterdir():
+        shutil.copytree(d, trial.candles / d.name)
+    with pytest.raises(rec.RecorderError, match="provenance"):
+        rec.load_inputs(trial, before=t + DAY)
+
+
+def test_end_state_without_its_hash_file_is_not_a_checkpoint(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    written = day_run(ro, cal.j0 + DAY)
+    good, _ = rec.last_end_state(ro)
+    assert good == [p for p in written if p.name.startswith("end_state_")][0]
+    # a later run that stopped after its end state but before its hash file
+    stray = good.parent.parent / (cal.j0 + 2 * DAY).strftime("%Y-%m-%d") / "end_state_20990101T000000000000Z.json"
+    stray.parent.mkdir(parents=True)
+    stray.write_text(good.read_text(encoding="utf-8"), encoding="utf-8")
+    assert rec.last_end_state(ro)[0] == good
+
+
+def test_g1_fixes_not_evaluable_at_three_consecutive_or_eight_total():
+    st = lf.CellState.initial("A", "E0")
+    d = datetime(2026, 7, 1, tzinfo=UTC)
+    assert rec.g1_update(st, d, False) is None and rec.g1_update(st, d + DAY, False) is None
+    change = rec.g1_update(st, d + 2 * DAY, False)
+    assert st.progress == lf.NOT_EVALUABLE and change["reason"] == "g1_missing_3_consecutive"
+    assert rec.g1_update(st, d + 3 * DAY, False) is None and len(st.g1_missing) == 3  # not counted any more
+    st = lf.CellState.initial("B", "E0")
+    for i in range(8):
+        rec.g1_update(st, d + 2 * i * DAY, False)
+        rec.g1_update(st, d + (2 * i + 1) * DAY, True)
+    assert st.progress == lf.NOT_EVALUABLE and st.not_evaluable["reason"] == "g1_missing_over_7"
+    st = lf.CellState.initial("A", "E0")
+    st.risk = lf.RISK_STOP_PENDING
+    for i in range(3):
+        rec.g1_update(st, d + i * DAY, False)
+    assert st.progress == lf.ACTIVE and st.deferred == "g1_missing_3_consecutive"
+
+
+def test_candidate_problems_finds_empty_items():
+    good = {"decision": {"result": lf.NOT_DECISION_DAY, "existing": lf.NONE, "new": lf.NO_ORDER,
+                         "decision_day": "d", "information_limit": "t", "input_bars": {"count": 1}},
+            "e0_fill": {"status": lf.NO_ORDER_DUE},
+            "measure": {"status": lf.BAR, "equity": "1", "cash": "1", "quantity": "0", "weight": "0",
+                        "mark_price": "5", "mark_bar_end": "t"},
+            "status": {"progress": lf.ACTIVE, "risk": lf.RISK_NONE}}
+    assert rec.candidate_problems(good) == []
+    bad = json.loads(json.dumps(good))
+    bad["measure"]["mark_price"] = None
+    bad["e0_fill"] = {"status": lf.FILLED, "order": {"side": "buy"}}
+    bad["decision"]["result"] = lf.INPUT_MISSING
+    assert rec.candidate_problems(bad) == ["decision INPUT_MISSING reason", "e0_fill fill", "measure"]
+
+
+def test_first_decision_check_q6_q7_and_missing_hours():
+    from decimal import Decimal as D
+
+    from moneylab.backtest.data import BarSeries, provenance_for
+    from moneylab.domain.bars import Bar
+
+    def inputs(day_high="10", hours=24, conflicts=()):
+        r = R_DAY
+        days = [Bar("KRW-BTC", "day", r, D(5), D(day_high), D(4), D(6), D(1), D(1))]
+        hrs = [Bar("KRW-BTC", "hour", r + timedelta(hours=h), D(5) if h == 0 else D(6), D(10) if h == 5 else D(7),
+                   D(4) if h == 9 else D(5), D(6), D(1), D(1)) for h in range(hours)]
+        return rec.Inputs(BarSeries.build(days, provenance_for(days, "synthetic", "t")),
+                          BarSeries.build(hrs, provenance_for(hrs, "synthetic", "t")), [{"dir": "x"}],
+                          list(conflicts), [])
+    cal = lf.Calendar(R_DAY)
+    assert rec.first_decision_check(inputs(), cal) | {"input_hashes": None} == {
+        "r_day": lf.utc_iso(R_DAY), "daily_bar": True, "q6_buckets": [], "q7": "MATCH", "hourly_missing": 0,
+        "passed": True, "failures": [], "input_hashes": None}
+    assert rec.first_decision_check(inputs(day_high="11"), cal)["failures"] == ["q7_mismatch"]
+    c = rec.first_decision_check(inputs(day_high="11", hours=20), cal)
+    assert c["passed"] and c["q7"] == "NOT_COMPARABLE" and c["hourly_missing"] == 4
+    q6 = rec.first_decision_check(inputs(conflicts=[f"hour {lf.utc_iso(R_DAY + timedelta(hours=3))}"]), cal)
+    assert q6["failures"] == ["q6"]
+
+
+def test_trial_records_have_no_performance(tmp_path):
+    trial = rec.Roots(tmp_path / "raw", tmp_path / "processed", "trial")
+    rec.create_start(trial, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    t = cal.j0 + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(t), trial, now=t, lookback=True, max_pages=60, utcnow=lambda: t)
+    written = rec.record(trial, now=t + timedelta(minutes=4), code_commit="0" * 40, clean=True)
+    run = json.loads(written[0].read_text(encoding="utf-8"))
+    assert run["label"] == "DRY_RUN" and str(written[0]).count("lt_fwd_01-trial") == 1
+    m = run["cells"]["B2/E0"]["measure"]
+    assert m["equity"] is None and m["weight"] is None and m["performance"] == "NOT_COMPUTED_DRY_RUN"
+    end = json.loads(written[1].read_text(encoding="utf-8"))
+    assert end["cells"]["B2/E0"]["mdd"] == 0.0 and end["cells"]["B2/E0"]["logcum"] == 0.0

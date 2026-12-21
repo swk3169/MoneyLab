@@ -22,7 +22,7 @@ from moneylab.backtest import lt_fwd as lf
 from moneylab.core.http import HttpClient
 from moneylab.domain.bars import utc_iso
 from moneylab.providers.upbit import lt_fwd_recorder as rec
-from moneylab.providers.upbit.candles import UpbitCandleClient, candle_http_client
+from moneylab.providers.upbit.candles import UpbitCandleClient
 from moneylab.providers.upbit.endpoints import REST_BASE_URL
 
 KST = timedelta(hours=9)
@@ -33,15 +33,20 @@ def _roots(args: argparse.Namespace, settings: Any, mode: str) -> rec.Roots:
     return rec.Roots(args.raw_root or settings.raw_dir, args.processed_root or settings.processed_dir, mode)
 
 
-def _git_state() -> tuple[str, bool]:
+def _git_state(root: Path = REPO_ROOT) -> tuple[str, bool]:
+    """(HEAD commit or "unknown", clean). Clean: no tracked change anywhere and no untracked file under src/
+    or in pyproject.toml (code the commit would not contain)."""
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, timeout=10)
-        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO_ROOT,
-                               capture_output=True, timeout=10)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, timeout=10)
+        tracked = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root,
+                                 capture_output=True, timeout=10)
+        untracked = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--", "src",
+                                    "pyproject.toml"], cwd=root, capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return "unknown", False
     commit = head.stdout.decode("ascii", "replace").strip() if head.returncode == 0 else "unknown"
-    return commit, head.returncode == 0 and dirty.returncode == 0 and not dirty.stdout.strip()
+    ok = all(p.returncode == 0 for p in (head, tracked, untracked))
+    return commit, ok and not tracked.stdout.strip() and not untracked.stdout.strip()
 
 
 def _both(t: datetime) -> str:
@@ -56,9 +61,13 @@ def _print(lines: list[str]) -> None:
 def cmd_init(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     r_day = datetime.strptime(args.r_day, "%Y-%m-%d").replace(tzinfo=UTC)
-    commit, _ = _git_state()
+    commit, clean = _git_state()
+    if args.mode != "fixture" and (not clean or commit == "unknown"):
+        print(f"refused: {args.mode} start record needs committed code (commit {commit}, clean={clean})")
+        return 1
     path = rec.create_start(roots, r_day, now=datetime.now(UTC), code_commit=commit)
-    print(f"{lf.STUDY_ID} {args.mode} start record: {path} (R {args.r_day}, J0 {utc_iso(lf.Calendar(r_day).j0)})")
+    print(f"{lf.STUDY_ID} {args.mode} start record: {path} (R {args.r_day}, first record date "
+          f"{utc_iso(lf.Calendar(r_day).j0)})")
     return 0
 
 
@@ -98,14 +107,17 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
     now = datetime.now(UTC)
     plan = [f"{lf.STUDY_ID} collect ({'SYNTHETIC fixture' if fixture else 'LIVE public REST'})"]
     for p in rec.collect_plan(now, lookback=args.lookback):
-        plan.append(f"  {p['interval']}: [{_both(p['start'])}, {_both(p['end'])}) confirmed buckets only")
-    plan += [f"  max pages per pull: {args.max_pages}", f"  writes: {roots.candles}/<interval>_KRW-BTC_<stamp>/"]
+        plan.append(f"  {p['interval']}: [{_both(p['start'])}, {_both(p['end'])}) confirmed buckets only, "
+                    f"up to {rec.pages_needed(p)} pages")
+    plan += [f"  max pages per pull: {args.max_pages} (refused before any request if a pull may need more)",
+             "  blocked windows checked before every request (00:00-00:05 UTC, first 3 minutes of an hour)",
+             f"  writes: {roots.candles}/<interval>_KRW-BTC_<stamp>/"]
     if args.dry_run:
         _print(plan + ["  dry run: no request, no file"])
         return 0
     _print(plan)
-    client: UpbitCandleClient = rec.fixture_candle_client(now) if fixture else UpbitCandleClient(
-        candle_http_client(settings.http_timeout, settings.user_agent))
+    client: UpbitCandleClient = rec.fixture_candle_client(now) if fixture else rec.guarded_candle_client(
+        settings.http_timeout, settings.user_agent)
     for r in rec.collect(client, roots, now=now, lookback=args.lookback, max_pages=args.max_pages,
                          utcnow=lambda: datetime.now(UTC)):
         print(f"  {r['interval']}: {r['candles']} candles in {r['dir']}")
@@ -118,7 +130,7 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
     commit, clean = _git_state()
     start, cal = rec.load_start(roots)
     _, prev = rec.last_end_state(roots)
-    first = cal.d0 + lf.DAY if prev is None else datetime.fromisoformat(
+    first = cal.j0 if prev is None else datetime.fromisoformat(
         prev["record_date"].replace("Z", "+00:00")) + lf.DAY
     plan = [f"{lf.STUDY_ID} record ({start['label']}, mode {args.mode}, R {start['r_day']})",
             f"  record dates: {first.strftime('%Y-%m-%d')} .. {now.strftime('%Y-%m-%d')} (earlier ones RECOVERED)",
@@ -140,7 +152,9 @@ def register(sub: Any) -> None:
 
     p = sub.add_parser("lt-fwd-init", help="LT-FWD-01: start record (mode and R), create-new")
     p.add_argument("--mode", choices=rec.MODES, required=True)
-    p.add_argument("--r-day", required=True, help="R as YYYY-MM-DD (trial: the first trial date)")
+    p.add_argument("--r-day", required=True,
+                   help="R as YYYY-MM-DD; the first record date is R + 1 (trial: the day before the first "
+                        "trial day)")
     roots_args(p)
     p.set_defaults(func=cmd_init)
     p = sub.add_parser("lt-fwd-snapshot", help="LT-FWD-01: 00:59 UTC KRW-BTC best bid/ask (public REST)")
@@ -151,7 +165,7 @@ def register(sub: Any) -> None:
     p = sub.add_parser("lt-fwd-collect", help="LT-FWD-01: confirmed daily and hourly candles (public REST)")
     p.add_argument("--source", choices=["live", "fixture"], default="live")
     p.add_argument("--lookback", action="store_true", help=f"{rec.LOOKBACK_DAYS} days / {rec.LOOKBACK_HOURS} hours")
-    p.add_argument("--max-pages", type=int, default=5, help="cap per pull (lookback needs about 26 for hours)")
+    p.add_argument("--max-pages", type=int, default=5, help="cap per pull (daily: 2; --lookback: 26 for hours)")
     p.add_argument("--dry-run", action="store_true")
     roots_args(p)
     p.set_defaults(func=cmd_collect)
