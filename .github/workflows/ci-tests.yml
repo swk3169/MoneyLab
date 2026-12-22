@@ -20,13 +20,43 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # Full history: the freeze check compares the PR with its base commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14.8" # requirements.txt: "verified on Python 3.14.8"
+
+      # Operating rules v3: a preregistration already in the base commit is frozen. Adding a new one
+      # (a regular file) is allowed; changing, deleting or renaming a frozen one fails this required job.
+      # The validator comes from the base commit, not from the PR, and runs isolated: -I, nothing of
+      # the PR installed yet, started from the temp folder (not the checkout), and it starts git by
+      # absolute path from PATH outside the checkout. Only when the base has no validator yet (the PR
+      # that introduces it) does the PR's own copy run. This file itself is a rule file (gate G5 RULES:
+      # merged only with CI and a fresh Codex APPROVE on the exact head, and named in the merge record),
+      # and the gate requires this step to have run and passed (G3); the step name prefix "Freeze check"
+      # is what G3 looks for.
+      - name: Freeze check (preregistrations, validator from the base commit)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_WORKSPACE
+          $t = Join-Path $env:RUNNER_TEMP 'freeze-validator'
+          New-Item -ItemType Directory -Force $t | Out-Null
+          $rev = $env:BASE_SHA
+          $has = git -C $repo ls-tree --name-only $rev -- src/moneylab/ops/freeze_check.py
+          if (-not $has) { $rev = 'HEAD'; Write-Output "base has no freeze_check.py; using the PR's copy" }
+          git -C $repo archive --format=tar -o (Join-Path $t 'ops.tar') $rev src/moneylab/ops
+          Set-Location $t
+          tar -xf ops.tar
+          New-Item -ItemType File -Force (Join-Path $t 'src/moneylab/__init__.py') | Out-Null
+          python -I -c "import sys; sys.path.insert(0, sys.argv[1]); from moneylab.ops.freeze_check import main; sys.exit(main(['--base', sys.argv[2], '--head', 'HEAD', '--repo', sys.argv[3]]))" (Join-Path $t 'src') $env:BASE_SHA $repo
 
       # The repo-root .venv matches CLAUDE.md, and .claude/settings.json runs the guard hook with
       # ${CLAUDE_PROJECT_DIR}/.venv/Scripts/python.exe. .venv/ is git-ignored.
@@ -40,8 +70,10 @@ jobs:
       - name: Install moneylab (editable, no deps)
         run: '& .\.venv\Scripts\python.exe -m pip install -e . --no-deps'
 
+      # --config: a ruff.toml nested under src/ or tests/ (an ordinary file) cannot narrow the lint.
+      # --no-respect-gitignore: a .gitignore or .ignore file in a PR cannot hide files from the lint.
       - name: Lint (ruff)
-        run: '& .\.venv\Scripts\python.exe -m ruff check --no-cache --select E4,E7,E9,F src tests'
+        run: '& .\.venv\Scripts\python.exe -m ruff check --no-cache --no-respect-gitignore --config pyproject.toml --select E4,E7,E9,F src tests'
 
       # No path arguments: files and follow_imports come from [tool.mypy] in pyproject.toml.
       - name: Type check (mypy)

@@ -41,6 +41,7 @@ select = ["E4", "E7", "E9", "F"]
 [tool.mypy]
 files = [
     "src/moneylab/execution",
+    "src/moneylab/ops",
     "src/moneylab/pnl",
     "src/moneylab/scanner",
     "src/moneylab/sizing",
