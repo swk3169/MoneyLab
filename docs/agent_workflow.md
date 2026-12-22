@@ -45,6 +45,9 @@ C 등급은 태그가 없다. Skill 코드 블록에 deny 명령이 하나라도
    merge(`gh pr merge`, `gh api …/pulls/<N>/merge`)는 `merge-direct` deny다. 이전 작업 기록의 v1.2 Work Order 절차
    (`docs/tasks/README.md` §13)는 그 기록에만 남는다. `[A]`는 guard가 pass하고 settings에 ask·deny가 없다는 뜻이다.
    settings의 allow 목록에 없는 명령이 실제로 확인 창 없이 실행되는지는 Claude Code의 권한 모드에 달렸다.
+   `git diff`·`git fetch`·`git log`·`git show`는 출력 파일·외부 프로그램 옵션(`--output`, `--ext-diff`,
+   `--upload-pack` 등)이 있어 allow 목록에 넣지 않는다(2026-12-22 사용자 결정). 이들의 특이한 표기를 guard가
+   놓쳐도 권한 모드의 확인 창을 한 번 더 거친다.
 9. v1.3 `BUNDLE_AUTHORIZATION`(docs/tasks/README.md §14) 안에서도 `[B]` 명령은 gate당 1회이고 승인 창에서 다시 승인받는다. BGA는 settings·guard 승인 창을 대신하지 않는다. 묶음 안에서 재실행할 수 있는 것은 `[A]` 명령뿐이다.
 
 ## 3a. 운영 규칙 v3: 일상 단계, merge 게이트, 동결, 판정 실행
@@ -184,14 +187,36 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `--debug` 등)과 pytest 설정 덮어쓰기(`-o`·`--override-ini` `key=<보호 경로>`, 예: `log_file=`)도 들어간다.
   - `rule-file`: 쓰는 대상이 G5 규칙 경로이면 ask다. 쓰는 대상은 셸 리다이렉트(`>`, `>>`, `2>`, `tee`, `Out-File`,
     `Set-Content`, `Add-Content`)의 대상, pytest 보고서 옵션과 `-o`·`--override-ini`의 값, 그리고 파일 변경 명령(`cp`,
-    `sed`, 명령 자리에 온 `install`(옵션 형태와 관계없이) 등)과 `git checkout`·`git checkout-index`·`git read-tree`가
+    `sed`, 명령 자리에 온 `install`(옵션 형태와 관계없이, `VAR=값`이나 `env`·`sudo`·`doas`·`command`·`exec`·`nohup`·
+    `nice`·`ionice`·`time`·`timeout`·`stdbuf` 뒤도 그 옵션과 값(`env -u FOO`, `nice -n 5`)에 관계없이 명령 자리. 값을
+    받는 옵션(`-u`·`-n`·`-s` 등)의 값은 실행 파일로 보지 않는다(`env -u PYTHON install`). 그
+    사이에 `npm`·`pip`·`make`·`apt` 같은 패키지 관리자 실행 파일이 먼저 오면 아니다. `/usr/bin/install`처럼 경로가
+    붙은 `install`도 같다) 등)과 `git checkout`·`git checkout-index`·`git read-tree`가
     있는 단순 명령의 인자다(패키지 관리자의 `pip install`·`npm install`·`make install`은 아니다). `>|`와 bash의 `>& 파일`
-    (`>&파일`)도 리다이렉트다. `>&2`·`2>&1`·`>&-`처럼 숫자나 `-`만 오는 것은 파일 쓰기가 아니다. 따옴표 안의 공백(과 `\ `)과 셸 연산자
+    (`>&파일`)도 리다이렉트다. `>&2`·`2>&1`·`>&-`처럼 숫자나 `-`만 오는 것은 파일 쓰기가 아니다. 판정은 `>&` 뒤 대상만 본다
+    (`HEAD~1>&파일`의 `1`은 bash에서 앞 단어의 일부이므로 파일 쓰기다). 리다이렉트 대상에 glob 문자(`*`·`?`·`[`)가
+    있으면(`> CLAUDE.*`) guard가 펼치지 않으므로 규칙 파일일 수 있다고 보고 ask다. Bash 명령에 백슬래시가 있으면
+    Bash가 푸는 대로(따옴표 밖의 `\X`는 `X`, 큰따옴표 안은 `\$`·`` \` ``·`\"`·`\\`만) 한 번 더 검사하고 더 엄격한
+    판정을 쓴다(`> CLAUDE\.md`는 `CLAUDE.md`에 쓴다). `$'…'`·`$"…"`도 따옴표로 읽는다(`> $'CLAUDE.md'`). guard가 풀지
+    않는 `$'…'` 안의 escape(`$'CLAUDE\x2emd'`)가 있는 명령이 파일을 쓰면 ask다. 작은따옴표 밖의 줄 이어짐
+    (백슬래시 + 줄바꿈)도 Bash처럼 지운다(`> \⏎CLAUDE.md`). Windows 대체 스트림 접미사(`CLAUDE.md::$DATA`,
+    `x.md:s`)는 그 앞 파일 이름으로도 판정한다. 이 다시 읽기는 쓰는 경로 규칙에만
+    쓰고, 스크립트 추적은 입력한 그대로 읽는다. 따옴표 안의 공백(과 `\ `)과 셸 연산자
     문자(`&`·`;`·`|`·`(`·`)`·`<`·`>`)는 대상을 나누지 않는다. 상대 경로는 명령이 돌 수 있는 모든 디렉터리에서 풀어
     저장소 안으로 돌아오면(`../<이 worktree>/coverage.py`) 그 저장소 경로로 판정한다. 그 디렉터리는 작업 디렉터리에서
     시작해 쓰기 앞에 있는 `cd`·`pushd`·`popd`(와 PowerShell `Set-Location`·`Push-Location`·`Pop-Location`)를 차례로 풀어
     얻는다(상대 `cd`는 바로 앞 디렉터리 기준, `popd`는 짝이 되는 `pushd` 앞 디렉터리로, 짝이 없으면 위치를 알 수 없음).
-    Git Bash 표기 `/c/x`는 `C:/x`로 읽는다. `cd X &&` 뒤 명령은 X에서만
+    Git Bash 표기 `/c/x`는 `C:/x`로 읽는다(모든 드라이브. `cd /d/a/x`는 `D:/a/x`이고, 따로 떨어진 `/d`만 cmd.exe의
+    드라이브 전환 옵션이다). `env -C DIR`·`env --chdir[=]DIR`(묶음 `-iC`, 줄임 `--chd=`) 뒤의 명령은 DIR에서도 돈다고
+    본다. `builtin cd`·`command cd`도 `cd`이고, 따옴표 밖 줄바꿈은 `;`처럼 명령을 나눈다. 같은 단어가 여러 번 나오면
+    나온 자리마다 디렉터리를 구해 모두 본다. `~+`는 현재 디렉터리, `~-`·`~N`(디렉터리 스택)은 위치를 알 수 없는
+    디렉터리로 읽는다. 다른 등록 worktree 안의 경로(`C:/MoneyLab/coverage.py`)는 그 worktree 루트 기준으로도 판정해
+    루트 전용 규칙(루트 `.py`, 루트 패키지)을 적용한다(`git worktree list`가 실패하면 뒤쪽 경로 규칙만).
+    중괄호 확장(`{a,b}`)은 각 대안을 판정하고, 파일 변경 명령의 인자에 있는 glob은 실제 있는 파일과 맞춰 본다(디렉터리를
+    알 수 없으면 ask). guard가 다 세지 않는 확장은 ask다: 대안 64개 초과, glob 일치 200개 초과, 중첩·16개 넘는 중괄호,
+    순열(`{a..z}`), POSIX 문자 클래스(`[[:alpha:]]`), 아주 긴 단어. glob·중괄호가 든 `cd`·`env -C` 대상(`cd doc*`)은 위치를
+    알 수 없는 디렉터리다. `patch`(명령 자리)의 파일 인자, `curl -o`·`--output`, `wget -O`·`--output-document`의 대상도
+    쓰는 대상이다. `cd X &&` 뒤 명령은 X에서만
     돌므로 X만 본다. `cd X;`·`||`·`|` 뒤는 `cd`가 실패하거나 다른 프로세스에서 돌 수 있어 이전 디렉터리와 X를 모두 본다.
     쓰기 앞에 괄호·중괄호가 있으면 줄에 나온 모든 디렉터리를 본다. 어느 하나에서라도 규칙 파일이면 ask다. 위치를 알 수
     없는 `cd`(`$VAR`, `~`, `-`) 뒤의 상대 경로 쓰기는 ask다. 성분 이름이 `.`이나 공백으로 끝나면
@@ -208,6 +233,8 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     브랜치 전환은 `git switch`를 쓴다(`git checkout main`,
     `git checkout agent/x`, `git checkout -`, `-b`·`-qb`는 그대로 pass). `git switch`도 로컬 변경을 버리거나 섞는 형태
     (`-f`·`--force`·`--discard-changes`·`-m`·`--merge`, `-qf` 같은 묶음)는 `git-write` ask다.
+    `git pull`은 옵션(`--rebase`·`--ff-only`·`--squash` 등)과 관계없이 작업 트리에 merge·rebase하므로 `git-history`
+    ask다. 원격 상태는 `git fetch` 뒤 `git log`·`git diff`로 본다.
   - git은 긴 옵션의 모호하지 않은 앞부분을 받는다(`--upload-p`는 `--upload-pack`). 프로그램을 실행하거나 ref를 지우는
     옵션(`--upload-pack`, `--receive-pack`, `--exec`, `--ext-diff`, `--textconv`, `--prune`), `git fetch`의 강제·갱신 옵션,
     `git switch`의 위 옵션은 그 앞부분(대시 뒤 2자 이상, switch는 1자 이상)도 같은 ask다. 실제 옵션 이름인
@@ -224,7 +251,7 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/*` 형태로 좁혔다. 항목은 `*`로 끝나
     뒤 인자를 고정하지 못하므로, 인자 목록 전체는 guard가 검사한다. 리다이렉트(`2>&1`, `> f`, `&> f`, `< f`)는 대상과
     함께 빼고 그 뒤 인자도 검사한다(대상은 쓰는 대상 규칙이 판정). 읽지 못한 리다이렉트 표기는 ask다. pytest 옵션은
-    대소문자를 구분하므로(`-V`는 버전만 출력하고 시험을 돌리지 않음) 대문자가 든 옵션은 ask다(`-rA` 같은 보고 글자는 제외).
+    대소문자를 구분하므로(`-V`는 버전만 출력하고 시험을 돌리지 않음) 대문자가 든 옵션은 ask다(`-rA` 같은 보고 글자는 제외). 이 검사도 리다이렉트를 먼저 빼고 따옴표를 셸처럼 벗기므로 붙여 쓴 `-VV>out`, 따옴표로 감싼 `"-VV"`도 ask다.
   - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
     wildcard(`*`) push refspec(`--repo`나 그 줄임 `--rep`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
   - 한계: 설정 파일 안의 값, 변수·명령 치환으로 만든 경로, 스크립트가 고르는 경로는 문자열 검사가 알 수 없다. 숨긴
@@ -239,7 +266,8 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
 
 - `task-contract`: `docs/tasks/<id>/WORK_ORDER.md`, `docs/tasks/<id>/ERRATA-*.md`는 작업 트리에 있으면 deny, 없으면 ask다. 그 밖의
   `docs/tasks/**`는 ask다. guard는 승인 여부를 판단하지 않고 파일 존재만 본다. 승인은 Gate Authorization과 승인 창이 맡는다.
-- `prereg-protected`: `docs/research_*_preregistration.md`, `configs/research_*.toml`, `configs/bt4_*.toml`은 그 worktree의
+- `prereg-protected`: `docs/research_*_preregistration*.md`(`_draft.md` 제외. 게이트 `policy.PREREG_PATTERN`과 같은
+  문법, 예: `_preregistration_v2.md`), `configs/research_*.toml`, `configs/bt4_*.toml`은 그 worktree의
   origin/main에 있으면 deny(동결), origin/main에 없으면 pass다(작업 branch의 초안; 게이트 merge가 동결이다). git으로
   origin/main을 확인할 수 없으면(ref 없음, 저장소 아님, git 실패) 이전 규칙대로 작업 트리에 있으면 deny, 없으면 ask다.
   `docs/research_*_preregistration_draft.md`는 ask다. `*`는 경로 구분자를 넘지 않는다. `frozen`과 `protected-edit`로 이미

@@ -589,6 +589,193 @@ def test_review13_more_write_and_option_spellings(cmd, expected):
     assert guard.check_command(c, REPO, str(REPO)).action == expected, c
 
 
+# PR #76 review 14 F26-F29: a digit before `>&` that belongs to a word (HEAD~1>&f), a redirection attached
+# to a pytest option (-VV>out), install(1) after a launcher or VAR=value, git pull
+@pytest.mark.parametrize("cmd, expected", [
+    ("git diff HEAD~1>& .claude/hooks/guard.py", "deny"), ("git diff HEAD~1>&.claude/settings.json", "deny"),
+    ("git diff HEAD~1>& CLAUDE.md", "ask"), ("git show HEAD~1>& AGENTS.md", "ask"),
+    ("git diff HEAD~1>& pyproject.toml", "ask"), ("git diff HEAD~1>& C:/mltmp/out.txt", "pass"),
+    ("git diff HEAD~1 2>&1 | tail -3", "pass"), ("git diff HEAD~1 >&2", "pass"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -VV>out.txt", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -V>C:/mltmp/o 2>&1", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -vv>C:/mltmp/o", "pass"),
+    ("env install -m644 tmp .claude/hooks/guard.py", "deny"), ("env install -m644 tmp CLAUDE.md", "ask"),
+    ("env FOO=1 install tmp CLAUDE.md", "ask"), ("env -i install tmp CLAUDE.md", "ask"),
+    ("FOO=1 install tmp CLAUDE.md", "ask"), ("nohup install tmp CLAUDE.md", "ask"),
+    ("echo install tmp CLAUDE.md", "pass"), ("env FOO=1 npm install", "pass"),
+    ("git pull --rebase origin main", "ask"), ("git pull --ff-only origin main", "ask"),
+    ("git pull --squash origin agent/x", "ask"), ("git fetch origin main", "pass"),
+])
+def test_review14_digit_redirect_pytest_attached_env_install_and_pull(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 15 F31-F33: quoted pytest options reach pytest unquoted, launcher options with operands
+# before install, a glob in a redirect target
+@pytest.mark.parametrize("cmd, expected", [
+    ('.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 "-VV"', "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 '-V'", "ask"),
+    ('.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 "-VV">C:/mltmp/o', "ask"),
+    ('.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 "--TB=short"', "ask"),
+    ('.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 "-v"', "pass"),
+    ('.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -k "foo" tests/test_x.py', "pass"),
+    ("env -u FOO install tmp CLAUDE.md", "ask"), ("nice -n 5 install tmp CLAUDE.md", "ask"),
+    ("timeout 5 install tmp CLAUDE.md", "ask"), ("env -u FOO install tmp .claude/hooks/guard.py", "deny"),
+    ("env FOO=1 npm install", "pass"), ("sudo apt install x", "pass"), ("time make install", "pass"),
+    ("git status > CLAUDE.*", "ask"), ("git status > CLAUDE.m?", "ask"), ("git status > [C]LAUDE.md", "ask"),
+    ("git status > C:/mltmp/out.txt", "pass"), ("ls *.py", "pass"), ("git diff -- '*.py'", "pass"),
+])
+def test_review15_quoted_pytest_case_launcher_operands_and_glob_redirect(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 16 F35/F36: Bash drops an unquoted backslash (CLAUDE\.md is CLAUDE.md); an `env -u` operand
+# is not a package manager; install may be path-qualified
+@pytest.mark.parametrize("cmd, expected", [
+    ("git status > CLAUDE\\.md", "ask"), ("git status > CLAUDE.m\\d", "ask"),
+    ("git status > .claude/hooks/guard\\.py", "deny"), ("git status > C:/mltmp/out.txt", "pass"),
+    ("git status > C:\\mltmp\\out.txt", "pass"), ("python -c \"print('a\\n')\"", "pass"),
+    ("env -u PYTHONPATH install tmp CLAUDE.md", "ask"), ("/usr/bin/install tmp CLAUDE.md", "ask"),
+    ("C:/x/install.exe tmp CLAUDE.md", "ask"), ("env FOO=1 /usr/bin/npm install", "pass"),
+    ("env FOO=1 npm install", "pass"), ("sudo apt install x", "pass"),
+])
+def test_review16_bash_backslash_and_install_paths(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+@pytest.mark.parametrize("root", ["D:/a/MoneyLab/MoneyLab", "E:/x/MoneyLab", "C:/w/MoneyLab"])
+def test_msys_cd_on_any_drive_is_not_the_cmd_d_switch(root):
+    """Git Bash `cd /d/a/x` is D:/a/x; only a separate `/d` word is cmd.exe's drive switch (CI checks out
+    on D:, where the msys spelling of the root starts with /d/)."""
+    r, m = Path(root), "/" + root[0].lower() + root[2:]
+    assert guard.check_command(f"cd {m} && git diff > coverage.py", r, root).action == "ask"
+    assert guard.check_command(f"cd {m}/docs && git diff > ../coverage.py", r, root).action == "ask"
+    assert guard.check_command(f"cd /d {root} && git diff > coverage.py", r, root).action == "ask"
+    assert guard.check_command(f"cd {m} && git diff > C:/mltmp/out.txt", r, root).action == "pass"
+
+
+# PR #76 review 17 F38/F39: Bash $'...' / $"..." quoting; a launcher option operand is not the executable
+@pytest.mark.parametrize("cmd, expected", [
+    ("git status > $'CLAUDE.md'", "ask"), ("git status > $'AGENTS.md'", "ask"), ("git status > $'.env'", "deny"),
+    ('git status > $".env"', "deny"), ("git status > $'.claude/hooks/guard.py'", "deny"),
+    ("git status > $'CLAUDE\\x2emd'", "ask"), ("git status > $'C:/mltmp/out.txt'", "pass"),
+    ("echo $'a\\tb'", "pass"), ("echo $HOME", "pass"),
+    ("env -u PYTHON install tmp .claude/hooks/guard.py", "deny"), ("env -u MAKE install tmp CLAUDE.md", "ask"),
+    ("sudo -u root install tmp CLAUDE.md", "ask"), ("timeout -s KILL 5 install tmp CLAUDE.md", "ask"),
+    ("env -i npm install", "pass"), ("sudo -u root npm install", "pass"),
+])
+def test_review17_ansi_c_quoting_and_launcher_operands(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 18 F41-F43: Bash line continuations, env -C/--chdir, Windows alternate-stream suffixes
+@pytest.mark.parametrize("cmd, expected", [
+    ("git status --short > \\\nCLAUDE.md", "ask"), ("git status > \\\n  CLAUDE.md", "ask"),
+    ("git status > CLAU\\\nDE.md", "ask"), ("git status > .e\\\nnv", "deny"),
+    ('git status > "CLAU\\\nDE.md"', "ask"), ("git status > 'CLAU\\\nDE.md'", "pass"),
+    ("git status > \\\n  C:/mltmp/out.txt", "pass"), ("git log --oneline \\\n  -3 | head", "pass"),
+    ("env -C docs install a.md ../coverage.py", "ask"), ("env --chdir=docs install a.md ../coverage.py", "ask"),
+    ("env --chdir docs install a.md ../coverage.py", "ask"), ("env -C docs install a.md C:/mltmp/x.md", "pass"),
+    ("git status > 'CLAUDE.md::$DATA'", "ask"), ("git status > CLAUDE.md:x", "ask"),
+    ("git status > '.claude/hooks/guard.py::$DATA'", "deny"), ("git status > C:/mltmp/out.txt:s", "pass"),
+])
+def test_review18_continuation_env_chdir_and_streams(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 19 F45-F49: tilde directory forms, other registered worktrees, cd forms and repeated words,
+# brace and glob operands, the preregistration grammar shared with the gate
+@pytest.mark.parametrize("cmd, expected", [
+    ("git status --short > ~+/coverage.py", "ask"), ("git status > ~0/coverage.py", "ask"),
+    ("gh pr view 76 > ~+/pytest.py", "ask"), ("gh run list > ~+/conftest.py", "ask"),
+    ("git status > ~-/coverage.py", "ask"), ("git status > ~+/docs/x.md", "pass"),
+    ("builtin cd docs && echo x > ../coverage.py", "ask"), ("command cd docs && echo x > ../coverage.py", "ask"),
+    ("true\ncd docs\necho x > ../coverage.py", "ask"),
+    ("echo ../coverage.py && cd docs && echo x > ../coverage.py", "ask"),
+    ("env -iC docs cp x ../coverage.py", "ask"), ("env --chd=docs cp x ../coverage.py", "ask"),
+    ("touch {CLAUDE.md,x}", "ask"), ("tee {CLAUDE.md,x}", "ask"), ("cp x CLAUDE.m[d]", "ask"),
+    ("rm CLAUDE.m?", "ask"), ("rm C:/mltmp/pytest-bt/*", "pass"), ("touch C:/mltmp/x/{a,b}.txt", "pass"),
+    ("git status > docs/research_foo_preregistration_v2.md", "deny"),
+    ("cd docs && git status > out.txt", "pass"), ("ls *.py", "pass"),
+])
+def test_review19_tilde_cd_forms_expansion_and_prereg_grammar(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 20 F51-F55: glob cd targets, expansion past the guard's budget, unsupported Bash expansion,
+# patch / curl / wget destinations, no crash on deep input
+@pytest.mark.parametrize("cmd, expected", [
+    ("cd doc* && touch agent_workflow.md", "ask"), ("cd do?s && echo x > agent_workflow.md", "ask"),
+    ("cd d[oc]cs && touch agent_workflow.md", "ask"), ("cd docs && touch notes.md", "pass"),
+    ("touch {" + "x," * 64 + "CLAUDE.md}", "ask"), ("touch {a,b,c}.txt", "pass"),
+    ("touch CLAUDE.m{a..z}", "ask"), ("rm CLAUDE.m[[:alpha:]]", "ask"),
+    ("patch CLAUDE.md input.patch", "ask"), ("patch .claude/hooks/guard.py input.patch", "deny"),
+    ("patch -p1 < C:/mltmp/x.patch", "pass"),
+    ("curl -o CLAUDE.md https://example.org", "ask"), ("curl -o .claude/hooks/guard.py https://example.org", "deny"),
+    ("curl -so CLAUDE.md https://example.org", "ask"), ("curl --output=CLAUDE.md https://example.org", "ask"),
+    ("wget -O CLAUDE.md https://example.org", "ask"), ("curl -o C:/mltmp/x.html https://example.org", "pass"),
+    ("curl -s https://example.org", "pass"), ("gh pr comment 76 --body patch", "pass"),
+    ("touch " + "{a,b}" * 1100, "ask"), ("touch " + "*/" * 1050 + "x", "ask"),
+])
+def test_review20_glob_cd_expansion_budget_and_download_targets(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd[:80]
+
+
+def test_review20_glob_past_the_match_budget_asks(tmp_path):
+    for i in range(200):
+        (tmp_path / f"f{i:03d}.txt").write_text("x", encoding="utf-8")
+    assert guard.check_command(f"rm {tmp_path.as_posix()}/*.txt", REPO, str(REPO)).action == "pass"  # 200
+    (tmp_path / "f200.txt").write_text("x", encoding="utf-8")
+    assert guard.check_command(f"rm {tmp_path.as_posix()}/*.txt", REPO, str(REPO)).action == "ask"  # 201
+    assert guard.check_command(f"rm {tmp_path.as_posix()}/f00*.txt", REPO, str(REPO)).action == "pass"
+
+
+# PR #76 review 21 F58: each expansion budget at its limit passes and one past it asks
+@pytest.mark.parametrize("cmd, expected", [
+    ("touch C:/mltmp/x{" + ",".join(f"a{i}" for i in range(64)) + "}", "pass"),
+    ("touch C:/mltmp/x{" + ",".join(f"a{i}" for i in range(65)) + "}", "ask"),
+    ("touch C:/mltmp/x" + "{a}" * 16, "pass"), ("touch C:/mltmp/x" + "{a}" * 17, "ask"),
+    ("rm C:/mltmp/no-such-dir-review21/" + "*" * 64, "pass"),
+    ("rm C:/mltmp/no-such-dir-review21/" + "*" * 65, "ask"),
+    ("touch C:/mltmp/" + "a" * (4096 - len("C:/mltmp/")), "pass"),
+    ("touch C:/mltmp/" + "a" * (4097 - len("C:/mltmp/")), "ask"),
+])
+def test_review21_expansion_budget_boundaries(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, (len(cmd), cmd[:60])
+
+
+def test_review19_root_only_rules_in_another_registered_worktree(monkeypatch, tmp_path):
+    other = (tmp_path / "MoneyLab-other").as_posix()
+    monkeypatch.setattr(guard, "_worktree_roots", lambda root: [str(REPO), other])
+    guard._shell_worktree_roots.cache_clear()
+    try:
+        assert guard.check_command(f"git status > {other}/coverage.py", REPO, str(REPO)).action == "ask"
+        assert guard.check_command(f"git status > {other}/x/__init__.py", REPO, str(REPO)).action == "ask"
+        assert guard.check_command(f"git status > {other}/notes.txt", REPO, str(REPO)).action == "pass"
+        assert guard.check_command(f"git status > {tmp_path.as_posix()}/coverage.py", REPO,
+                                   str(REPO)).action == "pass"
+    finally:
+        guard._shell_worktree_roots.cache_clear()
+
+
+def test_review19_prereg_grammar_matches_the_gate():
+    from moneylab.ops import policy
+    for rel in ("docs/research_foo_preregistration_v2.md", "docs/research_foo_preregistration.md",
+                "configs/research_x.toml"):
+        assert policy.PREREG_PATTERN.fullmatch(rel) and guard.PREREG_ONCE_EXISTS.fullmatch(rel), rel
+    draft = "docs/research_foo_preregistration_draft.md"
+    assert guard.PREREG_DRAFT.fullmatch(draft) and not guard.PREREG_ONCE_EXISTS.fullmatch(draft)
+
+
+def test_review16_bash_unescaped_decoding():
+    u = guard._bash_unescaped
+    assert u("a > CLAUDE\\.md") == "a > CLAUDE.md"
+    assert u('a > "CLAUDE\\.md"') == 'a > "CLAUDE\\.md"'  # kept inside double quotes
+    assert u('echo "\\$x"') == 'echo "$x"'
+    assert u("a > 'C\\.md'") == "a > 'C\\.md'"
+    assert u("cat tmp\\ dir/x") == "cat tmp\\ dir/x"  # an escaped space stays one word
+
+
 # PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own
 G5_PARITY_PATHS = [
     "claude.md", "agents.md", "docs/agent_workflow.md", "pyproject.toml", "requirements.txt",
@@ -1070,6 +1257,14 @@ def test_guard_hook_configuration():
                    if h in g["hooks"])
     for tool in ("Bash", "PowerShell", "Write", "Edit", "NotebookEdit", "Read", "Grep"):
         assert tool in matcher.split("|")
+
+
+def test_settings_allow_list_keeps_a_prompt_for_git_diff_fetch_log_show():
+    """User decision 2026-12-22: git diff, fetch, log and show take output-file and program options, so an
+    unusual spelling the guard misses must still meet the Claude Code permission prompt."""
+    allow = json.loads(SETTINGS.read_text(encoding="utf-8"))["permissions"]["allow"]
+    for verb in ("diff", "fetch", "log", "show"):
+        assert not [e for e in allow if re.match(rf"Bash\(\s*git\s+{verb}\b", e)], verb
 
 
 def run_wrapped(stdin: bytes, script: Path | None = None, python: str | None = None, timeout: float = 30):

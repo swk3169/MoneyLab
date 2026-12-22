@@ -27,6 +27,9 @@ Standard library only. Keep the rules in sync with docs/agent_workflow.md.
 
 from __future__ import annotations
 
+import functools
+import glob
+import itertools
 import json
 import ntpath
 import os
@@ -53,7 +56,8 @@ ASK_EDIT_FILES = ("docs/research_v05_preregistration_draft.md", "claude.md", "py
 ASK_EDIT_PREFIXES = (".claude/", ".github/", "data/processed/")
 DENY_WRITE_PREFIXES = ("data/raw/", ".git/")
 TASK_CONTRACT = re.compile(r"docs/tasks/[^/]+/(work_order\.md|errata-[^/]*\.md)")
-PREREG_ONCE_EXISTS = re.compile(r"docs/research_[^/]*_preregistration\.md|configs/(research|bt4)_[^/]*\.toml")
+PREREG_ONCE_EXISTS = re.compile(r"docs/research_[^/]*_preregistration(?!_draft\.md$)[^/]*\.md"
+                                r"|configs/(research|bt4)_[^/]*\.toml")
 PREREG_DRAFT = re.compile(r"docs/research_[^/]*_preregistration_draft\.md")
 # One-run markers and the ops log (operating rules v3): written only by the runners and the merge gate.
 STATE_DIR = re.compile(r"(^|/)moneylab-state(/|$)")
@@ -680,7 +684,7 @@ def gh_published_body(cmd: str) -> tuple[str, str] | None:
 PROTECTED = (r"(data/raw\b|/locked\b|locked/|research_v04\.toml|research_v04_preregistration"
              r"|research_v05\.toml|research_v05_preregistration\.md|\.claude/settings|\.claude/hooks"
              r"|docs/tasks/[^/\s]+/(work_order\.md|errata-[^/\s]*\.md)"
-             r"|docs/research_[^/\s]*_preregistration(_draft)?\.md|configs/(research|bt4)_[^/\s]*\.toml"
+             r"|docs/research_[^/\s]*_preregistration[^/\s]*\.md|configs/(research|bt4)_[^/\s]*\.toml"
              r"|tests/test_(agent_guard|skills|repo_hygiene)\.py|docs/agent_workflow\.md|\.claude/skills"
              r"|moneylab-state\b)")
 # pytest options that write a file at the given path
@@ -703,14 +707,20 @@ _PYTEST_VALUE = {"-p": re.compile(r"no:cacheprovider"), "-k": re.compile(r"[a-z0
 _PYTEST_PATH = re.compile(r"([a-z]:)?[a-z0-9_./][a-z0-9_./-]*(::[a-z0-9_\[\]-]+)*")
 
 
+_REDIRECTION = r"(?:\d*|&)(?:>>?\|?|<)\s*(?:&\s*\d+|[^\s;&|()<>]+)"
+
+
 def _pytest_case_odd(raw: str) -> str | None:
     """A pytest option spelled with an upper-case letter (-V is --version and exits 0 without running tests;
-    normalize() lower-cases it into -v). -r<chars> takes report letters (-rA) and is left to the grammar."""
+    normalize() lower-cases it into -v). -r<chars> takes report letters (-rA) and is left to the grammar.
+    Redirections are dropped first, as in _pytest_odd_argument, so an attached one (-VV>out) hides nothing."""
+    raw = re.sub(_REDIRECTION, " ", raw)
     for seg in re.split(r"[;&|\n]", raw):
         m = re.search(PYTEST_CALL, seg, re.I)
         if m is None:
             continue
         for w in seg[m.end():].split():
+            w = w.replace('"', "").replace("'", "")  # "-VV" and '-V' reach pytest without the quotes
             name = w.split("=", 1)[0]
             if name.startswith("--") and name != name.lower():
                 return w
@@ -724,7 +734,7 @@ def _pytest_odd_argument(c: str) -> str | None:
     the routine forms, else None."""
     # drop redirections with their targets (checked as write destinations) before splitting on &:
     # 2>&1, &>f, >f, 2> f, < f may stand between arguments and pytest still reads the words after them
-    c = re.sub(r"(?:\d*|&)(?:>>?\|?|<)\s*(?:&\s*\d+|[^\s;&|()<>]+)", " ", c)
+    c = re.sub(_REDIRECTION, " ", c)
     for seg in re.split(r"[;&|\n]", c):
         m = re.search(PYTEST_CALL, seg)
         if m is None:
@@ -857,7 +867,9 @@ def _command_bases(c: str, root: Path, cwd: str | None, upto: int | None = None)
     seen: list[str] = [start]
     stack: list[list[str]] = []
     verbs = r"cd|pushd|popd|chdir|set-location|sl|push-location|pop-location"
-    for m in re.finditer(r"(?:^|[;&|(]\s*)(" + verbs + r")\b((?:\s+/d)?)\s*([^\s;&|()]*)", c):
+    # cmd.exe `cd /d X` (the /d switch is a word of its own: Git Bash `cd /d/a/x` is the path D:/a/x)
+    for m in re.finditer(r"(?:^|[;&|(\n]\s*)(?:(?:builtin|command)\s+)?(" + verbs + r")\b((?:\s+/d(?=\s))?)"
+                         r"\s*([^\s;&|()]*)", c):
         if not every and m.start() >= upto:
             break
         verb = m.group(1)
@@ -869,7 +881,7 @@ def _command_bases(c: str, root: Path, cwd: str | None, upto: int | None = None)
             continue
         if verb in ("pushd", "push-location"):
             stack.append(list(cur))
-        if not target or target.startswith(("$", "~", "%", "-")) or "`" in target:
+        if not target or target.startswith(("$", "~", "%", "-")) or "`" in target or re.search(r"[*?\[{]", target):
             new = [_UNKNOWN_BASE]
         elif re.match(r"[a-z]:/|/", target + "/"):
             new = [posixpath.normpath(target)]
@@ -877,6 +889,19 @@ def _command_bases(c: str, root: Path, cwd: str | None, upto: int | None = None)
             new = [_UNKNOWN_BASE if d == _UNKNOWN_BASE else posixpath.normpath(posixpath.join(d, target))
                    for d in cur]
         cur = new if re.match(r"\s*&&", c[m.end():]) else cur + new
+        seen += new
+    seg_start = 0 if upto is None else max(c.rfind(x, 0, upto) for x in ";&|(\n") + 1
+    for m in re.finditer(r"\benv\b[^;&|()\n]*?\s(?:-[a-z]*c\s*|--c[a-z]*(?:=|\s+))([^\s;&|()]+)",
+                         c[seg_start:] if upto is None else c[seg_start:upto]):
+        target = _msys(m.group(1).replace("\\", "/").rstrip("/"))
+        if target.startswith(("$", "~", "%", "-")) or "`" in target or re.search(r"[*?\[{]", target):
+            new = [_UNKNOWN_BASE]
+        elif re.match(r"[a-z]:/|/", target + "/"):
+            new = [posixpath.normpath(target)]
+        else:
+            new = [_UNKNOWN_BASE if d == _UNKNOWN_BASE else posixpath.normpath(posixpath.join(d, target))
+                   for d in cur]
+        cur = cur + new
         seen += new
     out: list[str | None] = []
     for d in (seen if every else cur):
@@ -895,9 +920,102 @@ def _worst(decisions: list[tuple[str, str] | None]) -> tuple[str, str] | None:
     return None
 
 
-def _destination_any(token: str, bases: list[str | None], root: str) -> tuple[str, str] | None:
-    """_destination over every possible base; a relative word under a cd the guard cannot place asks."""
-    found = _worst([_destination(token, None if b == _UNKNOWN_BASE else b, root) for b in bases])
+@functools.lru_cache(maxsize=8)
+def _shell_worktree_roots(root: str) -> tuple[str, ...]:
+    """The other registered worktrees of root's repository (lower case, '/' separators); () if git cannot
+    tell (the suffix rules still apply then)."""
+    try:
+        roots = _worktree_roots(Path(root))
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return tuple(r for x in roots if (r := _msys(x.replace("\\", "/").lower().rstrip("/"))) != root)
+
+
+def _brace_alternatives(word: str, limit: int = 64) -> list[str] | None:
+    """The words Bash brace expansion makes of word ({a,b} groups without nesting), iteratively; None when
+    there would be more than limit (the caller asks)."""
+    words = [word]
+    for _ in range(16):
+        nxt: list[str] = []
+        changed = False
+        for w in words:
+            m = re.search(r"\{([^{}]*,[^{}]*)\}", w)
+            if m is None:
+                nxt.append(w)
+                continue
+            changed = True
+            nxt += [w[:m.start()] + alt + w[m.end():] for alt in m.group(1).split(",")]
+            if len(nxt) > limit:
+                return None
+        words = nxt
+        if not changed:
+            return words
+    return None  # more than 16 groups
+
+
+_UNSUPPORTED_EXPANSION = re.compile(r"\{[^{}]*\.\.[^{}]*\}|\[\[?[:=.]|\{[^{}]*\{")
+
+
+def _destination_any(token: str, bases: list[str | None], root: str, expand: bool = False
+                     ) -> tuple[str, str] | None:
+    """_destination over every possible base and every brace alternative of token; a relative word under a
+    cd the guard cannot place asks. expand (operands of a file-changing command): a glob is matched against
+    the files that exist, and asks when its directory is unknown."""
+    if len(token) > 4096 or token.count("{") > 16 or token.count("*") + token.count("?") > 64 \
+            or _UNSUPPORTED_EXPANSION.search(token):
+        return ASK, "rule-file"  # expansion the guard does not enumerate: {a..z}, [[:alpha:]], nesting, size
+    alternatives = _brace_alternatives(token)
+    if alternatives is None:
+        return ASK, "rule-file"
+    try:
+        return _worst([_destination_one(t, bases, root, expand) for t in alternatives])
+    except RecursionError:
+        return ASK, "rule-file"
+
+
+def _destination_one(token: str, bases: list[str | None], root: str, expand: bool) -> tuple[str, str] | None:
+    """One word. `~+` is the current directory; `~-` and `~N` (the directory stack) are a directory the
+    guard cannot place. A Windows alternate-stream suffix (`CLAUDE.md::$DATA`, `x.md:s`) is dropped for a
+    second reading. A path in another registered worktree is classified there too, root-only rules
+    included (C:/MoneyLab/coverage.py)."""
+    tilde = re.match(r"~(\+|-|[+-]?\d+)(?=/|$)", token.replace("\\", "/"))
+    if tilde:
+        token = token[tilde.end():].lstrip("/\\") or "."
+        if tilde.group(1) != "+":
+            bases = [_UNKNOWN_BASE]
+    tokens = [token]
+    if expand and re.search(r"[*?\[]", token):
+        t = _msys(token.replace(_SPACE, " ").replace("\\", "/"))
+        if re.match(r"([a-zA-Z]:)?/", t):
+            patterns = [t]
+        else:
+            if _UNKNOWN_BASE in bases:
+                return ASK, "rule-file"
+            patterns = [posixpath.join(root, b, t) if b else posixpath.join(root, t) for b in bases if b is not None]
+        try:
+            for p in patterns:
+                found_paths = list(itertools.islice(glob.iglob(p), 201))
+                if len(found_paths) > 200:
+                    return ASK, "rule-file"  # more matches than the guard classifies
+                tokens += [x.replace("\\", "/").lower() for x in found_paths]
+        except (OSError, ValueError, re.error, RecursionError):
+            return ASK, "rule-file"
+    m = re.match(r"((?:[a-zA-Z]:)?[^:]+):", token)
+    if m:
+        tokens.append(m.group(1))
+    found = _worst([_destination(t, None if b == _UNKNOWN_BASE else b, root) for t in tokens for b in bases])
+    for t in tokens:
+        x = _msys(t.replace(_SPACE, " ").strip("'\"").replace("\\", "/").lower())
+        fulls = [posixpath.normpath(x)] if re.match(r"[a-z]:/", x) else [
+            posixpath.normpath(posixpath.join(root, b, x) if b else posixpath.join(root, x))
+            for b in bases if b is not None and b != _UNKNOWN_BASE]
+        for full in fulls:
+            parts = full.split("/")
+            if full.startswith(root + "/") or not (g5_rule_path(parts[-1]) or g5_rule_path("/".join(parts[-2:]))):
+                continue  # only root-only rules (a root module or package) need the worktree's own root
+            for wr in _shell_worktree_roots(root):
+                if full.startswith(wr + "/"):
+                    found = _worst([found, _destination(full[len(wr) + 1:], "", wr)])
     t = token.replace("\\", "/")
     if found is None and _UNKNOWN_BASE in bases and not re.match(r"([a-zA-Z]:)?/", t):
         return ASK, "rule-file"
@@ -908,11 +1026,18 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
     """(paths a command certainly writes, words of commands that may write one of their operands).
     c is normalize()d: lower case, '/' separators, quotes removed, operators spaced."""
     sure = re.findall(r"(?<!>)>>?\|?\s*(?!&)([^\s;&|()<>]+)", c)  # >, >>, >|, 2>, &> (not 2>&1)
-    # >& file and >&file write the file (bash); >&2, 2>&1 and >&- only move descriptors
-    sure += re.findall(r"(?<![\d>])>&\s*(?![\d-]+(?:[\s;&|)]|$))([^\s;&|()<>]+)", c)
+    # >& file and >&file write the file (bash); >&2, 2>&1 and >&- only move descriptors. Only the target
+    # decides: a digit before >& (2>&1, or the 1 of HEAD~1>&f, which bash keeps in the word) changes nothing.
+    sure += re.findall(r"(?<!>)>&\s*(?![\d-]+(?:[\s;&|)]|$))([^\s;&|()<>]+)", c)
     for m in re.finditer(r"\b(tee|out-file|set-content|add-content)\b((\s+[^\s;&|()<>]+)+)", c):
         sure += [w for w in m.group(2).split() if not w.startswith("-")]
     sure += re.findall(r"--(?:junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(?:=|\s+)(\S+)", c)
+    # curl -o FILE / --output FILE (also in a cluster: -so FILE, -oFILE); wget -O FILE / --output-document
+    # (lower-cased here, so wget -O reads as -o too). No older rule reads these, so protected ones are kept.
+    downloads: list[str] = []
+    for seg in re.split(r"[;&|\n]", c):
+        if re.search(r"(?:^|\s|/)(?:curl|wget)(?:\.exe)?(?=\s|$)", seg):
+            downloads += re.findall(r"\s(?:-[a-z]*o\s*|--output(?:-document)?(?:=|\s+))([^\s;&|()<>]+)", seg)
     sure += re.findall(PYTEST_INI + r"(\S+)", c)
     maybe: list[str] = []
     for seg in re.split(r"[;&|\n]", c):
@@ -925,13 +1050,20 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
     # unless the word has a part those rules do not read (a quoted space, a `..`)
     def own(w: str) -> bool:
         return _SPACE in w or _META in w or "/.." in w or w.startswith("..")
-    return ([w for w in sure if own(w) or not re.search(PROTECTED, w)],
+    return ([w for w in sure if own(w) or not re.search(PROTECTED, w)] + downloads,
             [w for w in maybe if own(w) or not re.search(PROTECTED, w)])
 
 
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
           r"|attrib|icacls|takeown|chmod|chown|ln|mklink|sed|perl|dd|unlink|rmtree|gunzip)\b"
-          r"|\bgit\s+(checkout-index|read-tree)\b|(?:^\s*|[;&|(]\s*|\bsudo\s+|\bcommand\s+)install\s+\S"
+          r"|(?:(?:^|[;&|(\n])\s*(?:[\w.]+=\S*\s+)*|\b(?:sudo|doas|command|exec|nohup|nice|time|env)\s+)"
+          r"(?:[^\s;&|()<>]*/)?patch(?:\.exe)?\s+\S"
+          r"|\bgit\s+(checkout-index|read-tree)\b|(?:(?:^|[;&|(])\s*(?:[\w.]+=\S*\s+)*"
+          r"|\b(?:sudo|doas|command|exec|nohup|nice|ionice|time|timeout|stdbuf|env)\b"
+          r"(?:\s+(?:-[ucsnkpgd]|--(?:unset|chdir|split-string|signal|kill-after|adjustment|user|group))\s+\S+"
+          r"|\s+(?!(?:[^\s;&|()<>]*/)?(?:pip\d*|npm|pnpm|yarn|make|apt|apt-get|brew|choco|winget|scoop|cargo|go"
+          r"|gem|poetry|uv|conda|dotnet|py|python(?:\d[\d.]*)?)(?:\.exe)?(?=\s|$))\S+)*?\s+)"
+          r"(?:[^\s;&|()<>]*/)?install(?:\.exe)?\s+\S"
           r"|\b(remove|move|rename|copy|set|clear|new)-item\b|\b(set|add|clear)-content\b|\bout-file\b"
           r"|\bopen\([^)]*,\s*(mode\s*=\s*)?[rwabxt+]*[wax+][rwabxt+]*\s*[,)]"
           r"|\.write\(|write_text|write_bytes|os\.replace|os\.rename|os\.remove)")
@@ -1006,7 +1138,8 @@ ASK_RULES: list[tuple[str, str]] = [
     ("basetemp", r"(?<!\S)--basetemp(?==|\s|$)"),
     ("git-commit", r"\bgit\s+commit\b"),
     ("git-push", r"\bgit\s+push\b"),
-    ("git-history", r"\bgit\s+(merge|rebase|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash|replace)\b"
+    ("git-history", r"\bgit\s+(merge|rebase|pull|cherry-pick|revert|tag|am|apply|reset|restore|rm|stash"
+                    r"|replace)\b"
                     r"|\bgit\s+checkout\s+(--|\.)|\bgit\s+branch\s+(-d|-m|--delete|--move)\b"
                     r"|\bgit\s+checkout\s+[^;&|]*\s--(\s|$)|\bgit\s+worktree\s+(remove|move|prune)\b"
                     r"|\bgit\s+branch\s+([^;&|]*\s)?(-f|--force)\b|\bgit\s+(update-ref|symbolic-ref)\b"),
@@ -1539,14 +1672,22 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
             return Decision(DENY, "protected-path", "command would change a protected path")
     sure, maybe = _write_destinations(normalize(_join_quoted(cmd)))
     rootn = str(root).replace("\\", "/").lower().rstrip("/")
-    line = normalize(_join_quoted(cmd))
+    # for placing writes, an unquoted newline separates commands like `;` (normalize() makes it a space);
+    # a backslash-newline is a continuation, read by the Bash-decoded check
+    line = normalize(re.sub(r"(?<!\\)\n", " ; ", _join_quoted(cmd)))
 
-    def placed(w: str) -> tuple[str, str] | None:
-        at = line.find(w)
-        return _destination_any(w, _command_bases(line, root, cwd, at if at >= 0 else None), rootn)
+    def placed(w: str, expand: bool = False) -> tuple[str, str] | None:
+        ats: list[int | None] = [m.start() for m in re.finditer(re.escape(w), line)] or [None]
+        bases: list[str | None] = []
+        for at in ats:
+            for b in _command_bases(line, root, cwd, at):
+                if b not in bases:
+                    bases.append(b)
+        return _destination_any(w, bases, rootn, expand)
 
     sure_d = [d for w in sure if (d := placed(w)) is not None]
-    maybe_d = [d for w in maybe if (d := placed(w)) is not None]
+    sure_d += [(ASK, "rule-file") for w in sure if re.search(r"[*?\[]", w)]  # a glob may expand to a rule file
+    maybe_d = [d for w in maybe if (d := placed(w, expand=True)) is not None]
     for action, rule in sure_d + maybe_d:
         if action == DENY:
             return Decision(DENY, rule, "command would write a protected path or git internals")
@@ -1749,16 +1890,69 @@ def _compound_protected_mutation(raw: str, bash: bool) -> bool:
     return any(_protected_mutation_operand(words) for words in parsed if words is not None)
 
 
+def _bash_unescaped(cmd: str) -> str:
+    """cmd with Bash backslash escapes decoded: outside quotes a backslash before a character is dropped
+    (an escaped space is kept as it is, which _join_quoted keeps as one word); inside double quotes only a
+    backslash before $, backtick, double quote or backslash is dropped; single quotes keep everything."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        nxt = cmd[i + 1] if i + 1 < len(cmd) else ""
+        if quote == "'":
+            quote = "" if ch == "'" else quote
+        elif ch == "\\" and nxt == "\n":
+            i += 2  # a line continuation: Bash removes both characters (`> \<newline>CLAUDE.md`)
+            continue
+        elif ch == "\\" and nxt:
+            if quote == "" and nxt != " ":
+                out.append(nxt)
+                i += 2
+                continue
+            if quote == '"' and nxt in '$`"\\':
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch + nxt)
+            i += 2
+            continue
+        elif ch == "$" and quote == "" and nxt in "'\"":
+            i += 1  # $'...' and $"..." quote like '...' and "..."
+            continue
+        elif ch in "'\"" and quote in ("", ch):
+            quote = "" if quote == ch else ch
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# rules about the paths a command writes or opens: the only ones the Bash-decoded re-check may tighten
+_DECODED_RULES = frozenset({"protected-path", "rule-file", "raw-or-git", "locked", "claude-settings", "env",
+                            "frozen", "prereg-protected", "protected-edit", "task-contract", "protected-word"})
+
+
 def check_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: bool = True) -> Decision:
     """The decision for a command line. A git invocation with global options is checked once more
-    rebuilt without them, and the stricter decision wins."""
+    rebuilt without them, and a Bash command with a backslash once more as Bash decodes it
+    (CLAUDE\\.md is CLAUDE.md); the stricter decision wins."""
     first = _check_command_once(cmd, root, cwd, bash)
-    for plain in [] if first.action == DENY else _git_without_globals(cmd):
+    decoded = _bash_unescaped(cmd) if bash and ("\\" in cmd or "$'" in cmd or '$"' in cmd) else cmd
+    extra = [decoded] if decoded != cmd else []
+    plain_forms = [(p, False) for p in _git_without_globals(cmd)]
+    plain_forms += [(d, True) for d in extra] + [(p, True) for d in extra for p in _git_without_globals(d)]
+    for plain, is_decoded in [] if first.action == DENY else plain_forms:
         again = _check_command_once(plain, root, cwd, bash)
+        if is_decoded and again.rule not in _DECODED_RULES:
+            continue  # the decoded form is read for the paths it writes only
         if again.action == DENY or (again.action == ASK and first.action == PASS):
             first = again
             if first.action == DENY:
                 break
+    if first.action == PASS and bash and re.search(r"\$'(?:[^'\\]|\\.)*\\", cmd):
+        sure, maybe = _write_destinations(normalize(_join_quoted(decoded)))
+        if sure or maybe:
+            return Decision(ASK, "rule-file", "a written path in $'...' with an escape the guard does not decode")
     return first
 
 
