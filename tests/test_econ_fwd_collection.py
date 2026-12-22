@@ -874,7 +874,9 @@ def test_cli_registration_econ_fwd_commands():
     existing = {"scan", "diagnose", "book", "simulate", "record", "clock-monitor", "record-verify", "replay-check",
                 "candles-pull", "candles-verify", "research-v06-sim", "bars-export", "backtest", "backtest-segment",
                 "backtest-verify", "backtest-report", "backtest-report-verify", "econ-screen-prepare",
-                "econ-screen-run", "econ-screen-measure", "research-build", "research-stats", "research-final"}
+                "econ-screen-run", "econ-screen-measure", "research-build", "research-stats", "research-final",
+                # added later by LT-FWD-01 (lt_fwd_commands.register)
+                "lt-fwd-init", "lt-fwd-snapshot", "lt-fwd-collect", "lt-fwd-record"}
     assert set(sub.choices) == existing | names  # the earlier command list is unchanged; only the 8 are added
 
 

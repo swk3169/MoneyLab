@@ -1,0 +1,1017 @@
+"""LT-FWD-01 recorder (preregistration docs/research_lowturn_preregistration.md, "기록기와 운영 기준").
+
+Upbit public REST only: GET /v1/orderbook and the candle endpoints. No API key, no order, no account call.
+Three steps, each a separate command run on its own schedule:
+
+- snapshot  00:59:00-00:59:59 UTC: KRW-BTC best bid / best ask with the server time and the receive time.
+- collect   after 01:05 UTC: confirmed daily and hourly candles, through `pull_to_store` (one pull per interval).
+- record    after collect: the decision, fill, measurement and status records of every cell for each record date
+            since the last end state (recovering missed dates first), the end state, and the daily hash file.
+
+Every file is created new (`atomic_create_new_bytes`); nothing is overwritten or deleted. A record states its inputs
+(every pull directory with the SHA-256 of its pull.json), the end-state file it started from and the code commit,
+so the day can be recomputed (G4). Layout (relative to the data roots):
+
+    <raw>/upbit/lt_fwd_01_orderbook[-fixture]/<UTC date>/<UTC stamp>.body       response bytes as received
+    <raw>/upbit/lt_fwd_01_orderbook[-fixture]/<UTC date>/<UTC stamp>.json       request, headers, parse, validity
+    <raw>/upbit/lt_fwd_01_candles[-fixture]/<interval>_<market>_<UTC stamp>/    candles-pull layout (pull.json, pages)
+    <processed>/lt_fwd_01[-fixture]/start.json                                  mode and R (create-new, once)
+    <processed>/lt_fwd_01[-fixture]/records/<record date>/run_<stamp>.json      records of that date
+    <processed>/lt_fwd_01[-fixture]/records/<record date>/end_state_<stamp>.json
+    <processed>/lt_fwd_01[-fixture]/hashes/<UTC date>/daily_hashes_<stamp>.json SHA-256 of every file made that day
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from email.utils import format_datetime
+from pathlib import Path
+from typing import Any
+
+import requests
+from requests.structures import CaseInsensitiveDict
+
+from moneylab.backtest import lt_fwd as lf
+from moneylab.backtest.data import BarSeries, provenance_for
+from moneylab.backtest.econ_fwd import in_forbidden_window
+from moneylab.core.http import HttpClient
+from moneylab.domain.bars import Bar, utc_iso
+from moneylab.providers.upbit.bar_export import candle_to_bar
+from moneylab.providers.upbit.candle_store import (
+    PULL_FILE,
+    SETTING_KEYS,
+    StoredPageClient,
+    pull_to_store,
+    verify_candle_pull,
+)
+from moneylab.providers.upbit.candles import UpbitCandleClient, pull_candles
+from moneylab.providers.upbit.endpoints import REST_BASE_URL
+from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file
+
+SCHEMA = "moneylab.lt_fwd_01.recorder/1"
+MODES = ("trial", "study", "fixture")  # trial = DRY_RUN before R; study = from R; fixture = synthetic, offline
+ORDERBOOK_PATH = "/v1/orderbook"
+SNAPSHOT_MINUTE = (0, 59)
+RECORD_NOT_BEFORE = timedelta(hours=1, minutes=5)
+DAILY_RECENT_DAYS = 3
+HOURLY_RECENT_HOURS = 48
+LOOKBACK_DAYS = 230  # >= 200 daily closes for A and the readiness check [R - 200 d, R)
+LOOKBACK_HOURS = 24 * 202  # the readiness check's 4,800 hourly buckets plus margin
+STAMP = "%Y%m%dT%H%M%S%fZ"
+
+
+class RecorderError(ValueError):
+    """A step that must not run, or input it cannot use."""
+
+
+def _now_utc(t: datetime) -> datetime:
+    if t.tzinfo is None:
+        raise RecorderError("times must be timezone-aware UTC")
+    return t.astimezone(UTC)
+
+
+def _stamp(t: datetime) -> str:
+    return t.strftime(STAMP)
+
+
+def _create(path: Path, data: bytes) -> Path:
+    """Create-new (never overwrites); the parent directory is made first. An existing file raises
+    FileExistsError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return atomic_create_new_bytes(path, data)
+    except CreateNewError as exc:
+        if isinstance(exc.cause, FileExistsError):
+            raise FileExistsError(str(path)) from exc
+        raise
+
+
+def _json_bytes(doc: Any) -> bytes:
+    return (json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class Roots:
+    raw: Path
+    processed: Path
+    mode: str
+
+    @property
+    def suffix(self) -> str:
+        """Raw data: real (trial and study share it) or synthetic."""
+        return "-fixture" if self.mode == "fixture" else ""
+
+    @property
+    def orderbook(self) -> Path:
+        return self.raw / "upbit" / f"lt_fwd_01_orderbook{self.suffix}"
+
+    @property
+    def candles(self) -> Path:
+        return self.raw / "upbit" / f"lt_fwd_01_candles{self.suffix}"
+
+    @property
+    def study(self) -> Path:
+        """Records: the DRY_RUN trial and the study never share a directory."""
+        return self.processed / ("lt_fwd_01" + {"fixture": "-fixture", "trial": "-trial"}.get(self.mode, ""))
+
+
+# --- synthetic sources (--source fixture) ---------------------------------------------------------------------
+
+FIXTURE_SPEC = {"day": {"first_start": "2025-01-01T00:00:00Z", "open": "50000000", "step": "20000"},
+                "hour": {"first_start": "2025-01-01T00:00:00Z", "open": "50000000", "step": "800"}}
+
+
+def fixture_candle_client(now: datetime) -> UpbitCandleClient:
+    """SYNTHETIC candles up to `now` (a straight line); no network."""
+    from moneylab.providers.upbit.candle_fixture import CandleFixture
+    rows = {iv: CandleFixture._rows(lf.MARKET, iv, spec, now) for iv, spec in FIXTURE_SPEC.items()}
+    fx = CandleFixture(Path("synthetic-lt-fwd-01"), lf.MARKET, now, False, rows)
+    return UpbitCandleClient(HttpClient(REST_BASE_URL, session=fx.session()), sleep=lambda s: None,
+                             utcnow=lambda: now)
+
+
+class FixtureBookSession(requests.Session):
+    """SYNTHETIC /v1/orderbook answer stamped with the clock's time; no network."""
+
+    def __init__(self, utcnow: Callable[[], datetime]):
+        super().__init__()
+        self.utcnow = utcnow
+
+    def request(self, method, url, params=None, **kwargs):  # type: ignore[no-untyped-def,override]
+        ms = int(_now_utc(self.utcnow()).timestamp() * 1000)
+        r = requests.Response()
+        r.status_code, r.url = 200, url
+        r._content = ('[{"market":"KRW-BTC","timestamp":%d,"orderbook_units":[{"ask_price":50001000.0,'
+                      '"bid_price":50000000.0,"ask_size":0.1,"bid_size":0.1}]}]' % ms).encode("utf-8")
+        r.headers = CaseInsensitiveDict({"Date": format_datetime(_now_utc(self.utcnow()), usegmt=True)})
+        return r
+
+
+# --- start record ---------------------------------------------------------------------------------------------
+
+def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
+    """start.json (create-new): the mode and R; the first record date is R + 1. trial records are DRY_RUN."""
+    if roots.mode not in MODES:
+        raise RecorderError(f"mode must be one of {MODES}")
+    cal = lf.Calendar(r_day)
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "prereg_sha256": lf.PREREG_SHA256, "mode": roots.mode,
+           "label": "DRY_RUN" if roots.mode == "trial" else ("NOT_EVIDENCE" if roots.mode == "fixture" else "STUDY"),
+           "r_day": utc_iso(cal.r_day), "j0": utc_iso(cal.j0), "created_utc": utc_iso(_now_utc(now)),
+           "code_commit": code_commit}
+    return _create(roots.study / "start.json", _json_bytes(doc))
+
+
+def load_start(roots: Roots) -> tuple[dict[str, Any], lf.Calendar]:
+    path = roots.study / "start.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecorderError(f"cannot read {path}: {exc}") from exc
+    if doc.get("study") != lf.STUDY_ID or doc.get("mode") != roots.mode \
+            or doc.get("prereg_sha256") != lf.PREREG_SHA256:
+        raise RecorderError(f"{path} is not a {lf.STUDY_ID} {roots.mode} start record of the frozen preregistration")
+    return doc, lf.Calendar(datetime.fromisoformat(doc["r_day"].replace("Z", "+00:00")))
+
+
+# --- order-book snapshot --------------------------------------------------------------------------------------
+
+def parse_orderbook(body: bytes) -> dict[str, Any]:
+    """Best bid / ask and the server time of a REST /v1/orderbook response. UNVERIFIED: the structure (a list
+    of one object with market, timestamp in ms and orderbook_units[0].bid_price / ask_price) follows the
+    documentation and the verified WebSocket message, not a stored real REST response; the body is kept as
+    received so it can be parsed again once a real response has been checked (CLAUDE.md rule 5)."""
+    doc = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=Decimal)
+    if not isinstance(doc, list) or len(doc) != 1 or not isinstance(doc[0], dict):
+        raise RecorderError("orderbook response is not a list of one object")
+    o = doc[0]
+    units = o.get("orderbook_units")
+    if o.get("market") != lf.MARKET or not isinstance(units, list) or not units or not isinstance(units[0], dict):
+        raise RecorderError("orderbook response lacks market or orderbook_units")
+    bid, ask, ts = units[0].get("bid_price"), units[0].get("ask_price"), o.get("timestamp")
+    if not all(isinstance(v, Decimal) and v > 0 for v in (bid, ask, ts)):
+        raise RecorderError("orderbook best bid, best ask or timestamp is missing or not positive")
+    assert isinstance(ts, Decimal)
+    return {"best_bid": str(bid), "best_ask": str(ask), "server_ms": int(ts)}
+
+
+STOP_STATUSES = (401, 403, 451)  # CLAUDE.md: never retried; the step stops at once
+
+
+def snapshot_valid(server_ms: int, date: datetime) -> bool:
+    """Server time in [date 00:59:00.000, date 00:59:59.999] UTC."""
+    t = datetime.fromtimestamp(server_ms / 1000, UTC)
+    return t.date() == date.date() and (t.hour, t.minute) == SNAPSHOT_MINUTE
+
+
+def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime]) -> tuple[Path, dict[str, Any]]:
+    """One GET /v1/orderbook?markets=KRW-BTC; the body and its meta are written whatever the outcome."""
+    sent = _now_utc(utcnow())
+    resp = client.request("GET", ORDERBOOK_PATH, params={"markets": lf.MARKET})
+    received = _now_utc(utcnow())
+    body = bytes(resp.content or b"")
+    meta: dict[str, Any] = {"schema": SCHEMA, "kind": "orderbook_snapshot", "mode": roots.mode,
+                            "url": ORDERBOOK_PATH, "params": {"markets": lf.MARKET}, "sent_utc": utc_iso(sent),
+                            "received_utc": utc_iso(received), "status_code": resp.status_code,
+                            "server_date": resp.headers.get("Date"), "body_sha256": None, "parsed": None,
+                            "parse_error": None, "valid": False,
+                            "structure": "UNVERIFIED (documentation and WebSocket message; no stored REST capture)"}
+    day_dir = roots.orderbook / received.strftime("%Y-%m-%d")
+    stamp = _stamp(received)
+    body_path = _create(day_dir / f"{stamp}.body", body)
+    meta["body_sha256"] = sha256_file(body_path)
+    if resp.status_code == 200:
+        try:
+            meta["parsed"] = parse_orderbook(body)
+            meta["valid"] = snapshot_valid(meta["parsed"]["server_ms"], sent)
+        except (RecorderError, ValueError, UnicodeDecodeError) as exc:
+            meta["parse_error"] = f"{type(exc).__name__}: {exc}"
+    meta_path = _create(day_dir / f"{stamp}.json", _json_bytes(meta))
+    return meta_path, meta
+
+
+def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime],
+                    sleep: Callable[[float], None], attempts_at: tuple[int, ...] = (2, 20, 40)) -> list[dict[str, Any]]:
+    """Attempts at 00:59:02, :20 and :40 UTC (local clock) until one is valid. Refuses outside 00:58-00:59.
+    At most one request per slot: a slot is skipped when the next slot has also passed (a late start or a slow
+    response), so a late run makes one catch-up request for the latest passed slot, never a burst."""
+    now = _now_utc(utcnow())
+    if (now.hour, now.minute) not in ((0, 58), SNAPSHOT_MINUTE):
+        raise RecorderError(f"snapshot runs at 00:58-00:59 UTC, not {utc_iso(now)}")
+    base = now.replace(minute=59, second=0, microsecond=0)
+    out = []
+    for i, sec in enumerate(attempts_at):
+        later = attempts_at[i + 1:]
+        if later and _now_utc(utcnow()) >= base + timedelta(seconds=later[0]):
+            continue  # this slot and the next have passed: take the latest one only
+        wait = (base + timedelta(seconds=sec) - _now_utc(utcnow())).total_seconds()
+        if wait > 0:
+            sleep(wait)
+        if _now_utc(utcnow()) >= base + timedelta(minutes=1):
+            break
+        out.append(take_snapshot(client, roots, utcnow=utcnow)[1])
+        if out[-1]["status_code"] in STOP_STATUSES:
+            raise RecorderError(f"HTTP {out[-1]['status_code']} from {ORDERBOOK_PATH}: stopped, not retried "
+                                "(the response is kept; the cause is not assumed)")
+        if out[-1]["valid"]:
+            break
+    return out
+
+
+# --- candles --------------------------------------------------------------------------------------------------
+
+def collect_plan(now: datetime, *, lookback: bool) -> list[dict[str, Any]]:
+    """The two pulls of one collect run: confirmed daily and hourly buckets up to the current bucket."""
+    now = _now_utc(now)
+    day_end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    hour_end = now.replace(minute=0, second=0, microsecond=0)
+    days = LOOKBACK_DAYS if lookback else DAILY_RECENT_DAYS
+    hours = LOOKBACK_HOURS if lookback else HOURLY_RECENT_HOURS
+    return [{"interval": "day", "start": day_end - days * lf.DAY, "end": day_end},
+            {"interval": "hour", "start": hour_end - timedelta(hours=hours), "end": hour_end}]
+
+
+def check_collect_time(now: datetime, *, lookback: bool = True) -> None:
+    """Blocked windows (00:00-00:05 UTC, the first 3 minutes of an hour) for every request; a daily (not
+    lookback) collection also waits for 01:05 UTC, after the E0 bar and M_k are confirmed."""
+    now = _now_utc(now)
+    if in_forbidden_window(now):
+        raise RecorderError(f"{utc_iso(now)} is in a blocked window (00:00-00:05 UTC or the first 3 minutes of "
+                            "an hour)")
+    if not lookback and now < now.replace(hour=0, minute=0, second=0, microsecond=0) + RECORD_NOT_BEFORE:
+        raise RecorderError(f"a daily collection runs after 01:05 UTC, not {utc_iso(now)}")
+
+
+def pages_needed(plan: dict[str, Any], page_count: int = 200) -> int:
+    """Pages a pull may need: one per page_count buckets, plus one (a page can end exactly at the start)."""
+    step = lf.DAY if plan["interval"] == "day" else timedelta(hours=1)
+    return -(-((plan["end"] - plan["start"]) // step) // page_count) + 1
+
+
+class WindowGuardSession(requests.Session):
+    """Checks the blocked windows before every request (pages and retries included)."""
+
+    def __init__(self, utcnow: Callable[[], datetime]):
+        super().__init__()
+        self.utcnow = utcnow
+
+    def request(self, method, url, *args, **kwargs):  # type: ignore[no-untyped-def,override]
+        check_collect_time(self.utcnow())
+        return super().request(method, url, *args, **kwargs)
+
+
+def guarded_candle_client(timeout: float, user_agent: str,
+                          utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> UpbitCandleClient:
+    """The live candle client: public GET only, the blocked windows checked before each request."""
+    return UpbitCandleClient(HttpClient(REST_BASE_URL, timeout=timeout, retries=0, user_agent=user_agent,
+                                        session=WindowGuardSession(utcnow)))
+
+
+def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
+            utcnow: Callable[[], datetime]) -> list[dict[str, Any]]:
+    check_collect_time(now, lookback=lookback)
+    plans = collect_plan(now, lookback=lookback)
+    short = [f"{p['interval']} needs {pages_needed(p)}" for p in plans if pages_needed(p) > max_pages]
+    if short:
+        raise RecorderError(f"--max-pages {max_pages} is too small ({', '.join(short)} pages); nothing requested")
+    provenance = "fixture" if roots.mode == "fixture" else "real"
+    out = []
+    for p in plans:
+        pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
+                                    provenance=provenance, origin=f"{lf.STUDY_ID} collect", max_pages=max_pages,
+                                    utcnow=utcnow)
+        out.append({"interval": p["interval"], "dir": store.dir.name, "candles": len(pull.candles)})
+    return out
+
+
+def read_pull(pull_dir: Path) -> tuple[dict[str, Any], list[Bar], str]:
+    """(pull.json, its closed candles as bars, SHA-256 of pull.json): verify, then replay the stored pages
+    with the stored settings, as export_bars does. A pull that does not verify is refused."""
+    rep = verify_candle_pull(pull_dir)
+    if not rep.ok:
+        raise RecorderError(f"{pull_dir.name}: candles-verify failed: {rep.problems}")
+    doc = json.loads((pull_dir / PULL_FILE).read_text(encoding="utf-8"))
+    metas = [json.loads((pull_dir / "pages" / f"{p['index']:04d}.meta.json").read_text(encoding="utf-8"))
+             for p in doc["pages"]]
+    replay = pull_candles(StoredPageClient(pull_dir, metas), doc["market"], doc["interval"],  # type: ignore[arg-type]
+                          datetime.fromisoformat(doc["requested_start"].replace("Z", "+00:00")),
+                          datetime.fromisoformat(doc["requested_end"].replace("Z", "+00:00")),
+                          **{k: doc["settings"][k] for k in SETTING_KEYS})
+    return doc, [candle_to_bar(c) for c in replay.candles], sha256_file(pull_dir / PULL_FILE)
+
+
+_PULL_DIR = re.compile(r"^(day|hour)_KRW-BTC_(\d{8}T\d{6})(\d{6})?Z$")  # candle_store names, with microseconds
+
+
+def _pull_created(name: str) -> datetime:
+    m = _PULL_DIR.match(name)
+    assert m is not None
+    return datetime.strptime(m.group(2) + (m.group(3) or "000000"), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
+
+
+@dataclass
+class Inputs:
+    daily: BarSeries
+    hourly: BarSeries
+    pulls: list[dict[str, Any]]  # name, interval, pull_json_sha256, candles
+    conflicts: list[str]  # "<interval> <start>": different values in two pulls, left out (decision D7)
+    excluded: list[dict[str, Any]]  # pull directories not used, with the reason (kept on disk as evidence)
+
+
+def _bar_valid(b: Bar) -> bool:
+    return 0 < b.low <= min(b.open, b.close) and max(b.open, b.close) <= b.high
+
+
+def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None) -> Inputs:
+    """Every complete pull under the study's candle root that finished before `before` and matches the mode's
+    provenance, merged by bucket. Identical duplicates collapse; a bucket whose pulls disagree, or an invalid
+    bar, is left out and listed. A failed or unfinished pull is listed as excluded and not used (D7).
+    `only` (replay, D14): exactly these pull directories, the run's recorded list; any other pull found later
+    (a restore, a clock correction) is not an input of that run, and a named pull that is not usable stops."""
+    by: dict[str, dict[datetime, Bar | None]] = {"day": {}, "hour": {}}
+    pulls: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    conflicts = []
+    want = "fixture" if roots.mode == "fixture" else "real"
+    for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
+        if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
+            continue
+        if not (d / PULL_FILE).exists():
+            excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
+            continue
+        try:
+            head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            excluded.append({"dir": d.name, "reason": f"unreadable pull.json: {exc}"})
+            continue
+        finished = head.get("finished_utc")
+        if head.get("status") != "complete" or not finished:
+            excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
+            continue
+        if datetime.fromisoformat(str(finished).replace("Z", "+00:00")) >= before:
+            continue  # finished after this run started: not an input of this run
+        if (head.get("provenance"), head.get("market"), head.get("interval")) != (want, lf.MARKET,
+                                                                                 d.name.split("_")[0]):
+            raise RecorderError(f"{d.name}: provenance {head.get('provenance')!r}, market or interval does not "
+                                f"match the {roots.mode} candle root")
+        doc, bars, sha = read_pull(d)
+        pulls.append({"dir": d.name, "interval": doc["interval"], "pull_json_sha256": sha, "candles": len(bars)})
+        for b in bars:
+            have = by[doc["interval"]].get(b.start_utc, b)
+            if have is None or have != b or not _bar_valid(b):
+                conflicts.append(f"{doc['interval']} {utc_iso(b.start_utc)}")
+                by[doc["interval"]][b.start_utc] = None
+            else:
+                by[doc["interval"]][b.start_utc] = b
+    if only is not None and {p["dir"] for p in pulls} != only:
+        raise RecorderError(f"recorded input pulls are not all usable: {sorted(only - {p['dir'] for p in pulls})}")
+    kind = "synthetic" if roots.mode == "fixture" else "real"
+    series = {}
+    for iv in ("day", "hour"):
+        bars = sorted((b for b in by[iv].values() if b is not None), key=lambda b: b.start_utc)
+        if not bars:
+            raise RecorderError(f"no {iv} candles under {roots.candles}: run lt-fwd-collect first")
+        series[iv] =BarSeries.build(bars, provenance_for(bars, kind, f"{lf.STUDY_ID} pulls"))
+    return Inputs(series["day"], series["hour"], pulls, sorted(set(conflicts)), excluded)
+
+
+# --- records --------------------------------------------------------------------------------------------------
+
+def _read_json(f: Path) -> dict[str, Any]:
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecorderError(f"cannot read {f}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise RecorderError(f"{f} is not a JSON object")
+    return doc
+
+
+def _files(base: Path, pattern: str = "*") -> list[Path]:
+    """Every file under `base` whose name matches `pattern`, sorted. Strict (D14): Path.rglob hides scanning
+    errors (an unreadable directory looks empty), so evidence is listed with os.walk and any error stops the
+    recorder. Only a base that does not exist is empty."""
+    try:
+        os.stat(base)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot read {base}: {exc}") from exc
+
+    def fail(exc: OSError) -> None:
+        raise RecorderError(f"integrity: cannot list {exc.filename}: {exc}") from exc
+
+    out = [Path(d) / n for d, _, names in os.walk(base, onerror=fail) for n in names if fnmatch.fnmatch(n, pattern)]
+    return sorted(out)
+
+
+def _manifests(roots: Roots) -> list[tuple[Path, dict[str, Any]]]:
+    return [(f, _read_json(f)) for f in _files(roots.study / "hashes", "daily_hashes_*.json")]
+
+
+def _listed(roots: Roots) -> dict[str, str]:
+    """Every file path listed in the study's daily hash files, with its SHA-256."""
+    out: dict[str, str] = {}
+    for _, doc in _manifests(roots):
+        for item in doc.get("files", []):
+            out.setdefault(item["path"], item["sha256"])
+    return out
+
+
+def _abs(rel: str, roots: Roots) -> Path:
+    name, _, rest = rel.partition("/")
+    return (roots.raw if name == "raw" else roots.processed) / rest
+
+
+def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any], dict[str, str]]]:
+    """The study's commit markers (D14) with the files of the hash file each names. A marker is written after
+    its hash file; a run without one (stopped, or overlapping and refused) has no committed records. Every
+    marker a later hash file lists must still exist with the same bytes (a lost or edited marker stops the
+    recorder); only the newest marker(s), which no hash file lists yet, rest on their own hash file's check."""
+    base = roots.study / "hashes"
+    for rel, sha in listed.items():
+        if rel.startswith(_rel(base, roots) + "/") and Path(rel).name.startswith("published_"):
+            p = _abs(rel, roots)
+            if not p.is_file() or sha256_file(p) != sha:
+                raise RecorderError(f"integrity: commit marker {rel} is missing or changed")
+    out = []
+    for f in _files(base, "published_*.json"):
+        doc = _read_json(f)
+        # the marker's own fields agree with its name and place (the stamp is the clock read for it): an edited
+        # newest marker, which no hash file lists yet, is caught where it contradicts them (D14)
+        try:
+            published = _parse(str(doc.get("published_utc")))
+        except ValueError:
+            published = None
+        runs = doc.get("runs")
+        if doc.get("schema") != SCHEMA or doc.get("study") != lf.STUDY_ID or published is None \
+                or f.name[len("published_"):][:15] != published.strftime("%Y%m%dT%H%M%S") \
+                or f.parent.name != published.strftime("%Y-%m-%d") \
+                or not isinstance(runs, list) or not runs \
+                or not all(isinstance(r, list) and len(r) == 2 for r in runs):
+            raise RecorderError(f"integrity: commit marker {f.name} does not match its name, place or schema")
+        man = _abs(doc.get("manifest", ""), roots)
+        if not man.is_file() or sha256_file(man) != doc.get("manifest_sha256"):
+            raise RecorderError(f"integrity: the hash file named by {f.name} is missing or changed")
+        files = {item["path"]: item["sha256"] for item in _read_json(man).get("files", [])}
+        out.append((doc, files))
+    return out
+
+
+def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], str, Path]]:
+    """(end state, run, publication time, end-state path) of every committed run, after checking its evidence.
+    A committed end state or run file that is missing, changed, unlisted or not of the same run stops the
+    recorder: a broken record is reported, never skipped (prereg G4). The start record must be the one every
+    committed run was made under (and, once a hash file lists it, the listed bytes): the study clock is never
+    restarted (prereg) and a changed R or start provenance is a G4 mismatch."""
+    listed = _listed(roots)
+    start = roots.study / "start.json"
+    start_sha = sha256_file(start) if start.is_file() else None
+    start_rel = _rel(start, roots)
+    if start_rel in listed and listed[start_rel] != start_sha:
+        raise RecorderError("integrity: start.json differs from the bytes a hash file lists")
+    out = []
+    for c, files in _commits(roots, listed):
+        for end_rel, run_rel in c.get("runs", []):
+            end_path, run_path = _abs(end_rel, roots), _abs(run_rel, roots)
+            for rel, p in ((end_rel, end_path), (run_rel, run_path)):
+                # listed in the hash file of this very commit, with the same bytes
+                if not p.is_file() or files.get(rel) != sha256_file(p):
+                    raise RecorderError(f"integrity: committed file {rel} is missing, not in its commit's hash "
+                                        "file, or changed")
+            doc, run = _read_json(end_path), _read_json(run_path)
+            if doc.get("run_file") != run_rel or doc.get("run_sha256") != sha256_file(run_path) \
+                    or run.get("record_date") != doc.get("record_date") or run.get("run_utc") != doc.get("run_utc") \
+                    or run.get("study") != lf.STUDY_ID or doc.get("study") != lf.STUDY_ID:
+                raise RecorderError(f"integrity: {end_rel} and {run_rel} do not belong to the same run")
+            if run.get("start_record_sha256") != start_sha:
+                raise RecorderError(f"integrity: {run_rel} was made under another start.json (the study clock "
+                                    "is never restarted)")
+            out.append((doc, run, str(c["published_utc"]), end_path))
+    _check_surviving_predecessors(roots, {_rel(r[3], roots) for r in out})
+    return out
+
+
+def _check_surviving_predecessors(roots: Roots, committed_ends: set[str]) -> None:
+    """A run starts only from committed end states (or from its own batch's earlier dates). So a surviving run
+    record whose start_states names an end state that is not committed now proves lost history: a restore
+    without hashes/, or a stale hashes/ with newer records. The recorder stops instead of starting the cells
+    again from J0 (D14). An interrupted first run (all start states null) or an unpublished batch that starts
+    from its own files is not such evidence."""
+    for run_path in _files(roots.study / "records", "run_*.json"):
+        run = _read_json(run_path)
+        batch = run_path.name[len("run_"):]
+        for src in (run.get("start_states") or {}).values():
+            if not src:
+                continue
+            ref = str(src.get("file", ""))
+            if ref in committed_ends or Path(ref).name == f"end_state_{batch}":
+                continue
+            raise RecorderError(f"integrity: {_rel(run_path, roots)} started from {ref}, which is no longer a "
+                                "committed end state (a restore without its hash files?)")
+
+
+def _cell_good(key: str, run: dict[str, Any], published: str) -> bool:
+    """An end-state cell of a committed run may start the next run (D14): a recovery run's cells, or an
+    original's cell whose commit was published within the record date (prereg G1: the hash file made that day)
+    and, for a judged candidate cell, whose candidate was recorded (or no longer required). Candidates are
+    judged one by one (prereg G1 per candidate)."""
+    if run["recovered"]:
+        return True
+    if published[:10] != run["record_date"][:10]:
+        return False  # published after the record date
+    strategy, scenario = key.split("/")
+    if strategy in lf.CANDIDATES and scenario == lf.SCENARIO_JUDGED:
+        return run["g1"].get(strategy, {}).get("recorded", True) is not False
+    return True
+
+
+def committed_inputs_problems(committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]],
+                              inputs: Inputs) -> list[str]:
+    """Pulls a committed run used that are no longer available with the same pull.json SHA-256 (deleted,
+    unreadable, no longer complete, or changed). Accepted evidence is never dropped silently: the caller stops
+    (prereg G4). A pull no committed run used may still be excluded as unfinished or failed (D7)."""
+    have = {p["dir"]: p["pull_json_sha256"] for p in inputs.pulls}
+    used: dict[str, str] = {}
+    for _, run, _, _ in committed:
+        for p in run.get("inputs", []):
+            used.setdefault(p["dir"], p["pull_json_sha256"])
+    return sorted(d for d, sha in used.items() if have.get(d) != sha)
+
+
+def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]] | None = None
+                     ) -> dict[str, tuple[Path, str, dict[str, Any]]]:
+    """For every cell: (end-state file, record date, cell state) of its latest good committed end state (latest
+    record date, then latest run). Each cell has its own checkpoint, so recovering one candidate never recomputes
+    another candidate's complete originals. A record date's accepted state can span several files; the run
+    record's start_states names them per cell."""
+    runs = sorted(_committed_runs(roots) if committed is None else committed,
+                  key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
+    out: dict[str, tuple[Path, str, dict[str, Any]]] = {}
+    for doc, run, published, path in runs:
+        for key, cell in doc["cells"].items():
+            if key not in out and _cell_good(key, run, published):
+                out[key] = (path, doc["record_date"], cell)
+    return out
+
+
+class StudyLock:
+    """One record run per study at a time (D14): a create-new lock file, removed when the run ends. A lock left
+    by a stopped run is not taken over: the operator checks that no run is active and removes it."""
+
+    def __init__(self, roots: Roots):
+        self.path = roots.study / "record.lock"
+
+    def __enter__(self) -> StudyLock:
+        try:
+            _create(self.path, _json_bytes({"pid": os.getpid(), "started_utc": utc_iso(datetime.now(UTC))}))
+        except FileExistsError as exc:
+            raise RecorderError(f"another record run holds {self.path} (or a stopped run left it): check that "
+                                "no run is active, then remove the file") from exc
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+# required fields of the four G1 items by status ("일별 기록 항목과 상태 값"); a missing, null or empty field,
+# or a status not in the table, makes the item empty
+_DECISION_RESULTS = {lf.TARGET, lf.NOT_DECISION_DAY, lf.INPUT_MISSING, lf.EXIT_PLAN}
+_FILL_STATUSES = {lf.FILLED, lf.SEARCHING, lf.NO_ORDER_DUE, lf.FILL_REFUSED, lf.VIRTUAL_EXIT}
+_SIGNAL_FIELDS = {"A": ("close", "sma200", "signal"), "B": ("sigma", "capped")}
+_FILL_FIELDS = ("fill_bar_start", "fill_time", "exec_price", "quantity", "fee", "slippage_cost", "impact_cost")
+
+
+def _present(d: Any, *keys: str) -> bool:
+    return isinstance(d, dict) and all(d.get(k) not in (None, "", [], {}) for k in keys)
+
+
+def _order_ok(o: Any) -> bool:
+    """An order reference: a buy is sized in KRW, a sell in BTC quantity (lt_fwd._ref)."""
+    if not _present(o, "decision_day", "side"):
+        return False
+    return (o["side"] == "buy" and _present(o, "krw")) or (o["side"] == "sell" and _present(o, "quantity"))
+
+
+_TERMINAL = {lf.LIQUIDATED: (), lf.UNLIQUIDATED: ("reason", "quantity", "value_krw"),
+             lf.EXIT_BAR_MISSING: ("quantity",)}
+
+
+def candidate_problems(cell: dict[str, Any], strategy: str, *, trial: bool = False) -> list[str]:
+    """Why a candidate's E0 record is not complete (empty list: complete). trial: the DRY_RUN schema, in which
+    the measurement has no equity or weight (D11)."""
+    out = []
+    dec, fill, meas, st = (cell.get(k) for k in ("decision", "e0_fill", "measure", "status"))
+    if not isinstance(dec, dict) or dec.get("result") not in _DECISION_RESULTS \
+            or dec.get("existing") not in (lf.NONE, lf.KEPT, lf.CANCELLED) \
+            or dec.get("new") not in (lf.ORDER, lf.NO_ORDER, lf.REFUSED) \
+            or not _present(dec, "decision_day", "information_limit") \
+            or not _present(dec.get("input_bars"), "count", "first_start", "last_start", "sha256"):
+        out.append("decision")
+    else:
+        r = dec["result"]
+        if r == lf.TARGET and not (_present(dec, "target", "current_weight", "decision_price", "rule")
+                                   and _present(dec.get("signal"), *_SIGNAL_FIELDS.get(strategy, ()))):
+            out.append("decision TARGET fields")
+        if r == lf.INPUT_MISSING and not _present(dec, "reason"):
+            out.append("decision INPUT_MISSING reason")
+        if r == lf.EXIT_PLAN and not (_present(dec, "decision_price") and (
+                _present(dec, "exit_quantity") or _present(dec, "refused"))):
+            out.append("decision EXIT_PLAN fields")
+        if dec["existing"] == lf.KEPT and not _order_ok(dec.get("kept")):
+            out.append("decision KEPT reference")
+        if dec["existing"] == lf.CANCELLED and not (_order_ok(dec.get("cancelled"))
+                                                    and _present(dec["cancelled"], "reason")):
+            out.append("decision CANCELLED reference")
+        if dec["new"] == lf.ORDER and not _order_ok(dec.get("order")):
+            out.append("decision ORDER")
+        if dec["new"] == lf.REFUSED and not _present(dec, "refused"):
+            out.append("decision REFUSED reason")
+    if not isinstance(fill, dict) or fill.get("status") not in _FILL_STATUSES:
+        out.append("e0_fill")
+    else:
+        s = fill["status"]
+        if s != lf.NO_ORDER_DUE and not _order_ok(fill.get("order")):
+            out.append("e0_fill order")
+        if s in (lf.FILLED, lf.VIRTUAL_EXIT) and not _present(fill.get("fill"), *_FILL_FIELDS):
+            out.append("e0_fill fill")
+        if s == lf.SEARCHING and not _present(fill, "deadline"):
+            out.append("e0_fill deadline")
+        if s in (lf.FILL_REFUSED,) and not _present(fill, "reason"):
+            out.append("e0_fill reason")
+        if s == lf.NO_ORDER_DUE and isinstance(dec, dict) and dec.get("result") == lf.EXIT_PLAN \
+                and not _present(fill, "reason"):
+            out.append("e0_fill NO_ORDER_DUE reason")  # the terminal rule requires the reason
+    need = ("cash", "quantity", "mark_price", "mark_bar_end") + (() if trial else ("equity", "weight"))
+    if not isinstance(meas, dict) or meas.get("status") not in (lf.BAR, lf.FALLBACK) or not _present(
+            meas, *need) or (trial and meas.get("performance") != "NOT_COMPUTED_DRY_RUN"):
+        out.append("measure")
+    if not isinstance(st, dict) or st.get("progress") not in (lf.ACTIVE, lf.STOPPED_RISK, lf.NOT_EVALUABLE,
+                                                               lf.TERMINAL) \
+            or st.get("risk") not in (lf.RISK_NONE, lf.RISK_STOP_PENDING):
+        out.append("status")
+    else:
+        if st["risk"] == lf.RISK_STOP_PENDING and not _present(st, "exceed_time", "scheduled_check"):
+            out.append("status RISK_STOP_PENDING fields")
+        term = st.get("terminal")
+        term_ok = isinstance(term, dict) and term.get("status") in _TERMINAL and _present(
+            term, "status", *_TERMINAL[term["status"]])
+        if st["progress"] == lf.TERMINAL and not term_ok:
+            out.append("status TERMINAL fields")
+        if "change" in st and not _present(st["change"], "from", "reason", "measure_time"):
+            out.append("status change fields")
+    return out
+
+
+def g1_update(st: lf.CellState, date: datetime, recorded: bool, *, trial: bool = False) -> dict[str, Any] | None:
+    """G1 for one candidate and one record date (E0 cell state): count a missing date, then fix NOT_EVALUABLE
+    at the 3rd consecutive or the 8th missing date (also on the final date: the terminal fields stay), or hold
+    the reason while RISK_STOP_PENDING. Dates after STOPPED_RISK or NOT_EVALUABLE are not counted. The DRY_RUN
+    trial counts but never changes a status. Returns the status change, if any."""
+    if st.progress in (lf.STOPPED_RISK, lf.NOT_EVALUABLE):
+        return None
+    if recorded:
+        st.g1_consecutive = 0
+        return None
+    st.g1_missing.append(date.strftime("%Y-%m-%d"))
+    st.g1_consecutive += 1
+    st.g1_longest = max(st.g1_longest, st.g1_consecutive)
+    reason = ("g1_missing_3_consecutive" if st.g1_consecutive >= 3 else
+              "g1_missing_over_7" if len(st.g1_missing) > 7 else None)
+    if reason is None or trial:
+        return None
+    if st.risk == lf.RISK_STOP_PENDING:
+        st.deferred = st.deferred or reason
+        return None
+    before = {"progress": st.progress, "risk": st.risk}
+    st.progress, st.not_evaluable = lf.NOT_EVALUABLE, {"reason": reason, "record_date": utc_iso(date)}
+    return {"from": before, "reason": reason, "measure_time": utc_iso(date + timedelta(hours=1))}
+
+
+def first_decision_check(inputs: Inputs, cal: lf.Calendar) -> dict[str, Any]:
+    """The daily ledger's check of R before the D_0 decision ("첫 판단 확인"): the R daily bar, Q6 (conflicting
+    or invalid buckets of that day) and Q7 (the 24 hourly bars aggregate to the daily OHLC exactly). Missing
+    hourly bars are not a failure: Q7 is then NOT_COMPARABLE with the missing count."""
+    r = cal.r_day
+    hours = [r + timedelta(hours=h) for h in range(24)]
+    d_bar = inputs.daily.at_start(r)
+    q6 = [c for c in inputs.conflicts if c == f"day {utc_iso(r)}" or c in {f"hour {utc_iso(h)}" for h in hours}]
+    h_bars = [inputs.hourly.at_start(h) for h in hours]
+    have = [b for b in h_bars if b is not None]
+    if d_bar is None or len(have) < 24:
+        q7 = "NOT_COMPARABLE"
+    else:
+        agg = (have[0].open, max(b.high for b in have), min(b.low for b in have), have[-1].close)
+        q7 = "MATCH" if agg == (d_bar.open, d_bar.high, d_bar.low, d_bar.close) else "MISMATCH"
+    failures = (["r_daily_bar_missing"] if d_bar is None else []) + (["q6"] if q6 else []) + (
+        ["q7_mismatch"] if q7 == "MISMATCH" else [])
+    return {"r_day": utc_iso(r), "daily_bar": d_bar is not None, "q6_buckets": q6, "q7": q7,
+            "hourly_missing": 24 - len(have), "passed": not failures, "failures": failures,
+            "input_hashes": inputs.pulls}
+
+
+def snapshot_record(roots: Roots, date: datetime) -> dict[str, Any]:
+    """The record date's order-book snapshot (G2): of the valid snapshots, the earliest server time
+    (ties: the first received); VALID or NONE."""
+    best: tuple[int, str, Path, dict[str, Any]] | None = None
+    day_dir = roots.orderbook / date.strftime("%Y-%m-%d")
+    for f in (p for p in _files(day_dir, "*.json") if p.parent == day_dir):
+        m = json.loads(f.read_text(encoding="utf-8"))
+        if m.get("valid") and m.get("parsed"):
+            key = (int(m["parsed"]["server_ms"]), m["received_utc"], f, m)
+            if best is None or key[:2] < best[:2]:
+                best = key
+    if best is None:
+        return {"status": "NONE"}
+    return {"status": "VALID", "file": _rel(best[2], roots), "sha256": sha256_file(best[2])} | best[3]["parsed"]
+
+
+
+
+RECORD_NOT_AFTER = timedelta(hours=23, minutes=50)  # leaves the run time to make its hash file within the day
+
+
+def _final_status(before: dict[str, Any], st: lf.CellState, g1_change: dict[str, Any] | None) -> dict[str, Any]:
+    """The status record after every transition of the date (engine, then G1), keeping the recovery marker."""
+    out = lf.status_record(st)
+    change = before.get("change")
+    if g1_change is not None:
+        change = g1_change if change is None else {
+            "from": change["from"], "reason": f"{change['reason']}+{g1_change['reason']}",
+            "measure_time": g1_change["measure_time"]}
+    if change is not None:
+        out["change"] = change
+    if "recovered" in before:
+        out["recovered"] = before["recovered"]
+    return out
+
+
+def _compute_date(states: dict[str, lf.CellState], date: datetime, inputs: Inputs, cal: lf.Calendar, *,
+                  now: datetime, today: datetime, trial: bool) -> tuple[dict[str, Any], dict[str, lf.CellState],
+                                                                        dict[str, Any], dict[str, Any] | None]:
+    """One record date for the given cells (each at its state after the previous date): the cell records, the
+    new states, the G1 entries of the candidates among them and the first-decision check. record() and
+    replay_run() both use it, so a run is reproduced from its start states and inputs (prereg G4)."""
+    day = cal.day_of_record_date(date)
+    recovered = date < today
+    check = first_decision_check(inputs, cal) if day == cal.d0 else None
+    force = None if check is None or check["passed"] else "first_decision_check:" + "+".join(check["failures"])
+    cells: dict[str, Any] = {}
+    new_states: dict[str, lf.CellState] = {}
+    for key, st in states.items():
+        r = lf.step(st, day, inputs.daily, inputs.hourly, cal, now=now, trial=trial, force_missing=force)
+        new_states[key] = r.state
+        cells[key] = r.records
+        if recovered:
+            cells[key]["status"]["recovered"] = {"marker": "RECOVERED", "recovery_run_date": utc_iso(today)}
+    g1: dict[str, Any] = {}
+    for c in lf.CANDIDATES:
+        key = f"{c}/{lf.SCENARIO_JUDGED}"
+        if key not in new_states:
+            continue  # this date's original record of the candidate stands
+        if states[key].progress in (lf.STOPPED_RISK, lf.NOT_EVALUABLE):
+            g1[c] = {"required": False, "reason": states[key].progress}
+            continue
+        problems = ["recovered"] if recovered else candidate_problems(cells[key], c, trial=trial)
+        if not inputs.pulls:
+            problems.append("input hashes")
+        change = g1_update(new_states[key], date, not problems, trial=trial)
+        cells[key]["status"] = _final_status(cells[key]["status"], new_states[key], change)
+        g1[c] = {"recorded": not problems, "problems": problems}
+    return cells, new_states, g1, check
+
+
+def _day0(t: datetime) -> datetime:
+    return t.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _parse(s: str) -> datetime:
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
+           utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> list[Path]:
+    """Records of every record date from each cell's checkpoint through today (UTC). Earlier dates are
+    recovered (RECOVERED with today's date; G1 missing dates). Then the daily hash file, which lists every
+    finished file of the study not listed before, and the commit marker that makes this run's records count
+    (D14). One run per study at a time (StudyLock)."""
+    now = _now_utc(now)
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("records are made only from committed code (a clean worktree, known commit)")
+    start_doc, cal = load_start(roots)
+    today = _day0(now)
+    if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
+        raise RecorderError(f"record runs between 01:05 and 23:50 UTC, not {utc_iso(now)}")
+    with StudyLock(roots):
+        committed = _committed_runs(roots)
+        cps = cell_checkpoints(roots, committed)
+        keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
+        states: dict[str, lf.CellState] = {}
+        done: dict[str, datetime] = {}  # the last record date each cell has
+        source: dict[str, dict[str, str]] = {}  # the end state each cell starts the next date from (G4)
+        for key in keys:
+            if key in cps:
+                f, rdate, cell = cps[key]
+                states[key], done[key] = lf.state_from_doc(cell), _parse(rdate)
+                source[key] = {"file": _rel(f, roots), "sha256": sha256_file(f)}
+            else:
+                s, e = key.split("/")
+                states[key], done[key] = lf.CellState.initial(s, e), cal.j0 - lf.DAY
+        next_date = min(done.values()) + lf.DAY
+        last_date = min(today, cal.final + lf.DAY)
+        if next_date > last_date:
+            raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
+        inputs = load_inputs(roots, before=now)
+        if lost := committed_inputs_problems(committed, inputs):
+            raise RecorderError(f"integrity: pulls used by committed runs are missing or changed: {lost}")
+        trial = roots.mode == "trial"
+        written: list[Path] = []
+        runs: list[list[str]] = []
+        date = next_date
+        while date <= last_date:
+            stepped = [k for k in keys if done[k] < date]  # cells whose own checkpoint is before this date
+            cells, new_states, g1, check = _compute_date({k: states[k] for k in stepped}, date, inputs, cal,
+                                                         now=now, today=today, trial=trial)
+            stamp = _stamp(now)
+            date_dir = roots.study / "records" / date.strftime("%Y-%m-%d")
+            recovered = date < today
+            run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"], "mode": roots.mode,
+                       "record_date": utc_iso(date), "signal_day": utc_iso(cal.day_of_record_date(date)),
+                       "run_utc": utc_iso(now), "recovered": recovered,
+                       "recovery_run_date": utc_iso(today) if recovered else None,
+                       "code_commit": code_commit, "start_record_sha256": sha256_file(roots.study / "start.json"),
+                       "start_states": {k: source.get(k) for k in stepped},  # None: the initial state
+                       # the exact cutoff (microseconds): pulls finished strictly before it are the inputs
+                       "input_cutoff_utc": now.isoformat(),
+                       "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
+                       "input_conflicts": inputs.conflicts, "first_decision_check": check,
+                       "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
+                       "decisions": list(lf.DECISIONS), "cells": cells}
+            run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
+            end_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "record_date": utc_iso(date),
+                       "run_utc": utc_iso(now), "run_file": _rel(run_file, roots),
+                       "run_sha256": sha256_file(run_file),
+                       "cells": {k: lf.state_to_doc(v) for k, v in new_states.items()}}
+            end_path = _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
+            written += [run_file, end_path]
+            runs.append([_rel(end_path, roots), _rel(run_file, roots)])
+            end_ref = {"file": _rel(end_path, roots), "sha256": sha256_file(end_path)}
+            for key in stepped:
+                states[key], done[key], source[key] = new_states[key], date, end_ref
+            date += lf.DAY
+        manifest = write_daily_hashes(roots, utcnow=utcnow)
+        written += [manifest, commit_run(roots, manifest, runs, utcnow=utcnow)]
+    return written
+
+
+def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
+               utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+    """The commit marker (D14): written after the hash file, with the clock read after that write, so its
+    `published_utc` is not before the hash file was complete. A run's records count only through a marker; a
+    run that stops before it leaves files that are listed later but never start a run."""
+    published = _now_utc(utcnow())
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "manifest": _rel(manifest, roots),
+           "manifest_sha256": sha256_file(manifest), "runs": runs, "published_utc": utc_iso(published)}
+    return _create(roots.study / "hashes" / published.strftime("%Y-%m-%d") / f"published_{_stamp(published)}.json",
+                   _json_bytes(doc))
+
+
+def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
+    """Differences between a committed run record and its replay (empty: fully reproduced, prereg G4). Checked:
+    the code commit the caller runs (`code_commit`) and the start record's SHA-256 against the run's; each
+    stepped cell starts from the end-state file its `start_states` names (SHA-256, the cell, the preceding
+    record date) or from the initial state; the inputs are the pulls finished strictly before the recorded
+    `input_cutoff_utc`, which must equal the run's list. The replayed cells, G1 entries, first-decision check
+    and end states must equal the recorded ones. A difference in "code_commit" or "start_record" means the
+    economic equality of the rest is not a full G4 reproduction."""
+    run = _read_json(run_file)
+    end = _read_json(run_file.with_name(run_file.name.replace("run_", "end_state_", 1)))
+    _, cal = load_start(roots)
+    diffs = []
+    if code_commit != run["code_commit"]:
+        diffs.append("code_commit")
+    if sha256_file(roots.study / "start.json") != run["start_record_sha256"]:
+        diffs.append("start_record")
+    date, now = _parse(run["record_date"]), datetime.fromisoformat(run["input_cutoff_utc"])
+    states: dict[str, lf.CellState] = {}
+    for key, src in run["start_states"].items():
+        if src is None:
+            s, e = key.split("/")
+            states[key] = lf.CellState.initial(s, e)
+            continue
+        f = _abs(src["file"], roots)
+        if not f.is_file() or sha256_file(f) != src["sha256"]:
+            raise RecorderError(f"integrity: start state {src['file']} of {key} is missing or changed")
+        doc = _read_json(f)
+        if key not in doc["cells"] or _parse(doc["record_date"]) != date - lf.DAY:
+            raise RecorderError(f"start state {src['file']} has no {key} for the preceding record date")
+        states[key] = lf.state_from_doc(doc["cells"][key])
+    # exactly the recorded pulls (prereg G4 "기록된 입력 목록"), each still finished before the run's cutoff and
+    # with the same pull.json digest; a pull that appears later is never applied to an existing record
+    inputs = load_inputs(roots, before=now, only={p["dir"] for p in run["inputs"]})
+    if inputs.pulls != run["inputs"]:
+        raise RecorderError("the recorded input pulls differ from the run's input list (digest or content)")
+    cells, new_states, g1, check = _compute_date(states, date, inputs, cal, now=now, today=_day0(now),
+                                                 trial=run["mode"] == "trial")
+    if json.loads(_json_bytes(cells)) != run["cells"]:
+        diffs.append("cells")
+    if g1 != run["g1"]:
+        diffs.append("g1")
+    if json.loads(_json_bytes(check)) != run["first_decision_check"]:
+        diffs.append("first_decision_check")
+    if {k: lf.state_to_doc(v) for k, v in new_states.items()} != end["cells"]:
+        diffs.append("end state")
+    return diffs
+
+
+def _pull_finished(d: Path) -> bool:
+    """A pull directory no longer changes: pull.json says complete or failed and has a finish time."""
+    try:
+        doc = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return doc.get("status") in ("complete", "failed") and bool(doc.get("finished_utc"))
+
+
+def unlisted_files(roots: Roots) -> list[Path]:
+    """Files of the study (snapshots, finished pulls, start record, records) that no earlier daily hash file
+    lists. A pull still being written is left for a later hash file (its pull.json changes until it ends)."""
+    listed = _listed(roots)
+    out: list[Path] = []
+    out += _files(roots.orderbook)
+    if roots.candles.exists():
+        for d in roots.candles.iterdir():
+            if d.is_dir() and _pull_finished(d):
+                out += _files(d)
+    if (roots.study / "start.json").exists():
+        out.append(roots.study / "start.json")
+    out += _files(roots.study / "records", "*.json")
+    # earlier commit markers (each names its own hash file's SHA-256)
+    out += _files(roots.study / "hashes", "published_*.json")
+    return sorted(p for p in out if _rel(p, roots) not in listed)
+
+
+def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+    """The daily hash file. Files are listed and hashed first, then the clock is read for its date and
+    `created_utc`. G1 credit comes from the commit marker written after it (commit_run, D14)."""
+    files = [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in unlisted_files(roots)]
+    now = _now_utc(utcnow())
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "date": utc_iso(_day0(now)),
+           "created_utc": utc_iso(now), "files": files}
+    return _create(roots.study / "hashes" / now.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",
+                   _json_bytes(doc))
+
+
+def _rel(p: Path, roots: Roots) -> str:
+    for name, base in (("raw", roots.raw), ("processed", roots.processed)):
+        try:
+            return f"{name}/{p.relative_to(base).as_posix()}"
+        except ValueError:
+            continue
+    return p.as_posix()
