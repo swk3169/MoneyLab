@@ -2,7 +2,7 @@
 
 이 저장소(MoneyLab)에서 작업하는 Codex를 위한 안내다. 저장소 문서 사이의 관계와 Codex가 알아야 할 차이점만 적는다. 이 문서는 새 권한을 만들지 않는다.
 
-기준: 운영 규칙 v3을 반영한 `CLAUDE.md` blob ef902ae7cf41167d4cddf504372e2f9b71110b56, `docs/tasks/README.md` blob be2a39acfd8faf3d68d94c1bef9061c32032d945. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
+기준: 운영 규칙 v3을 반영한 `CLAUDE.md` blob 6b165185af3a105acbba5b688ce727bda1aef53f, `docs/tasks/README.md` blob be2a39acfd8faf3d68d94c1bef9061c32032d945. 두 파일의 blob이 이 값과 달라지면 아래 "안전 핵심 요약"을 원문과 다시 대조해야 한다.
 
 ## 0. 운영 규칙 v3: Codex는 독립 리뷰어다
 
