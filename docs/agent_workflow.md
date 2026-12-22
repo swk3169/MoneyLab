@@ -213,7 +213,7 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     디렉터리로 읽는다. 다른 등록 worktree 안의 경로(`C:/MoneyLab/coverage.py`)는 그 worktree 루트 기준으로도 판정해
     루트 전용 규칙(루트 `.py`, 루트 패키지)을 적용한다(`git worktree list`가 실패하면 뒤쪽 경로 규칙만).
     중괄호 확장(`{a,b}`)은 각 대안을 판정하고, 파일 변경 명령의 인자에 있는 glob은 실제 있는 파일과 맞춰 본다(디렉터리를
-    알 수 없으면 ask). guard가 다 세지 않는 확장은 ask다: 대안 64개 초과, glob 일치 200개 초과, 중첩·16개 넘는 중괄호,
+    알 수 없으면 ask. 대소문자를 구분하는 파일 시스템(Linux)에서도 대소문자 무시로 맞추고, 거기서 대괄호 범위(`[a-f]`)는 ask다). guard가 다 세지 않는 확장은 ask다: 대안 64개 초과, glob 일치 200개 초과, 중첩·16개 넘는 중괄호,
     순열(`{a..z}`), POSIX 문자 클래스(`[[:alpha:]]`), 아주 긴 단어. glob·중괄호가 든 `cd`·`env -C` 대상(`cd doc*`)은 위치를
     알 수 없는 디렉터리다. `patch`(명령 자리)의 파일 인자, `curl -o`·`--output`, `wget -O`·`--output-document`의 대상도
     쓰는 대상이다. `cd X &&` 뒤 명령은 X에서만

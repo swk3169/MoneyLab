@@ -973,6 +973,32 @@ def _destination_any(token: str, bases: list[str | None], root: str, expand: boo
         return ASK, "rule-file"
 
 
+def _case_free(pattern: str) -> str:
+    """pattern (lower-cased by normalize()) matching either case of every letter, on a case-sensitive file
+    system (CLAUDE.m? finds CLAUDE.md, and the lower-cased root still finds the checkout); Windows file
+    systems ignore case already, so the pattern is returned unchanged there."""
+    if os.name == "nt":
+        return pattern
+    if re.search(r"\[[^\]]*-[^\]]*\]", pattern):
+        # a range ([a-f], [!f-z]) changes meaning when both cases are added; the caller asks
+        raise ValueError("bracket range in a glob on a case-sensitive file system")
+    out: list[str] = []
+    inside = False
+    for ch in pattern:
+        if ch == "[" and not inside:
+            inside = True
+            out.append(ch)
+        elif ch == "]" and inside:
+            inside = False
+            out.append(ch)
+        elif ch.isalpha():
+            both = ch.lower() + ch.upper()
+            out.append(both if inside else f"[{both}]")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _destination_one(token: str, bases: list[str | None], root: str, expand: bool) -> tuple[str, str] | None:
     """One word. `~+` is the current directory; `~-` and `~N` (the directory stack) are a directory the
     guard cannot place. A Windows alternate-stream suffix (`CLAUDE.md::$DATA`, `x.md:s`) is dropped for a
@@ -994,7 +1020,7 @@ def _destination_one(token: str, bases: list[str | None], root: str, expand: boo
             patterns = [posixpath.join(root, b, t) if b else posixpath.join(root, t) for b in bases if b is not None]
         try:
             for p in patterns:
-                found_paths = list(itertools.islice(glob.iglob(p), 201))
+                found_paths = list(itertools.islice(glob.iglob(_case_free(p)), 201))
                 if len(found_paths) > 200:
                     return ASK, "rule-file"  # more matches than the guard classifies
                 tokens += [x.replace("\\", "/").lower() for x in found_paths]

@@ -311,7 +311,7 @@ ASK_COMMANDS = [
     "echo x > \"a b/../CLAUDE.md\"", ".venv/Scripts/python.exe -m pytest --junitxml=tmp\\ dir/../.github/x.yml",
     "git checkout -qp", "git checkout -f main", "git checkout -qf main", "git checkout --force main",
     "git checkout HEAD docs/missing.md", "git checkout -m main",
-    "schtasks /create /tn x", "rm -rf build", "rm -rf d*/r*", "Remove-Item -Recurse -Force .pytest_cache",
+    "schtasks /create /tn x", "rm -rf build", "Remove-Item -Recurse -Force .pytest_cache",
     "python -m moneylab research-final data/processed/research/x",
     "python -m moneylab research-build data/raw/upbit/research/s/KRW-BTC",
     "python -m moneylab record --provider upbit --duration 21600",
@@ -728,6 +728,29 @@ def test_review20_glob_past_the_match_budget_asks(tmp_path):
     (tmp_path / "f200.txt").write_text("x", encoding="utf-8")
     assert guard.check_command(f"rm {tmp_path.as_posix()}/*.txt", REPO, str(REPO)).action == "ask"  # 201
     assert guard.check_command(f"rm {tmp_path.as_posix()}/f00*.txt", REPO, str(REPO)).action == "pass"
+
+
+def test_glob_mutation_operand_is_matched_against_the_files_that_exist(tmp_path):
+    """`rm -rf d*/r*` asks where nothing protected matches, and is denied where it would reach data/raw
+    (Windows CI failed on a fixed `ask` expectation because its checkout has data/raw)."""
+    root = tmp_path / "repo"
+    (root / "docs").mkdir(parents=True)
+    assert guard.check_command("rm -rf d*/r*", root, str(root)).action == "ask"
+    (root / "data" / "raw").mkdir(parents=True)
+    assert guard.check_command("rm -rf d*/r*", root, str(root)).action == "deny"
+
+
+def test_case_free_glob_pattern_on_a_case_sensitive_file_system(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(guard.os, "name", "posix")
+        assert guard._case_free("/x/claude.m?") == "/[xX]/[cC][lL][aA][uU][dD][eE].[mM]?"
+        assert guard._case_free("claude.m[d]") == "[cC][lL][aA][uU][dD][eE].[mM][dD]"
+        with pytest.raises(ValueError):  # review 24 F59: [!f-z] would become [!fF-zZ], a different set
+            guard._case_free("claude.m[!f-z]")
+        assert guard.check_command("rm CLAUDE.m[!f-z]", REPO, str(REPO)).action == "ask"
+    with monkeypatch.context() as m:
+        m.setattr(guard.os, "name", "nt")
+        assert guard._case_free("c:/x/claude.m?") == "c:/x/claude.m?"
 
 
 # PR #76 review 21 F58: each expansion budget at its limit passes and one past it asks
