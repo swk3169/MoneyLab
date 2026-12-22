@@ -379,7 +379,8 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
         raise LtFwdError(f"step {utc_iso(day)} does not follow {utc_iso(st0.last_day)}")
     if st0.last_day is None and day != cal.d0:
         raise LtFwdError("the first step is D_0")
-    st = replace(st0, pending=None if st0.pending is None else replace(st0.pending))
+    # a new state: the pending order and the G1 missing-date list are copied, so `st0` is never changed
+    st = replace(st0, pending=None if st0.pending is None else replace(st0.pending), g1_missing=list(st0.g1_missing))
     spec = SCENARIOS[st.scenario]
     exec_rules = fill_rules(rules)
     decided_at = day + DAY + CONFIRM_DELAY

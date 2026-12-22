@@ -836,3 +836,58 @@ def test_edited_newest_marker_is_caught_by_its_own_name(tmp_path):
     newest.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(rec.RecorderError, match="does not match its name"):
         rec.cell_checkpoints(ro)
+
+
+# --- review 7 regressions --------------------------------------------------------------------------------------
+
+def test_replay_reads_only_the_recorded_pulls(tmp_path):
+    # review 7 MAJOR-01: a valid pull that appears later (restore, clock correction) with an earlier finish time
+    # is not an input of an existing record; replay still reproduces it
+    import shutil
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    written = day_run(ro, cal.j0, lookback=True)
+    run = json.loads(written[0].read_text(encoding="utf-8"))
+    hour = next(ro.candles / p["dir"] for p in run["inputs"] if p["dir"].startswith("hour_"))
+    late = ro.candles / "hour_KRW-BTC_20260611T010700000000Z"
+    shutil.copytree(hour, late)
+    _set_finished(late, cal.j0 + timedelta(hours=1, minutes=7))  # before the run's 01:10 cutoff
+    assert late.name not in {p["dir"] for p in run["inputs"]}
+    assert rec.replay_run(ro, written[0], code_commit="0" * 40) == []
+    shutil.rmtree(hour)  # a recorded pull that is gone still stops the replay
+    with pytest.raises(rec.RecorderError, match="recorded input pulls"):
+        rec.replay_run(ro, written[0], code_commit="0" * 40)
+
+
+def test_trial_decisions_keep_decision_values_but_no_measured_performance(tmp_path):
+    # review 7 MINOR-01 (D11): decision-time equity/weight drive the real rules; measured performance is not made
+    trial = rec.Roots(tmp_path / "raw", tmp_path / "processed", "trial")
+    rec.create_start(trial, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    written = []
+    for i in range(2):
+        t = cal.j0 + i * DAY + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(t), trial, now=t, lookback=i == 0, max_pages=60, utcnow=lambda t=t: t)
+        t2 = t + timedelta(minutes=4)
+        written = rec.record(trial, now=t2, code_commit="0" * 40, clean=True, utcnow=lambda t2=t2: t2)
+    run = json.loads(written[0].read_text(encoding="utf-8"))
+    cell = run["cells"]["B2/E0"]
+    assert cell["decision"]["current_weight"] is not None
+    assert cell["measure"]["equity"] is None and cell["measure"]["performance"] == "NOT_COMPUTED_DRY_RUN"
+
+
+def test_computing_a_missing_date_leaves_the_predecessor_state_unchanged(tmp_path):
+    # review 7 MINOR-02: the new state has its own G1 missing-date list
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    states = {k: lf.state_from_doc(c[2]) for k, c in rec.cell_checkpoints(ro).items()}
+    before = {k: json.dumps(lf.state_to_doc(s), sort_keys=True) for k, s in states.items()}
+    now = cal.j0 + 2 * DAY + timedelta(hours=1, minutes=10)
+    inputs = rec.load_inputs(ro, before=now)
+    _, new_states, _, _ = rec._compute_date(states, cal.j0 + DAY, inputs, cal, now=now, today=rec._day0(now),
+                                            trial=False)
+    assert {k: json.dumps(lf.state_to_doc(s), sort_keys=True) for k, s in states.items()} == before
+    assert any(s.g1_missing for s in new_states.values())  # the recovered date counted in the new states only

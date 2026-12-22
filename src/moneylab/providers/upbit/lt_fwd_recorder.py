@@ -362,17 +362,19 @@ def _bar_valid(b: Bar) -> bool:
     return 0 < b.low <= min(b.open, b.close) and max(b.open, b.close) <= b.high
 
 
-def load_inputs(roots: Roots, *, before: datetime) -> Inputs:
+def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None) -> Inputs:
     """Every complete pull under the study's candle root that finished before `before` and matches the mode's
     provenance, merged by bucket. Identical duplicates collapse; a bucket whose pulls disagree, or an invalid
-    bar, is left out and listed. A failed or unfinished pull is listed as excluded and not used (D7)."""
+    bar, is left out and listed. A failed or unfinished pull is listed as excluded and not used (D7).
+    `only` (replay, D14): exactly these pull directories, the run's recorded list; any other pull found later
+    (a restore, a clock correction) is not an input of that run, and a named pull that is not usable stops."""
     by: dict[str, dict[datetime, Bar | None]] = {"day": {}, "hour": {}}
     pulls: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     conflicts = []
     want = "fixture" if roots.mode == "fixture" else "real"
     for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
-        if not _PULL_DIR.match(d.name):
+        if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
         if not (d / PULL_FILE).exists():
             excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
@@ -401,6 +403,8 @@ def load_inputs(roots: Roots, *, before: datetime) -> Inputs:
                 by[doc["interval"]][b.start_utc] = None
             else:
                 by[doc["interval"]][b.start_utc] = b
+    if only is not None and {p["dir"] for p in pulls} != only:
+        raise RecorderError(f"recorded input pulls are not all usable: {sorted(only - {p['dir'] for p in pulls})}")
     kind = "synthetic" if roots.mode == "fixture" else "real"
     series = {}
     for iv in ("day", "hour"):
@@ -905,9 +909,11 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
         if key not in doc["cells"] or _parse(doc["record_date"]) != date - lf.DAY:
             raise RecorderError(f"start state {src['file']} has no {key} for the preceding record date")
         states[key] = lf.state_from_doc(doc["cells"][key])
-    inputs = load_inputs(roots, before=now)
+    # exactly the recorded pulls (prereg G4 "기록된 입력 목록"), each still finished before the run's cutoff and
+    # with the same pull.json digest; a pull that appears later is never applied to an existing record
+    inputs = load_inputs(roots, before=now, only={p["dir"] for p in run["inputs"]})
     if inputs.pulls != run["inputs"]:
-        raise RecorderError("the pulls finished before the run differ from the run's input list")
+        raise RecorderError("the recorded input pulls differ from the run's input list (digest or content)")
     cells, new_states, g1, check = _compute_date(states, date, inputs, cal, now=now, today=_day0(now),
                                                  trial=run["mode"] == "trial")
     if json.loads(_json_bytes(cells)) != run["cells"]:
