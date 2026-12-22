@@ -19,9 +19,11 @@ or anything it cannot decide stops without merging.
   G4  the newest `CODEX-REVIEW v1` comment on the PR is exactly
       `CODEX-REVIEW v1 head=<head> sha256=<SHA-256 of --codex-output> verdict=APPROVE`;
       the file has exactly one `Reviewed head: <head>` line and its last non-empty line is `APPROVE`
-  G5  the merge of head into the base (git merge-tree) changes no rule/guard/CI/ops file, no
-      raw/locked/.env path, no link or submodule, and no preregistration file the base has; a
-      new preregistration (a regular file) is allowed: that merge is the freeze
+  G5  the merge of head into the base (git merge-tree) changes no raw/locked/.env path, no link or
+      submodule, no binary or compiled file, and no preregistration file the base has; a new
+      preregistration (a regular file) is allowed: that merge is the freeze. Rule/guard/CI/ops
+      files (policy.RULES) are merged under the same checks (user decision 2026-12-21) and listed
+      in the record as rule_files
   -   right before merging, main is fetched again and must still be the base, locally and on GitHub
 
 After a merge the gate appends one JSON line to the ops log (C:/MoneyLab-state/ops_log.jsonl;
@@ -129,6 +131,7 @@ class Gate:
     base: str = ""
     ci_base: str = ""  # the main commit the accepted CI run was triggered against (recorded, see G3)
     merge_attempted: bool = False
+    rule_files: list[str] = field(default_factory=list)  # G5 RULES paths the merge changes (recorded)
 
     # ------------------------------------------------------------------ helpers
     def _ok(self, args: Sequence[str], what: str) -> str:
@@ -324,8 +327,10 @@ class Gate:
                 problems.append(f"{ch.path} is a link or submodule (mode {ch.new_mode})")
             elif ch.status != "A" and ch.old_mode not in REGULAR_MODES:
                 problems.append(f"{ch.path} changes or removes a link or submodule (mode {ch.old_mode})")
+            elif ch.status != "D" and policy.unreviewable(ch.path):
+                problems.append(f"{ch.path} is a binary or compiled file (a review cannot read it)")
             elif cls == RULES:
-                problems.append(f"{ch.path} is a rule/guard/CI/ops file (the user merges it)")
+                self.rule_files.append(ch.path)  # merged like any other file; named in the record
             elif cls == RAW:
                 problems.append(f"{ch.path} is raw, locked or secret data")
             elif cls == PREREG:
@@ -368,7 +373,7 @@ class Gate:
                   "pr": self.pr, "head": self.head, "base": self.base, "merge_commit": merge_sha,
                   "ci_run": ci_run, "ci_base": self.ci_base, "codex_output": str(self.codex_output),
                   "codex_sha256": digest,
-                  "checks": list(self.passed), "freeze": prereg_added}
+                  "checks": list(self.passed), "freeze": prereg_added, "rule_files": list(self.rule_files)}
         body = ("AGENT-MERGE v1\n" + "\n".join(f"- {k}: {v}" for k, v in record.items() if k != "event"))
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)

@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import ntpath
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -107,6 +108,8 @@ def check_path(tool: str, path: str, root: Path) -> Decision:
         return Decision(DENY, "env", ".env files hold secrets and are never read or written by the agent")
     if tool not in WRITE_TOOLS:
         return Decision(PASS)
+    if any(x not in ("", ".", "..") and x.endswith((".", " ")) for x in path.replace("\\", "/").split("/")):
+        return Decision(ASK, "rule-file", "a name ending in a dot or space is another name on Windows")
     if STATE_DIR.search(full):
         return Decision(DENY, "run-state", "one-run markers and the ops log are written only by the runners and the merge gate")
     rel = _relative(path, root)
@@ -486,7 +489,10 @@ def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = No
                             skip = j == len(a) - 2  # the value is the next word
                             break
         ask = None
-        if sub == "checkout" and _checkout_path_operand(
+        if sub == "switch" and any(a in ("--force", "--discard-changes", "--merge") or
+                                   re.fullmatch(r"-[a-zA-Z]*[fm][a-zA-Z]*", a) for a in args):
+            ask = "git switch that discards or merges local changes"
+        elif sub == "checkout" and _checkout_path_operand(
                 args, [Path(b) for b in (root, cwd) if b is not None]):
             ask = "git checkout of a path, directory or pattern (use git switch for branches)"
         elif config:
@@ -661,6 +667,42 @@ PYTEST_INI = r"(?<!\S)(?:-[a-z]*o\s*|--override-ini(?:=|\s+))[\w.-]+="  # -o, -q
 PYTEST_CONFIG = (r"\bpytest\b[^;&|\n]*\s(-[a-z]*[oc]\S*|--(override-ini|config-file|inifile|rootdir)\b)"
                  r"|\bpytest_addopts\b")
 
+# The routine pytest forms that run without a prompt (settings.json allows pytest; this closes the list):
+# -q/-x/-v flags, -p no:cacheprovider, --basetemp under C:/mltmp/pytest-bt/, -k <word>, --tb=<style>,
+# and test paths under tests/. Anything else (a report file, a plugin, another rootdir) asks.
+PYTEST_CALL = r"(?:^|\s)(?:\S*python[\w.]*(?:\s+-[a-z]+)*\s+-m\s+pytest|\S*pytest(?:\.exe)?)(?=\s|$)"
+# --basetemp values are decided by the basetemp rule (allowed root, junctions, protected parents)
+_PYTEST_FLAG = re.compile(r"-[qxvs]+|-r[a-z]+|--tb=(short|no|line|long|native)|--basetemp=\S+")
+_PYTEST_VALUE = {"-p": re.compile(r"no:cacheprovider"), "-k": re.compile(r"[a-z0-9_]+"),
+                 "--basetemp": re.compile(r"\S+")}
+# a test selection: a path (relative or absolute, no option, no `=`) with optional ::node ids
+_PYTEST_PATH = re.compile(r"([a-z]:)?[a-z0-9_./][a-z0-9_./-]*(::[a-z0-9_\[\]-]+)*")
+
+
+def _pytest_odd_argument(c: str) -> str | None:
+    """The first argument of a pytest call in c (normalize()d, quoted words joined) that is not one of
+    the routine forms, else None."""
+    for seg in re.split(r"[;&|\n]", c):
+        m = re.search(PYTEST_CALL, seg)
+        if m is None:
+            continue
+        words = seg[m.end():].split()
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if re.match(r"\d*>", w):
+                break  # a redirection: its target is checked as a write destination
+            if w in _PYTEST_VALUE:
+                if i + 1 >= len(words) or not _PYTEST_VALUE[w].fullmatch(words[i + 1]) or ".." in words[i + 1]:
+                    return w
+                i += 2
+                continue
+            if not ((_PYTEST_FLAG.fullmatch(w) or _PYTEST_PATH.fullmatch(w)) and ".." not in w):
+                return w.replace(_SPACE, " ").replace(_META, "?")
+            i += 1
+    return None
+
+
 # Gate G5 RULES (src/moneylab/ops/policy.py), mirrored here: the guard is standard library only and
 # must not import working-tree code. tests/test_agent_guard.py compares the two classifiers.
 _G5_RULE_FILES = frozenset({
@@ -688,13 +730,16 @@ def g5_rule_path(p: str, anchored: bool = True) -> bool:
 
 
 _SPACE = "\ue000"  # stands for a space inside a quoted word until the word is classified
+_META = "\ue001"  # stands for a shell operator character (& ; | ( ) < >) inside a quoted word
 
 
 def _join_quoted(cmd: str) -> str:
-    """cmd with whitespace inside quotes (and an escaped space) replaced by _SPACE, so that a quoted
-    path such as "tmp dir/../x" stays one word after normalize() removes the quotes."""
+    """cmd with whitespace inside quotes (and an escaped space) replaced by _SPACE and shell operator
+    characters inside quotes replaced by _META, so that a quoted path such as "tmp & dir/../x" stays
+    one word after normalize() removes the quotes and spaces the operators."""
     cmd = re.sub(r"\\ ", _SPACE, cmd)
-    return re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: re.sub(r"\s", _SPACE, m.group(0)), cmd)
+    return re.sub(r"\"[^\"]*\"|'[^']*'",
+                  lambda m: re.sub(r"[&;|()<>]", _META, re.sub(r"\s", _SPACE, m.group(0))), cmd)
 
 
 def _destination(token: str, base: str | None = None, root: str | None = None) -> tuple[str, str] | None:
@@ -704,7 +749,7 @@ def _destination(token: str, base: str | None = None, root: str | None = None) -
     root-only rules apply when base (the repository path of the directory the command runs in,
     "" for the root, None if outside or unknown) places it, or when the path is absolute and
     lies under root (lower case, '/' separators)."""
-    t = token.replace(_SPACE, " ").strip("'\"").replace("\\", "/").lower()
+    t = token.replace(_SPACE, " ").replace(_META, "_").strip("'\"").replace("\\", "/").lower()
     candidates = {t, t.split("=")[-1]}
     if ":" in t and not re.match(r"[a-z]:/", t):
         candidates.add(t.split(":")[-1])  # rev:path, key:path
@@ -723,6 +768,18 @@ def _destination(token: str, base: str | None = None, root: str | None = None) -
             return DENY, "protected-path"
         if ".git" in parts:
             return DENY, "raw-or-git"
+        if any(x not in (".", "..") and x.endswith((".", " ")) for x in cand.split("/")):
+            found = (ASK, "rule-file")  # Windows drops a trailing dot or space: CLAUDE.md. is CLAUDE.md
+        if root and base is not None and not re.match(r"([a-z]:)?/", cand):
+            # resolve against the directory the command runs in: ../<this repo>/x comes back into it
+            full = posixpath.normpath(posixpath.join(root, base, cand)) if base else \
+                posixpath.normpath(posixpath.join(root, cand))
+            if full.startswith(root + "/"):
+                rel = full[len(root) + 1:]
+                if re.search(PROTECTED, rel):
+                    return DENY, "protected-path"
+                if g5_rule_path(rel):
+                    found = (ASK, "rule-file")
         relative = not re.match(r"([a-z]:)?/", cand) and ".." not in parts
         if relative and base is not None and g5_rule_path((base + "/" + joined).strip("/")):
             found = (ASK, "rule-file")
@@ -765,7 +822,7 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
     # PROTECTED paths keep their own, older rules (protected-path deny, the G4 operand check),
     # unless the word has a part those rules do not read (a quoted space, a `..`)
     def own(w: str) -> bool:
-        return _SPACE in w or "/.." in w or w.startswith("..")
+        return _SPACE in w or _META in w or "/.." in w or w.startswith("..")
     return ([w for w in sure if own(w) or not re.search(PROTECTED, w)],
             [w for w in maybe if own(w) or not re.search(PROTECTED, w)])
 
@@ -1391,6 +1448,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         late_ask = Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES)")
     elif re.search(PYTEST_CONFIG, c):
         late_ask = Decision(ASK, "pytest-config", "pytest with another configuration or an ini override")
+    elif (odd := _pytest_odd_argument(normalize(_join_quoted(cmd)))) is not None:
+        late_ask = Decision(ASK, "pytest-args", f"pytest argument outside the routine forms: {odd}")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
     routine = _routine_v3(raw, split, bash)
@@ -1615,7 +1674,7 @@ def _check_command_once(cmd: str, root: Path = ROOT, cwd: str | None = None, bas
     if operation is None:
         return original
     candidate = _base_command(cmd, root, cwd, bash, path_operation=operation)
-    if candidate.action != PASS:
+    if candidate.action == DENY:
         return original
     if _compound_protected_mutation(cmd, bash):
         return Decision(DENY, "protected-path", "command would change a protected path")

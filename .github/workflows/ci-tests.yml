@@ -70,8 +70,9 @@ jobs:
         run: '& .\.venv\Scripts\python.exe -m pip install -e . --no-deps'
 
       # --config: a ruff.toml nested under src/ or tests/ (an ordinary file) cannot narrow the lint.
+      # --no-respect-gitignore: a .gitignore or .ignore file in a PR cannot hide files from the lint.
       - name: Lint (ruff)
-        run: '& .\.venv\Scripts\python.exe -m ruff check --no-cache --config pyproject.toml --select E4,E7,E9,F src tests'
+        run: '& .\.venv\Scripts\python.exe -m ruff check --no-cache --no-respect-gitignore --config pyproject.toml --select E4,E7,E9,F src tests'
 
       # No path arguments: files and follow_imports come from [tool.mypy] in pyproject.toml.
       - name: Type check (mypy)

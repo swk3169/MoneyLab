@@ -15,8 +15,10 @@ RAW = "raw"
 PREREG = "prereg"
 ORDINARY = "ordinary"
 
-# Files that define how agents work, what the guard allows and what CI requires. A PR that
-# touches any of them is merged by the user, never by the gate. The guard keeps a copy of these
+# Files that define how agents work, what the guard allows and what CI requires. Since the user's
+# decision of 2026-12-21 the gate merges a PR that touches them under the same checks as any other
+# (CI, an independent Codex APPROVE on the exact head) and names them in its record; compiled files
+# (UNREVIEWABLE_SUFFIXES) stay refused, because a review cannot read them. The guard keeps a copy of these
 # rules (g5_rule_path in .claude/hooks/guard.py); tests/test_agent_guard.py checks that both agree.
 RULE_FILES = frozenset({
     "src/moneylab/__init__.py",  # runs before the gate modules when the gate starts (-m moneylab.ops...)
@@ -79,6 +81,17 @@ def _in_dir(p: str, dirs: tuple[str, ...]) -> bool:
 def _is_env(name: str) -> bool:
     """`.env` and every `.env*` name (`.env.local`, `.envrc`, ...) except `.env.example`."""
     return name.startswith(".env") and name != ".env.example"
+
+
+# binary or compiled files: a Codex review of the diff cannot read them, so the gate never merges them
+UNREVIEWABLE_SUFFIXES = (".exe", ".com", ".dll", ".pyd", ".pyc", ".pyo", ".so")
+
+
+def unreviewable(path: str) -> bool:
+    """True for a binary or compiled file (or a __pycache__ entry) that the gate refuses to merge."""
+    p = normalize(path)
+    return p.endswith(UNREVIEWABLE_SUFFIXES) or "__pycache__" in p.split("/") \
+        or re.search(r"\.so(\.\d+)*$|\.cpython-[^/]*\.pyd$", p) is not None
 
 
 def classify(path: str) -> str:

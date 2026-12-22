@@ -502,6 +502,31 @@ def test_dry_run_never_merges(world, capsys):
     assert "DRY RUN" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("path", [
+    "CLAUDE.md", "AGENTS.md", ".claude/hooks/guard.py", ".claude/settings.json", ".github/workflows/ci-tests.yml",
+    "src/moneylab/ops/extra.py", "requirements-extra.txt", "src/moneylab/__init__.py", "src/sitecustomize.py",
+    "docs/tasks/X-1/WORK_ORDER.md", "pyproject.toml", "tools/run.cmd",
+])
+def test_rule_file_pr_is_merged_and_named_in_the_record(world, path):
+    # user decision 2026-12-21: the agent merges rule-file PRs through the same gate (CI + Codex APPROVE)
+    world.diff = raw(("M", path), ("A", "src/moneylab/research/x.py"))
+    assert world.main() == 0 and world.merged
+    record = json.loads(world.log.read_text(encoding="utf-8"))
+    assert record["rule_files"] == [path]
+    comment = next(c for c in world.calls if c[:3] == ["gh", "pr", "comment"])
+    assert f"rule_files: ['{path}']" in comment[-1]
+
+
+def test_deleting_a_compiled_file_is_merged(world):
+    world.diff = raw(("D", "tools/old.exe"))
+    assert world.main() == 0
+
+
+def test_ordinary_pr_records_no_rule_files(world):
+    assert world.main() == 0
+    assert json.loads(world.log.read_text(encoding="utf-8"))["rule_files"] == []
+
+
 def test_new_prereg_is_merged_and_logged_as_freeze(world):
     world.diff = raw(("A", "docs/research_lowturn_preregistration.md"))
     assert world.main() == 0
@@ -595,14 +620,13 @@ def _second_run(w, **kw):
     (lambda w: setattr(w, "merge_tree", done("CONFLICT (content)\n", rc=1)), "G5: the PR does not merge cleanly"),
     (lambda w: setattr(w, "diff", ""), "G5: the PR changes no file"),
     (lambda w: setattr(w, "diff", "garbage\0x\0"), "G5: unexpected"),
-    (lambda w: setattr(w, "diff", raw(("M", "CLAUDE.md"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("M", ".claude/hooks/guard.py"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("M", ".github/workflows/ci-tests.yml"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("A", "src/moneylab/ops/extra.py"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("A", "requirements-extra.txt"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("M", "src/moneylab/__init__.py"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("A", "git.exe"))), "rule/guard/CI/ops"),
-    (lambda w: setattr(w, "diff", raw(("A", "src/sitecustomize.py"))), "rule/guard/CI/ops"),
+    # user decision 2026-12-21: rule files merge under the same checks; compiled files a review cannot read do not
+    (lambda w: setattr(w, "diff", raw(("A", "git.exe"))), "binary or compiled"),
+    (lambda w: setattr(w, "diff", raw(("A", "bin/a.DLL"))), "binary or compiled"),
+    (lambda w: setattr(w, "diff", raw(("M", "src/moneylab/x.cp314-win_amd64.pyd"))), "binary or compiled"),
+    (lambda w: setattr(w, "diff", raw(("A", "src/moneylab/__pycache__/x.cpython-314.pyc"))), "binary or compiled"),
+    (lambda w: setattr(w, "diff", raw(("A", "lib/x.so.1"))), "binary or compiled"),
+    (lambda w: setattr(w, "diff", raw(("M", "CLAUDE.md"), ("A", "tools/a.exe"))), "binary or compiled"),
     (lambda w: setattr(w, "diff", raw(("A", ".env.local/key"))), "raw, locked or secret"),
     (lambda w: setattr(w, "diff", raw(("T", "docs/link.md", "100644", "120000"))), "changes or removes a link"),
     (lambda w: setattr(w, "diff", raw(("D", "vendor/lib", "000000", "160000"))), "changes or removes a link"),
@@ -840,3 +864,5 @@ def test_required_lint_pins_its_configuration():
     workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci-tests.yml"
     lines = [x for x in workflow.read_text(encoding="utf-8").splitlines() if "-m ruff check" in x]
     assert lines and all("--config pyproject.toml" in x for x in lines)
+    # PR #76 review 11: an .ignore or .gitignore file under src/ or tests/ cannot exclude files either
+    assert all("--no-respect-gitignore" in x for x in lines)

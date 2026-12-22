@@ -380,7 +380,7 @@ PASS_COMMANDS = [
     "git checkout main", "git checkout 2820fca", "cp x C:/mltmp/rules-v3/backup.py",
     "cd C:/mltmp/rules-v3 && cp guard_v3.py guard_v3_x.py", "git log --oneline | head -3",
     # PR #76 review 10: quoted paths with spaces outside the repository, new-branch checkout forms
-    ".venv/Scripts/python.exe -m pytest --junitxml=\"C:/mltmp/my dir/junit.xml\"",
+    "git diff > \"C:/mltmp/my dir/out.txt\"",
     "git checkout -qb agent/new origin/main", "git checkout -", "git commit -m \"note > x and a b\"",
 ]
 
@@ -398,9 +398,84 @@ def test_absolute_write_targets_in_the_repository_ask(target):
 @pytest.mark.parametrize("target", ["{root}/out/junit.xml", "{root}/tests/coverage.py", "C:/mltmp/coverage.py"])
 def test_absolute_write_targets_outside_root_rules_pass(target):
     root = str(REPO).replace("\\", "/")
+    d = guard.check_command("git diff > " + target.format(root=root), REPO, str(REPO))
+    assert d.action == "pass", (target, d)
+    # PR #76 review 11: a pytest report file is outside the routine pytest forms and asks anyway
     d = guard.check_command(".venv/Scripts/python.exe -m pytest --junitxml=" + target.format(root=root),
                             REPO, str(REPO))
-    assert d.action == "pass", (target, d)
+    assert (d.action, d.rule) == ("ask", "pytest-args"), (target, d)
+
+
+# PR #76 review 11 F5-F7: shell operators inside quotes, ../<this worktree>/x, Windows trailing dot or space
+@pytest.mark.parametrize("cmd", [
+    '.venv/Scripts/python.exe -m pytest --junitxml="tmp & dir/../.github/workflows/ci-tests.yml"',
+    'git diff > "tmp & dir/../.github/workflows/ci-tests.yml"',
+    "git diff > \"tmp ; dir/../coverage.py\"", "git diff > 'a|b/../coverage.py'",
+    "git diff > ../{name}/coverage.py", "git diff > ../{name}/src/moneylab/ops/x.py",
+    ".venv/Scripts/python.exe -m pytest --junitxml=../{name}/coverage.py",
+    "git diff > CLAUDE.md.", "git diff > coverage.py.", '.venv/Scripts/python.exe -m pytest --junitxml=coverage.py.',
+    "git diff > \"pyproject.toml \"", "git diff > docs/x./y.md",
+])
+def test_review11_write_spellings_ask(cmd):
+    d = guard.check_command(cmd.format(name=REPO.name), REPO, str(REPO))
+    assert (d.action, d.rule) == ("ask", "rule-file"), (cmd, d)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git diff > ../{name}/.claude/settings.json", 'git diff > "tmp & dir/../.claude/settings.json"',
+])
+def test_review11_write_spellings_into_protected_paths_deny(cmd):
+    d = guard.check_command(cmd.format(name=REPO.name), REPO, str(REPO))
+    assert d.action == "deny", (cmd, d)
+
+
+@pytest.mark.parametrize("cmd", ["git diff > ../other-worktree/coverage.py.txt", "git diff > ../x/out.txt",
+                                 'git commit -m "a & b; c"', "git diff > \"C:/mltmp/a & b/out.txt\""])
+def test_review11_ordinary_spellings_pass(cmd):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert d.action == "pass", (cmd, d)
+
+
+@pytest.mark.parametrize("path", ["CLAUDE.md.", "coverage.py ", "docs/x./y.md", "src/moneylab/a.py."])
+def test_review11_file_tool_trailing_dot_or_space_asks(path):
+    d = guard.check_path("Write", str(REPO / path), REPO)
+    assert (d.action, d.rule) == ("ask", "rule-file"), (path, d)
+
+
+# PR #76 review 11 F9: git switch that discards or merges local changes
+@pytest.mark.parametrize("cmd, expected", [
+    ("git switch -f main", "ask"), ("git switch --force main", "ask"), ("git switch --discard-changes main", "ask"),
+    ("git switch -m main", "ask"), ("git switch --merge main", "ask"), ("git switch -qf main", "ask"),
+    ("git switch main", "pass"), ("git switch -c agent/x", "pass"), ("git switch -", "pass"),
+])
+def test_review11_git_switch_force_asks(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 round 11: pytest runs without a prompt only in the routine forms; any other argument asks
+@pytest.mark.parametrize("cmd", [
+    ".venv/Scripts/python.exe -m pytest",
+    ".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1",
+    "PYTHONPATH=src .venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider --basetemp C:/mltmp/pytest-bt/r1"
+    " tests/test_x.py -x 2>&1 | tail -3",
+    ".venv/Scripts/python.exe -m pytest -q tests/test_a.py::test_b -k foo --tb=short -rA",
+    "python -m pytest C:/elsewhere/tests/test_a.py -qx",
+])
+def test_review11_routine_pytest_passes(cmd):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == "pass", cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    ".venv/Scripts/python.exe -m pytest -p xdist", ".venv/Scripts/python.exe -m pytest -p no:cacheprovider -p x",
+    ".venv/Scripts/python.exe -m pytest --junitxml=C:/mltmp/j.xml", ".venv/Scripts/python.exe -m pytest --lf",
+    ".venv/Scripts/python.exe -m pytest --import-mode=append", ".venv/Scripts/python.exe -m pytest --capture=no",
+    ".venv/Scripts/python.exe -m pytest -k \"a or b\"", ".venv/Scripts/python.exe -m pytest --cov=src",
+    ".venv/Scripts/python.exe -m pytest --log-file=x.log", "pytest -W error tests",
+    ".venv/Scripts/python.exe -m pytest -k",
+])
+def test_review11_other_pytest_arguments_ask(cmd):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert d.action == "ask", (cmd, d)
 
 
 # PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own

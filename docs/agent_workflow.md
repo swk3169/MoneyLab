@@ -93,7 +93,11 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    `CODEX-REVIEW v1 head=<SHA> sha256=<파일 SHA-256> verdict=APPROVE` 한 줄이어야 한다. 형식이 어긋난 최신 기록, 다른 head,
    다른 해시, `APPROVE` 아닌 판정(`APPROVE_FOR_USER_REVIEW` 포함)은 실패다. 그래서 게이트로 merge할 PR의 Codex 리뷰는
    `Reviewed head: <SHA>` 줄을 쓰고 마지막 줄을 꾸밈 없는 `APPROVE` 또는 `CHANGES_REQUESTED`로 내도록 요청한다.
-5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 규칙 파일(`.claude`, `.github`, `CLAUDE.md`,
+5. G5: base에 head를 합친 결과(`git merge-tree --write-tree`)와 base의 차이가 raw·locked·`.env*` 경로, 링크·submodule,
+   리뷰가 읽을 수 없는 바이너리·컴파일 파일(`.exe`·`.com`·`.dll`·`.pyd`·`.pyc`·`.pyo`·`.so`·`.so.N`, `__pycache__` 경로.
+   삭제는 허용), base에 이미 있는 사전등록을 건드리지 않는다. 아래 규칙 파일(`policy.RULES`)은 사용자 결정(2026-12-21)에
+   따라 다른 파일과 같은 검사(CI 필수 job, 그 head에 대한 새 독립 Codex `APPROVE`, G1–G5)로 게이트가 merge하고, 기록과
+   `AGENT-MERGE v1` 댓글의 `rule_files`에 이름을 남긴다. 규칙 파일 목록(`.claude`, `.github`, `CLAUDE.md`,
    `AGENTS.md`, `docs/agent_workflow.md`, `docs/tasks`, `src/moneylab/ops`, 게이트보다 먼저 실행되는
    `src/moneylab/__init__.py`, guard·skills·hygiene·게이트 테스트, `pyproject.toml`, 루트의 `requirements*.txt`, `.gitignore`,
    pytest가 `pyproject.toml`보다 먼저 읽는 루트 설정 파일(`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`,
@@ -103,9 +107,9 @@ merge 게이트(`python -I -m moneylab.ops.agent_merge --pr <N> --head <40자 SH
    모듈(`coverage.py`, `conftest.py` 등)과 루트 바로 아래 패키지의 `__init__.py`,
    `.gitattributes`(어느 깊이의 `.gitattributes`·`.gitignore`도), 위치와 관계없이 `.exe`·`.com`·`.bat`·`.cmd`·`.dll`·`.pth` 파일과 import가 `.py` 대신 읽을 수 있는
    컴파일 파일(`.pyd`·`.pyc`·`.pyo`·`.so`, `__pycache__` 경로), Python이 시작할 때 스스로 읽는
-   `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목), raw(`data/raw`)·`locked` 경로 성분·
-   어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로, 링크·submodule(새 쪽이든 원래 쪽이든; diff는 `--no-relative`와 `--ignore-submodules=none`으로 설정과 무관하게 전부 본다), base에 이미 있는
-   사전등록(대소문자 무시)을 건드리지 않는다. 보호
+   `sitecustomize`·`usercustomize`(파일·패키지), import 경로인 `src/` 바로 아래의 `moneylab` 밖 항목)이다. raw는 `data/raw`·`locked` 경로 성분·
+   어느 경로 성분이든 `.env*`(`.env.example` 제외)인 경로이고, 링크·submodule은 새 쪽이든 원래 쪽이든 본다(diff는 `--no-relative`와 `--ignore-submodules=none`으로 설정과 무관하게 전부 본다). 사전등록 이름은
+   대소문자를 무시한다. 보호
    디렉터리는 그 이름의 항목 자체도 보호된다. 새 사전등록 추가(상태 `A`, 일반 파일, base에 없음)는 허용된다. 깨끗하게
    합쳐지지 않으면 실패다. 목록은 `src/moneylab/ops/policy.py`가 정한다.
 6. 모두 통과하면 main을 다시 받아 로컬 `refs/remotes/origin/main`과 GitHub의 main이 모두 base와 같은지 확인하고, `gh pr merge <N> --merge --match-head-commit <SHA>`로
@@ -120,9 +124,11 @@ origin/main에 있는 사전등록 파일 쓰기를 `prereg-protected` deny로 �
 있던 사전등록의 수정·삭제·이름 변경(대소문자만 바꾼 추가 포함)과 링크·submodule인 새 사전등록을 실패로 만든다. 이 단계는
 PR의 코드가 아니라 base commit의 `src/moneylab/ops`를 임시 폴더에 꺼내, 그 폴더에서 격리 실행한다(`python -I`, PR 설치 전,
 git은 checkout 밖 PATH의 절대 경로, 저장소는 `--repo`로 지정). base에 검사 코드가 아직 없을 때(이를 도입하는 PR)만 PR의
-사본을 쓴다. 한계: 이 단계를 정의하는 workflow 파일 자체는 PR이 바꿀 수 있는 파일이다. 그래서 workflow를 바꾸는 PR은
-사용자만 merge하고(G5), 게이트는 이 단계가 실제로 실행되어 성공했는지 확인한다(G3). workflow를 PR과 무관하게 강제하는
-것은 서버 쪽 설정(보호된 필수 workflow)만 할 수 있다. 게이트의 사전등록 이름 범위(`policy.py`의
+사본을 쓴다. 한계: 이 단계를 정의하는 workflow 파일 자체는 PR이 바꿀 수 있는 파일이고, 규칙 파일 PR도 게이트가
+merge한다(2026-12-21). 그래서 게이트는 CI 단계를 믿지 않고 G5에서 동결 판정(base에 있는 사전등록의 변경·삭제 거부)을
+origin/main의 게이트 코드로 직접 다시 하며, 이 단계가 실제로 실행되어 성공했는지도 확인한다(G3). workflow를 PR과 무관하게 강제하는
+것은 서버 쪽 설정(보호된 필수 workflow)만 할 수 있다. 규칙 파일 PR의 안전은 CI, 독립 Codex 리뷰, 기록에 기댄다.
+guard·게이트를 약하게 하는 PR도 리뷰가 `APPROVE`하면 merge된다는 점이 이 결정의 남은 위험이다. 게이트의 사전등록 이름 범위(`policy.py`의
 `docs/research_*_preregistration*.md`, `configs/research_*.toml`, `configs/bt4_*.toml`)는 guard의 `prereg-protected`보다
 넓다(초안 등 접미사 포함). 게이트가 더 엄격한 쪽이다.
 
@@ -131,8 +137,9 @@ git은 checkout 밖 PATH의 절대 경로, 저장소는 `--repo`로 지정). bas
 보고하며, PR에 `JUDGMENT-RUN v1` 댓글을 단다. 실패한 판정은 재실행하지 않고 사용자에게 넘긴다. `C:/MoneyLab-state`는
 러너와 게이트만 쓴다(파일 도구 쓰기는 `run-state` deny, 명령은 `protected-path` 대상).
 
-사용자만 하는 일: 규칙·guard·CI·ops 파일을 바꾸는 PR의 merge, 데이터 삭제, 판정 재실행, 동결된 사전등록 변경,
-페이퍼·실거래 전환. 실제 주문, API 키, 실거래 자금, 지갑 연결은 어떤 승인으로도 하지 않는다.
+사용자만 하는 일: 데이터 삭제, test split 열기(`research-final` 밖), 판정 재실행, 동결된 사전등록 변경, 페이퍼·실거래
+전환, 그리고 활성 guard 파일을 세션 루트 worktree에 복사하는 일(권한 창이 Claude의 복사를 막는다). 규칙·guard·CI·ops
+파일을 바꾸는 PR의 merge는 2026-12-21부터 게이트가 한다. 실제 주문, API 키, 실거래 자금, 지갑 연결은 어떤 승인으로도 하지 않는다.
 
 맞바꾼 것(trade-off): 사전등록 보장은 이제 사용자의 merge가 아니라 Codex 리뷰의 독립성과 기록(PR 댓글, ops log, CI)에
 기댄다. 게이트는 Codex 출력 파일과 PR 댓글의 일치만 확인하며, 위조된 Codex 리뷰(파일과 댓글을 함께 꾸민 경우)는 감지하지
@@ -176,19 +183,30 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `--debug` 등)과 pytest 설정 덮어쓰기(`-o`·`--override-ini` `key=<보호 경로>`, 예: `log_file=`)도 들어간다.
   - `rule-file`: 쓰는 대상이 G5 규칙 경로이면 ask다. 쓰는 대상은 셸 리다이렉트(`>`, `>>`, `2>`, `tee`, `Out-File`,
     `Set-Content`, `Add-Content`)의 대상, pytest 보고서 옵션과 `-o`·`--override-ini`의 값, 그리고 파일 변경 명령(`cp`,
-    `sed` 등)과 `git checkout`이 있는 단순 명령의 인자다. `>|`도 리다이렉트다. 따옴표 안의 공백(과 `\ `)은 대상을
-    나누지 않는다. 대상의 `.`·`..` 성분을 먼저 풀고, 그 경로가
+    `sed` 등)과 `git checkout`이 있는 단순 명령의 인자다. `>|`도 리다이렉트다. 따옴표 안의 공백(과 `\ `)과 셸 연산자
+    문자(`&`·`;`·`|`·`(`·`)`·`<`·`>`)는 대상을 나누지 않는다. 상대 경로는 명령의 디렉터리(`cd`·작업 디렉터리)에서 풀어
+    저장소 안으로 돌아오면(`../<이 worktree>/coverage.py`) 그 저장소 경로로 판정한다. 성분 이름이 `.`이나 공백으로 끝나면
+    (Windows는 `CLAUDE.md.`를 `CLAUDE.md`로 연다) 무엇이든 `rule-file` ask다. 파일 도구의 쓰기도 같다. 대상의 `.`·`..` 성분을 먼저 풀고, 그 경로가
     보호 경로이면 `protected-path`, `.git` 성분이 있으면 `raw-or-git` deny다. 아니면 게이트의 G5 분류
     (`src/moneylab/ops/policy.py`)를 guard에 옮긴 `g5_rule_path`로 판정한다. 절대 경로나 다른 worktree 경로는 뒤쪽 경로
     성분으로 판정하고, 루트에서만 성립하는 규칙(루트 `.py`, 루트 패키지)은 명령의 `cd`·작업 디렉터리로 저장소 안
     위치를 알 때나 절대 경로가 이 저장소 루트 아래일 때만 쓴다. 두 분류가 같은지는 `tests/test_agent_guard.py`가 검사한다. 파일 도구의 편집은 PR 작업이라 막지
-    않고, merge는 G5가 사용자에게 남긴다.
+    않는다. 그 PR은 게이트의 같은 검사(CI, Codex `APPROVE`)를 거쳐 merge된다.
   - `git checkout`이 경로를 되돌릴 수 있는 형태(패턴, `.`, `:` pathspec, 있는 경로, 브랜치처럼 보이지 않는 단어,
     `<tree-ish> <경로>`처럼 인자가 둘 이상인 경우)와 로컬 변경을 버리거나 섞는 옵션(`-p`·`-f`·`-m`, `-qp`·`-qf` 같은
-    묶음, `--patch`·`--force`·`--merge`)은 `git-write` ask다. 브랜치 전환은 `git switch`를 쓴다(`git checkout main`,
-    `git checkout agent/x`, `git checkout -`, `-b`·`-qb`는 그대로 pass).
+    묶음, `--patch`·`--force`·`--merge`)은 ask다. 규칙 이름은 대부분 `git-write`이고, 긴 옵션 `--force`·`--merge`는
+    그보다 앞선 문자열 규칙 `git-history`(`merge`·`reset` 등)가 먼저 잡아 `git-history`로 나온다. 결과는 같은 ask다.
+    브랜치 전환은 `git switch`를 쓴다(`git checkout main`,
+    `git checkout agent/x`, `git checkout -`, `-b`·`-qb`는 그대로 pass). `git switch`도 로컬 변경을 버리거나 섞는 형태
+    (`-f`·`--force`·`--discard-changes`·`-m`·`--merge`, `-qf` 같은 묶음)는 `git-write` ask다.
   - `pytest-config` (ask): pytest의 `-o`·`--override-ini`, `-c`·`--config-file`·`--inifile`·`--rootdir`(짧은 옵션 묶음
     `-qo`·`-qc` 포함), 환경 변수 `PYTEST_ADDOPTS`. 다른 설정이 보고서·캐시 파일을 어디든 쓰게 할 수 있다.
+  - `pytest-args` (ask): pytest는 정해진 일상 형태에서만 확인 없이 돈다. 허용되는 인자는 `-q`·`-x`·`-v`·`-s`(묶음 포함),
+    `-r<문자>`, `--tb=<short|no|line|long|native>`, `-p no:cacheprovider`, `-k <단어 하나>`, `--basetemp <경로>`
+    (경로는 `basetemp` 규칙이 판정), 그리고 시험 경로(`tests/x.py::name`, 절대 경로 포함)다. 그 밖의 인자(보고서 파일,
+    `-p <플러그인>`, `--lf`, `-W`, `--cov` 등)는 ask다. `.claude/settings.json`의 pytest allow 항목도
+    `.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/*` 형태로 좁혔다. 항목은 `*`로 끝나
+    뒤 인자를 고정하지 못하므로, 인자 목록 전체는 guard가 검사한다.
   - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
     wildcard(`*`) push refspec(`--repo`나 그 줄임 `--rep`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
   - 한계: 설정 파일 안의 값, 변수·명령 치환으로 만든 경로, 스크립트가 고르는 경로는 문자열 검사가 알 수 없다. 숨긴
@@ -425,13 +443,18 @@ GitHub CLI:
 - `git commit`의 비인용 heredoc 본문은 검사 전에 제거되어, 본문의 `$(…)`가 deny 대신 `git-commit` ask로 내려간다.
   후속 작업으로 미뤘다(`tests/test_agent_guard.py`의 strict xfail).
 - 다른 worktree를 대상으로 한 명령은 문자열 규칙으로만 판정하며, 파일 도구와 동등한 보호를 보장하지 않는다. 상대 경로, `cd` 이후
-  실행, 변수·문자열·스크립트 내부에서 조립한 경로는 보호 경로로 인식되지 않을 수 있다. 공백이 든 인용 경로로의 redirect도 경로
-  전체를 하나로 보지 못한다. 반대로 문자열 규칙은 저장소를 구분하지 않아서 다른 저장소의 같은 경로 문자열도 같은 판정을 받을 수 있다.
+  실행, 변수·문자열·스크립트 내부에서 조립한 경로는 보호 경로로 인식되지 않을 수 있다. 반대로 문자열 규칙은 저장소를 구분하지 않아서 다른 저장소의 같은 경로 문자열도 같은 판정을 받을 수 있다.
 - 명령 판정 함수는 PowerShell 명령도 같은 문자열 규칙으로 처리하지만, PowerShell 도구 호출에 hook이 실제로 적용되는지는 직접 관측하지
   않았다.
 - `prereg-protected`의 동결 판정은 로컬 `origin/main` ref를 본다. fetch하지 않아 ref가 오래되었으면 최근 동결된 파일이
   pass로 판정될 수 있다. 그 변경은 CI 필수 job의 freeze check(PR base 기준)가 막는다.
 - `configs/backtest_costs.toml`은 guard가 보호하지 않는다. 변경 제한은 Work Order와 gate가 맡는다.
+- 쓰는 대상의 판정은 문자열 검사다. 변수·명령 치환(`$X/coverage.py`, `$(…)`), 셸 확장(`{a,b}`, `~`), 짧은 8.3 이름
+  (`CLAUDE~1.MD`), NTFS 대체 데이터 스트림(`x:stream`), 대소문자만 다른 드라이브 표기 같은 특이한 셸 표기는 대상을
+  알아보지 못할 수 있다. 이런 표기 대부분은 다른 규칙(`inline-code`, `git-write`, `pytest-args`, 권한 확인 창)에서
+  확인 창을 만나지만, 모두 그렇다는 보장은 없다. 보호 경로(`protected-path`)의 deny는 이와 별도로 원래 문자열 규칙도 적용된다.
+- `pytest-args`는 인자 목록만 본다. 시험 경로가 고르는 `conftest.py`와 시험 코드 자체는 실행된다(그 코드의 변경은 PR과
+  리뷰가 다룬다).
 
 ## 5. Skill 작성 규칙
 
