@@ -238,13 +238,18 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
 
 def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime],
                     sleep: Callable[[float], None], attempts_at: tuple[int, ...] = (2, 20, 40)) -> list[dict[str, Any]]:
-    """Attempts at 00:59:02, :20 and :40 UTC (local clock) until one is valid. Refuses outside 00:58-00:59."""
+    """Attempts at 00:59:02, :20 and :40 UTC (local clock) until one is valid. Refuses outside 00:58-00:59.
+    At most one request per slot: a slot is skipped when the next slot has also passed (a late start or a slow
+    response), so a late run makes one catch-up request for the latest passed slot, never a burst."""
     now = _now_utc(utcnow())
     if (now.hour, now.minute) not in ((0, 58), SNAPSHOT_MINUTE):
         raise RecorderError(f"snapshot runs at 00:58-00:59 UTC, not {utc_iso(now)}")
     base = now.replace(minute=59, second=0, microsecond=0)
     out = []
-    for sec in attempts_at:
+    for i, sec in enumerate(attempts_at):
+        later = attempts_at[i + 1:]
+        if later and _now_utc(utcnow()) >= base + timedelta(seconds=later[0]):
+            continue  # this slot and the next have passed: take the latest one only
         wait = (base + timedelta(seconds=sec) - _now_utc(utcnow())).total_seconds()
         if wait > 0:
             sleep(wait)
@@ -529,7 +534,27 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
                 raise RecorderError(f"integrity: {run_rel} was made under another start.json (the study clock "
                                     "is never restarted)")
             out.append((doc, run, str(c["published_utc"]), end_path))
+    _check_surviving_predecessors(roots, {_rel(r[3], roots) for r in out})
     return out
+
+
+def _check_surviving_predecessors(roots: Roots, committed_ends: set[str]) -> None:
+    """A run starts only from committed end states (or from its own batch's earlier dates). So a surviving run
+    record whose start_states names an end state that is not committed now proves lost history: a restore
+    without hashes/, or a stale hashes/ with newer records. The recorder stops instead of starting the cells
+    again from J0 (D14). An interrupted first run (all start states null) or an unpublished batch that starts
+    from its own files is not such evidence."""
+    for run_path in _files(roots.study / "records", "run_*.json"):
+        run = _read_json(run_path)
+        batch = run_path.name[len("run_"):]
+        for src in (run.get("start_states") or {}).values():
+            if not src:
+                continue
+            ref = str(src.get("file", ""))
+            if ref in committed_ends or Path(ref).name == f"end_state_{batch}":
+                continue
+            raise RecorderError(f"integrity: {_rel(run_path, roots)} started from {ref}, which is no longer a "
+                                "committed end state (a restore without its hash files?)")
 
 
 def _cell_good(key: str, run: dict[str, Any], published: str) -> bool:

@@ -99,9 +99,9 @@ DECISIONS = (
     "D10 a measurement with no price at all (no hourly bar ended by M_k and no earlier measured price) records "
     "price, equity and weight as null and skips the risk watch (VT-M60 writes no daily row then); the first "
     "fallback may be an hourly close ended before J0 (prereg M66: the valuation is the last price known)",
-    "D11 trial (DRY_RUN) records keep the decisions, orders and mock fills, with the decision-time equity and "
-    "current weight the rules need, but no measured (01:00) equity, weight, return or risk watch (no performance "
-    "is computed)",
+    "D11 trial (DRY_RUN) records keep the decisions, orders and mock fills, with the decision-time equity (used "
+    "internally) and current weight (recorded) the rules need, but no measured (01:00) equity, weight, return "
+    "or risk watch (no performance is computed)",
 )
 
 

@@ -931,4 +931,64 @@ def test_unlistable_evidence_directory_stops_the_recorder(tmp_path, monkeypatch,
 def test_trial_run_embeds_the_corrected_d11(tmp_path):
     # review 8 MINOR-01: the decision declaration serialized in every run matches the trial behaviour
     d11 = next(d for d in lf.DECISIONS if d.startswith("D11"))
-    assert "decision-time equity and current weight" in d11 and "no measured" in d11
+    assert "decision-time equity (used internally) and current weight (recorded)" in d11 and "no measured" in d11
+
+
+# --- review 9 regressions --------------------------------------------------------------------------------------
+
+def _four_committed_days(tmp_path, name, keep_hashes_after=None):
+    """Four committed days; with keep_hashes_after=k, a copy of hashes/ as it was after day k is returned."""
+    import shutil
+    ro = roots(tmp_path / name)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    stale = None
+    for i in range(4):
+        day_run(ro, cal.j0 + i * DAY, lookback=i == 0)
+        if keep_hashes_after == i:
+            stale = tmp_path / f"{name}-hashes-backup"
+            shutil.copytree(ro.study / "hashes", stale)
+    return ro, stale
+
+
+def test_restore_without_hash_files_stops_instead_of_restarting(tmp_path):
+    # review 9 MAJOR-01: surviving records that started from committed end states prove lost history
+    ro, _ = _four_committed_days(tmp_path, "nohashes")
+    (ro.study / "hashes").rename(ro.study / "hashes-not-restored")
+    before = sorted(p for p in ro.study.rglob("*") if p.is_file())
+    with pytest.raises(rec.RecorderError, match="no longer a committed end state"):
+        rec.cell_checkpoints(ro)
+    cal = lf.Calendar(R_DAY)
+    t = cal.j0 + 4 * DAY + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="no longer a committed end state"):
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    assert sorted(p for p in ro.study.rglob("*") if p.is_file()) == before
+
+
+def test_stale_hash_files_with_newer_records_stop(tmp_path):
+    ro, stale = _four_committed_days(tmp_path, "stale", keep_hashes_after=1)
+    (ro.study / "hashes").rename(ro.study / "hashes-newer")
+    stale.rename(ro.study / "hashes")
+    with pytest.raises(rec.RecorderError, match="no longer a committed end state"):
+        rec.cell_checkpoints(ro)
+
+
+def test_interrupted_first_run_is_not_lost_history(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    written = day_run(ro, cal.j0, lookback=True)
+    written[-1].rename(written[-1].with_name("marker-never-written.txt"))  # stopped before its commit marker
+    assert rec.cell_checkpoints(ro) == {}  # the first run's start states are null: nothing proves a loss
+
+
+@pytest.mark.parametrize("start, expected", [((0, 59, 45), 1), ((0, 59, 25), 2), ((0, 58, 50), 3)])
+def test_snapshot_slots_are_never_a_burst(tmp_path, start, expected):
+    # review 9 MINOR-02: one request per slot; a late start takes only the latest passed slot
+    clock = [datetime(2026, 6, 10, *start, tzinfo=UTC)]
+
+    def sleep(s):
+        clock[0] += timedelta(seconds=s)
+    out = rec.snapshot_window(HttpClient(REST_BASE_URL, session=BookSession(0)), roots(tmp_path),
+                              utcnow=lambda: clock[0], sleep=sleep)
+    assert len(out) == expected and not any(o["valid"] for o in out)
