@@ -765,3 +765,74 @@ def test_replay_reports_code_commit_and_start_record_differences(tmp_path):
     start = ro.study / "start.json"
     start.write_text(start.read_text(encoding="utf-8") + " ", encoding="utf-8")
     assert rec.replay_run(ro, run_file, code_commit="0" * 40) == ["start_record"]
+
+
+# --- review 6 regressions --------------------------------------------------------------------------------------
+
+def _rewrite_start(ro, **change):
+    start = ro.study / "start.json"
+    doc = json.loads(start.read_text(encoding="utf-8"))
+    doc.update(change)
+    start.write_text(json.dumps(doc), encoding="utf-8")
+
+
+@pytest.mark.parametrize("change", [
+    {"r_day": "2026-06-09T00:00:00Z", "j0": "2026-06-10T00:00:00Z"},  # another R
+    {"code_commit": "1" * 40},  # same R, other provenance
+])
+def test_changed_start_record_stops_the_recorder(tmp_path, change):
+    # review 6 MAJOR-01: the study clock is never restarted; committed runs pin the start record
+    ro, _ = _two_committed_days(tmp_path, "start")
+    _rewrite_start(ro, **change)
+    with pytest.raises(rec.RecorderError, match="another start.json|hash file lists"):
+        rec.cell_checkpoints(ro)
+
+
+def test_start_record_of_another_preregistration_is_refused(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    _rewrite_start(ro, prereg_sha256="0" * 64)
+    with pytest.raises(rec.RecorderError, match="frozen preregistration"):
+        rec.load_start(ro)
+
+
+def _first_inputs(ro):
+    run = sorted((ro.study / "records").rglob("run_*.json"))[0]
+    return [ro.candles / p["dir"] for p in json.loads(run.read_text(encoding="utf-8"))["inputs"]]
+
+
+@pytest.mark.parametrize("damage", ["delete_dir", "delete_pull_json", "change_pull_json"])
+def test_lost_or_changed_committed_pull_stops_the_recorder(tmp_path, damage):
+    # review 6 MAJOR-02: a pull a committed run used is accepted evidence, not an optional input
+    import shutil
+    ro, _ = _two_committed_days(tmp_path, damage)
+    victim = _first_inputs(ro)[0]
+    if damage == "delete_dir":
+        shutil.rmtree(victim)
+    elif damage == "delete_pull_json":
+        (victim / "pull.json").unlink()
+    else:
+        (victim / "pull.json").write_text((victim / "pull.json").read_text(encoding="utf-8") + " ", encoding="utf-8")
+    cal = lf.Calendar(R_DAY)
+    with pytest.raises(rec.RecorderError, match="pulls used by committed runs"):
+        day_run(ro, cal.j0 + 3 * DAY)
+
+
+def test_unrelated_unfinished_pull_is_still_only_excluded(tmp_path):
+    ro, _ = _two_committed_days(tmp_path, "unfinished")
+    cal = lf.Calendar(R_DAY)
+    (ro.candles / "day_KRW-BTC_20260613T010500000000Z").mkdir()
+    run = json.loads(day_run(ro, cal.j0 + 3 * DAY)[0].read_text(encoding="utf-8"))
+    assert {"dir": "day_KRW-BTC_20260613T010500000000Z",
+            "reason": "pull.json missing (stopped before its first write)"} in run["inputs_excluded"]
+
+
+def test_edited_newest_marker_is_caught_by_its_own_name(tmp_path):
+    # review 6 MINOR-01: the newest marker is not listed yet, but its name and folder carry its publication time
+    ro, markers = _two_committed_days(tmp_path, "newest")
+    newest = markers[-1]
+    doc = json.loads(newest.read_text(encoding="utf-8"))
+    doc["published_utc"] = (rec._parse(doc["published_utc"]) + DAY).strftime("%Y-%m-%dT%H:%M:%SZ")
+    newest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="does not match its name"):
+        rec.cell_checkpoints(ro)

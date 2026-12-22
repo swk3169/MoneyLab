@@ -173,8 +173,9 @@ def load_start(roots: Roots) -> tuple[dict[str, Any], lf.Calendar]:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RecorderError(f"cannot read {path}: {exc}") from exc
-    if doc.get("study") != lf.STUDY_ID or doc.get("mode") != roots.mode:
-        raise RecorderError(f"{path} is not a {lf.STUDY_ID} {roots.mode} start record")
+    if doc.get("study") != lf.STUDY_ID or doc.get("mode") != roots.mode \
+            or doc.get("prereg_sha256") != lf.PREREG_SHA256:
+        raise RecorderError(f"{path} is not a {lf.STUDY_ID} {roots.mode} start record of the frozen preregistration")
     return doc, lf.Calendar(datetime.fromisoformat(doc["r_day"].replace("Z", "+00:00")))
 
 
@@ -455,6 +456,19 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
     out = []
     for f in sorted(base.rglob("published_*.json")) if base.exists() else []:
         doc = _read_json(f)
+        # the marker's own fields agree with its name and place (the stamp is the clock read for it): an edited
+        # newest marker, which no hash file lists yet, is caught where it contradicts them (D14)
+        try:
+            published = _parse(str(doc.get("published_utc")))
+        except ValueError:
+            published = None
+        runs = doc.get("runs")
+        if doc.get("schema") != SCHEMA or doc.get("study") != lf.STUDY_ID or published is None \
+                or f.name[len("published_"):][:15] != published.strftime("%Y%m%dT%H%M%S") \
+                or f.parent.name != published.strftime("%Y-%m-%d") \
+                or not isinstance(runs, list) or not runs \
+                or not all(isinstance(r, list) and len(r) == 2 for r in runs):
+            raise RecorderError(f"integrity: commit marker {f.name} does not match its name, place or schema")
         man = _abs(doc.get("manifest", ""), roots)
         if not man.is_file() or sha256_file(man) != doc.get("manifest_sha256"):
             raise RecorderError(f"integrity: the hash file named by {f.name} is missing or changed")
@@ -466,8 +480,15 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
 def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], str, Path]]:
     """(end state, run, publication time, end-state path) of every committed run, after checking its evidence.
     A committed end state or run file that is missing, changed, unlisted or not of the same run stops the
-    recorder: a broken record is reported, never skipped (prereg G4)."""
+    recorder: a broken record is reported, never skipped (prereg G4). The start record must be the one every
+    committed run was made under (and, once a hash file lists it, the listed bytes): the study clock is never
+    restarted (prereg) and a changed R or start provenance is a G4 mismatch."""
     listed = _listed(roots)
+    start = roots.study / "start.json"
+    start_sha = sha256_file(start) if start.is_file() else None
+    start_rel = _rel(start, roots)
+    if start_rel in listed and listed[start_rel] != start_sha:
+        raise RecorderError("integrity: start.json differs from the bytes a hash file lists")
     out = []
     for c, files in _commits(roots, listed):
         for end_rel, run_rel in c.get("runs", []):
@@ -482,6 +503,9 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
                     or run.get("record_date") != doc.get("record_date") or run.get("run_utc") != doc.get("run_utc") \
                     or run.get("study") != lf.STUDY_ID or doc.get("study") != lf.STUDY_ID:
                 raise RecorderError(f"integrity: {end_rel} and {run_rel} do not belong to the same run")
+            if run.get("start_record_sha256") != start_sha:
+                raise RecorderError(f"integrity: {run_rel} was made under another start.json (the study clock "
+                                    "is never restarted)")
             out.append((doc, run, str(c["published_utc"]), end_path))
     return out
 
@@ -501,13 +525,27 @@ def _cell_good(key: str, run: dict[str, Any], published: str) -> bool:
     return True
 
 
-def cell_checkpoints(roots: Roots) -> dict[str, tuple[Path, str, dict[str, Any]]]:
+def committed_inputs_problems(committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]],
+                              inputs: Inputs) -> list[str]:
+    """Pulls a committed run used that are no longer available with the same pull.json SHA-256 (deleted,
+    unreadable, no longer complete, or changed). Accepted evidence is never dropped silently: the caller stops
+    (prereg G4). A pull no committed run used may still be excluded as unfinished or failed (D7)."""
+    have = {p["dir"]: p["pull_json_sha256"] for p in inputs.pulls}
+    used: dict[str, str] = {}
+    for _, run, _, _ in committed:
+        for p in run.get("inputs", []):
+            used.setdefault(p["dir"], p["pull_json_sha256"])
+    return sorted(d for d, sha in used.items() if have.get(d) != sha)
+
+
+def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]] | None = None
+                     ) -> dict[str, tuple[Path, str, dict[str, Any]]]:
     """For every cell: (end-state file, record date, cell state) of its latest good committed end state (latest
     record date, then latest run). Each cell has its own checkpoint, so recovering one candidate never recomputes
     another candidate's complete originals. A record date's accepted state can span several files; the run
     record's start_states names them per cell."""
-    runs = sorted(_committed_runs(roots), key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name),
-                  reverse=True)
+    runs = sorted(_committed_runs(roots) if committed is None else committed,
+                  key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
     out: dict[str, tuple[Path, str, dict[str, Any]]] = {}
     for doc, run, published, path in runs:
         for key, cell in doc["cells"].items():
@@ -764,7 +802,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
         raise RecorderError(f"record runs between 01:05 and 23:50 UTC, not {utc_iso(now)}")
     with StudyLock(roots):
-        cps = cell_checkpoints(roots)
+        committed = _committed_runs(roots)
+        cps = cell_checkpoints(roots, committed)
         keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
         states: dict[str, lf.CellState] = {}
         done: dict[str, datetime] = {}  # the last record date each cell has
@@ -782,6 +821,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         if next_date > last_date:
             raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
         inputs = load_inputs(roots, before=now)
+        if lost := committed_inputs_problems(committed, inputs):
+            raise RecorderError(f"integrity: pulls used by committed runs are missing or changed: {lost}")
         trial = roots.mode == "trial"
         written: list[Path] = []
         runs: list[list[str]] = []
