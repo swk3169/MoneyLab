@@ -441,17 +441,25 @@ def _abs(rel: str, roots: Roots) -> Path:
     return (roots.raw if name == "raw" else roots.processed) / rest
 
 
-def _commits(roots: Roots) -> list[dict[str, Any]]:
-    """The study's commit markers (D14), each checked against the hash file it names. A marker is written after
-    its hash file; a run without one (stopped, or overlapping and refused) has no committed records."""
+def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any], dict[str, str]]]:
+    """The study's commit markers (D14) with the files of the hash file each names. A marker is written after
+    its hash file; a run without one (stopped, or overlapping and refused) has no committed records. Every
+    marker a later hash file lists must still exist with the same bytes (a lost or edited marker stops the
+    recorder); only the newest marker(s), which no hash file lists yet, rest on their own hash file's check."""
     base = roots.study / "hashes"
+    for rel, sha in listed.items():
+        if rel.startswith(_rel(base, roots) + "/") and Path(rel).name.startswith("published_"):
+            p = _abs(rel, roots)
+            if not p.is_file() or sha256_file(p) != sha:
+                raise RecorderError(f"integrity: commit marker {rel} is missing or changed")
     out = []
     for f in sorted(base.rglob("published_*.json")) if base.exists() else []:
         doc = _read_json(f)
         man = _abs(doc.get("manifest", ""), roots)
         if not man.is_file() or sha256_file(man) != doc.get("manifest_sha256"):
             raise RecorderError(f"integrity: the hash file named by {f.name} is missing or changed")
-        out.append(doc)
+        files = {item["path"]: item["sha256"] for item in _read_json(man).get("files", [])}
+        out.append((doc, files))
     return out
 
 
@@ -461,12 +469,14 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
     recorder: a broken record is reported, never skipped (prereg G4)."""
     listed = _listed(roots)
     out = []
-    for c in _commits(roots):
+    for c, files in _commits(roots, listed):
         for end_rel, run_rel in c.get("runs", []):
             end_path, run_path = _abs(end_rel, roots), _abs(run_rel, roots)
             for rel, p in ((end_rel, end_path), (run_rel, run_path)):
-                if not p.is_file() or listed.get(rel) != sha256_file(p):
-                    raise RecorderError(f"integrity: committed file {rel} is missing, unlisted or changed")
+                # listed in the hash file of this very commit, with the same bytes
+                if not p.is_file() or files.get(rel) != sha256_file(p):
+                    raise RecorderError(f"integrity: committed file {rel} is missing, not in its commit's hash "
+                                        "file, or changed")
             doc, run = _read_json(end_path), _read_json(run_path)
             if doc.get("run_file") != run_rel or doc.get("run_sha256") != sha256_file(run_path) \
                     or run.get("record_date") != doc.get("record_date") or run.get("run_utc") != doc.get("run_utc") \
@@ -557,7 +567,7 @@ def candidate_problems(cell: dict[str, Any], strategy: str, *, trial: bool = Fal
             or dec.get("existing") not in (lf.NONE, lf.KEPT, lf.CANCELLED) \
             or dec.get("new") not in (lf.ORDER, lf.NO_ORDER, lf.REFUSED) \
             or not _present(dec, "decision_day", "information_limit") \
-            or not _present(dec.get("input_bars"), "count", "first_start", "last_start"):
+            or not _present(dec.get("input_bars"), "count", "first_start", "last_start", "sha256"):
         out.append("decision")
     else:
         r = dec["result"]
@@ -789,6 +799,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                        "recovery_run_date": utc_iso(today) if recovered else None,
                        "code_commit": code_commit, "start_record_sha256": sha256_file(roots.study / "start.json"),
                        "start_states": {k: source.get(k) for k in stepped},  # None: the initial state
+                       # the exact cutoff (microseconds): pulls finished strictly before it are the inputs
+                       "input_cutoff_utc": now.isoformat(),
                        "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
                        "input_conflicts": inputs.conflicts, "first_decision_check": check,
                        "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
@@ -822,15 +834,23 @@ def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
                    _json_bytes(doc))
 
 
-def replay_run(roots: Roots, run_file: Path) -> list[str]:
-    """Differences between a committed run record and its replay (empty: reproduced). Each stepped cell starts
-    from the end-state file its `start_states` names (checked: SHA-256, the cell, the preceding record date) or
-    from the initial state; the inputs are the pulls finished before the run, which must equal the run's list
-    (prereg G4). The replayed cells, G1 entries and end states must equal the recorded ones."""
+def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
+    """Differences between a committed run record and its replay (empty: fully reproduced, prereg G4). Checked:
+    the code commit the caller runs (`code_commit`) and the start record's SHA-256 against the run's; each
+    stepped cell starts from the end-state file its `start_states` names (SHA-256, the cell, the preceding
+    record date) or from the initial state; the inputs are the pulls finished strictly before the recorded
+    `input_cutoff_utc`, which must equal the run's list. The replayed cells, G1 entries, first-decision check
+    and end states must equal the recorded ones. A difference in "code_commit" or "start_record" means the
+    economic equality of the rest is not a full G4 reproduction."""
     run = _read_json(run_file)
     end = _read_json(run_file.with_name(run_file.name.replace("run_", "end_state_", 1)))
     _, cal = load_start(roots)
-    date, now = _parse(run["record_date"]), _parse(run["run_utc"])
+    diffs = []
+    if code_commit != run["code_commit"]:
+        diffs.append("code_commit")
+    if sha256_file(roots.study / "start.json") != run["start_record_sha256"]:
+        diffs.append("start_record")
+    date, now = _parse(run["record_date"]), datetime.fromisoformat(run["input_cutoff_utc"])
     states: dict[str, lf.CellState] = {}
     for key, src in run["start_states"].items():
         if src is None:
@@ -847,13 +867,14 @@ def replay_run(roots: Roots, run_file: Path) -> list[str]:
     inputs = load_inputs(roots, before=now)
     if inputs.pulls != run["inputs"]:
         raise RecorderError("the pulls finished before the run differ from the run's input list")
-    cells, new_states, g1, _ = _compute_date(states, date, inputs, cal, now=now, today=_day0(now),
-                                             trial=run["mode"] == "trial")
-    diffs = []
+    cells, new_states, g1, check = _compute_date(states, date, inputs, cal, now=now, today=_day0(now),
+                                                 trial=run["mode"] == "trial")
     if json.loads(_json_bytes(cells)) != run["cells"]:
         diffs.append("cells")
     if g1 != run["g1"]:
         diffs.append("g1")
+    if json.loads(_json_bytes(check)) != run["first_decision_check"]:
+        diffs.append("first_decision_check")
     if {k: lf.state_to_doc(v) for k, v in new_states.items()} != end["cells"]:
         diffs.append("end state")
     return diffs

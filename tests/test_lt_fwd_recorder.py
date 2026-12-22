@@ -294,7 +294,7 @@ def test_g1_fixes_not_evaluable_at_three_consecutive_or_eight_total():
 def test_candidate_problems_finds_empty_items():
     good = {"decision": {"result": lf.NOT_DECISION_DAY, "existing": lf.NONE, "new": lf.NO_ORDER,
                          "decision_day": "d", "information_limit": "t",
-                         "input_bars": {"count": 1, "first_start": "a", "last_start": "a"}},
+                         "input_bars": {"count": 1, "first_start": "a", "last_start": "a", "sha256": "h"}},
             "e0_fill": {"status": lf.NO_ORDER_DUE},
             "measure": {"status": lf.BAR, "equity": "1", "cash": "1", "quantity": "0", "weight": "0",
                         "mark_price": "5", "mark_bar_end": "t"},
@@ -632,19 +632,19 @@ def test_mixed_predecessor_runs_replay_exactly(tmp_path, monkeypatch):
     runs = [p for p in written if p.name.startswith("run_")]  # the A recovery of J0 + 1 and J0 + 2
     assert len(runs) == 2
     for p in runs + [sorted((ro.study / "records").rglob("run_*.json"))[0]]:  # and J0 itself
-        assert rec.replay_run(ro, p) == [], p
+        assert rec.replay_run(ro, p, code_commit="0" * 40) == [], p
     # a start state that changed after the run is refused
     src = rec._abs(json.loads(last_run.read_text(encoding="utf-8"))["start_states"]["B2/E0"]["file"], ro)
     src.write_text(src.read_text(encoding="utf-8") + " ", encoding="utf-8")
     with pytest.raises(rec.RecorderError, match="integrity"):
-        rec.replay_run(ro, last_run)
+        rec.replay_run(ro, last_run, code_commit="0" * 40)
 
 
 def test_terminal_records_need_a_registered_status_and_their_fields():
     # MINOR-02: field removal from terminal records and side-specific order fields
     base = {"decision": {"result": lf.EXIT_PLAN, "existing": lf.NONE, "new": lf.REFUSED, "refused": "below_min",
                          "decision_price": "1", "decision_day": "d", "information_limit": "t",
-                         "input_bars": {"count": 1, "first_start": "a", "last_start": "a"}},
+                         "input_bars": {"count": 1, "first_start": "a", "last_start": "a", "sha256": "h"}},
             "e0_fill": {"status": lf.NO_ORDER_DUE, "reason": "below_min"},
             "measure": {"status": lf.BAR, "equity": "1", "cash": "1", "quantity": "0", "weight": "0",
                         "mark_price": "5", "mark_bar_end": "t"},
@@ -673,3 +673,95 @@ def test_pull_directory_without_pull_json_is_listed_as_excluded(tmp_path):
     empty.mkdir(parents=True)
     run = json.loads(day_run(ro, cal.j0, lookback=True)[0].read_text(encoding="utf-8"))
     assert {"dir": empty.name, "reason": "pull.json missing (stopped before its first write)"} in run["inputs_excluded"]
+
+
+# --- review 5 regressions --------------------------------------------------------------------------------------
+
+def _set_finished(pull_dir, finished):
+    meta = pull_dir / "pull.json"
+    doc = json.loads(meta.read_text(encoding="utf-8"))
+    doc["finished_utc"] = finished.isoformat()
+    meta.write_text(json.dumps(doc), encoding="utf-8")
+
+
+@pytest.mark.parametrize("offset_us, included", [(-1, True), (0, False), (1, False)])
+def test_input_cutoff_keeps_microseconds_and_replay_uses_it(tmp_path, offset_us, included):
+    # review 5 MAJOR-01: a pull finishing within the run's second is selected the same way by run and replay
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    t_collect = cal.j0 + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(t_collect), ro, now=t_collect, lookback=True, max_pages=60, utcnow=lambda: t_collect)
+    run_at = cal.j0 + timedelta(hours=1, minutes=10, microseconds=800_000)
+    import shutil
+    late = ro.candles / "hour_KRW-BTC_20260611T011000000000Z"
+    shutil.copytree(next(d for d in ro.candles.iterdir() if d.name.startswith("hour_")), late)
+    _set_finished(late, run_at + timedelta(microseconds=offset_us))
+    written = rec.record(ro, now=run_at, code_commit="0" * 40, clean=False, utcnow=lambda: run_at)
+    run = json.loads(written[0].read_text(encoding="utf-8"))
+    assert run["input_cutoff_utc"] == run_at.isoformat()
+    assert any(p["dir"] == late.name for p in run["inputs"]) is included
+    assert rec.replay_run(ro, written[0], code_commit="0" * 40) == []
+
+
+def _two_committed_days(tmp_path, name):
+    ro = roots(tmp_path / name)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    for i in range(3):
+        day_run(ro, cal.j0 + i * DAY, lookback=i == 0)
+    markers = sorted((ro.study / "hashes").rglob("published_*.json"))
+    return ro, markers
+
+
+def test_lost_or_edited_commit_marker_stops_the_recorder(tmp_path):
+    # review 5 MAJOR-02: a marker a later hash file lists must exist with the same bytes
+    ro, markers = _two_committed_days(tmp_path, "lost")
+    markers[1].rename(markers[1].with_name("moved_aside.json"))  # the intermediate marker
+    with pytest.raises(rec.RecorderError, match="commit marker"):
+        rec.cell_checkpoints(ro)
+    ro, markers = _two_committed_days(tmp_path, "edited")
+    doc = json.loads(markers[0].read_text(encoding="utf-8"))
+    doc["published_utc"] = "2099-01-01T00:00:00Z"
+    markers[0].write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="commit marker"):
+        rec.cell_checkpoints(ro)
+
+
+def test_committed_pair_must_be_in_its_own_commits_hash_file(tmp_path):
+    ro, markers = _two_committed_days(tmp_path, "pair")
+    newest = markers[-1]  # no later hash file lists it yet
+    doc = json.loads(newest.read_text(encoding="utf-8"))
+    first = json.loads(markers[0].read_text(encoding="utf-8"))
+    doc["runs"] = doc["runs"] + first["runs"]  # a run committed by another marker's hash file
+    newest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="not in its commit's hash file"):
+        rec.cell_checkpoints(ro)
+
+
+def test_decision_input_window_has_a_digest_checked_by_g1(tmp_path):
+    # review 5 MINOR-01: the decision records the hash of its input window, and G1 requires it
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    run = json.loads(day_run(ro, cal.j0 + DAY)[0].read_text(encoding="utf-8"))
+    ib = run["cells"]["B/E0"]["decision"]["input_bars"]
+    inputs = rec.load_inputs(ro, before=cal.j0 + 2 * DAY)
+    window = [b for b in inputs.daily.bars if ib["first_start"] <= lf.utc_iso(b.start_utc) <= ib["last_start"]]
+    assert len(window) == ib["count"] and ib["sha256"] == lf.bars_digest(window)
+    cell = run["cells"]["B/E0"]
+    del cell["decision"]["input_bars"]["sha256"]
+    assert "decision" in rec.candidate_problems(cell, "B")
+
+
+def test_replay_reports_code_commit_and_start_record_differences(tmp_path):
+    # review 5 MINOR-02: economic equality alone is not a full G4 reproduction
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    run_file = day_run(ro, cal.j0, lookback=True)[0]
+    assert rec.replay_run(ro, run_file, code_commit="1" * 40) == ["code_commit"]
+    start = ro.study / "start.json"
+    start.write_text(start.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    assert rec.replay_run(ro, run_file, code_commit="0" * 40) == ["start_record"]

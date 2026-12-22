@@ -17,8 +17,9 @@ open are listed in DECISIONS and in docs/lt_fwd_01_implementation_decisions.md (
 
 from __future__ import annotations
 
+import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
@@ -340,6 +341,14 @@ def costs_for(scenario: str, fee_bps: int = FEE_BPS, capital: Decimal = CAPITAL)
     return prereg_costs(fee_bps, scenario, capital)[0]
 
 
+def bars_digest(bars: Sequence[Any]) -> str:
+    """SHA-256 of a decision's input window (prereg "입력 봉 범위와 해시"): one line per bar, in order, with
+    the bucket start and the OHLC as recorded ("start,open,high,low,close\\n"); an empty window hashes the
+    empty text. A missing bucket inside the range shows as a gap in the starts."""
+    text = "".join(f"{utc_iso(b.start_utc)},{b.open},{b.high},{b.low},{b.close}\n" for b in bars)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _ref(p: Pending) -> dict[str, Any]:
     return {"decision_day": utc_iso(p.day), "side": p.side, "krw": None if p.krw is None else str(p.krw),
             "quantity": None if p.quantity is None else str(p.quantity)}
@@ -463,7 +472,8 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
     window = view.last(1 if day == cal.final else INPUT_BARS.get(st.strategy, 1))  # the exit reads only C_D
     decision_rec["input_bars"] = {"interval": "day", "count": len(window),
                                   "first_start": utc_iso(window[0].start_utc) if window else None,
-                                  "last_start": utc_iso(window[-1].start_utc) if window else None}
+                                  "last_start": utc_iso(window[-1].start_utc) if window else None,
+                                  "sha256": bars_digest(window)}
 
     if day == cal.final:
         decision_rec |= _exit_step(st, day, p_dec, decided_at, val_time, daily, hourly, costs, rules, fills, cal)
