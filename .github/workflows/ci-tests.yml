@@ -35,8 +35,9 @@ jobs:
       # The validator comes from the base commit, not from the PR, and runs isolated: -I, nothing of
       # the PR installed yet, started from the temp folder (not the checkout), and it starts git by
       # absolute path from PATH outside the checkout. Only when the base has no validator yet (the PR
-      # that introduces it) does the PR's own copy run. This file itself is user-only (gate G5), and
-      # the gate requires this step to have run and passed (G3); the step name prefix "Freeze check"
+      # that introduces it) does the PR's own copy run. This file itself is a rule file (gate G5 RULES:
+      # merged only with CI and a fresh Codex APPROVE on the exact head, and named in the merge record),
+      # and the gate requires this step to have run and passed (G3); the step name prefix "Freeze check"
       # is what G3 looks for.
       - name: Freeze check (preregistrations, validator from the base commit)
         if: github.event_name == 'pull_request'

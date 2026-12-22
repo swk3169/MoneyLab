@@ -184,11 +184,14 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `--debug` 등)과 pytest 설정 덮어쓰기(`-o`·`--override-ini` `key=<보호 경로>`, 예: `log_file=`)도 들어간다.
   - `rule-file`: 쓰는 대상이 G5 규칙 경로이면 ask다. 쓰는 대상은 셸 리다이렉트(`>`, `>>`, `2>`, `tee`, `Out-File`,
     `Set-Content`, `Add-Content`)의 대상, pytest 보고서 옵션과 `-o`·`--override-ini`의 값, 그리고 파일 변경 명령(`cp`,
-    `sed`, 파일을 복사하는 `install` 등)과 `git checkout`·`git checkout-index`가 있는 단순 명령의 인자다(패키지 관리자의
-    `pip install`·`npm install` 등은 아니다). `>|`도 리다이렉트다. 따옴표 안의 공백(과 `\ `)과 셸 연산자
+    `sed`, 명령 자리에 온 `install`(옵션 형태와 관계없이) 등)과 `git checkout`·`git checkout-index`·`git read-tree`가
+    있는 단순 명령의 인자다(패키지 관리자의 `pip install`·`npm install`·`make install`은 아니다). `>|`와 bash의 `>& 파일`
+    (`>&파일`)도 리다이렉트다. `>&2`·`2>&1`·`>&-`처럼 숫자나 `-`만 오는 것은 파일 쓰기가 아니다. 따옴표 안의 공백(과 `\ `)과 셸 연산자
     문자(`&`·`;`·`|`·`(`·`)`·`<`·`>`)는 대상을 나누지 않는다. 상대 경로는 명령이 돌 수 있는 모든 디렉터리에서 풀어
     저장소 안으로 돌아오면(`../<이 worktree>/coverage.py`) 그 저장소 경로로 판정한다. 그 디렉터리는 작업 디렉터리에서
-    시작해 쓰기 앞에 있는 `cd`·`pushd`를 차례로 풀어 얻는다(상대 `cd`는 바로 앞 디렉터리 기준). `cd X &&` 뒤 명령은 X에서만
+    시작해 쓰기 앞에 있는 `cd`·`pushd`·`popd`(와 PowerShell `Set-Location`·`Push-Location`·`Pop-Location`)를 차례로 풀어
+    얻는다(상대 `cd`는 바로 앞 디렉터리 기준, `popd`는 짝이 되는 `pushd` 앞 디렉터리로, 짝이 없으면 위치를 알 수 없음).
+    Git Bash 표기 `/c/x`는 `C:/x`로 읽는다. `cd X &&` 뒤 명령은 X에서만
     돌므로 X만 본다. `cd X;`·`||`·`|` 뒤는 `cd`가 실패하거나 다른 프로세스에서 돌 수 있어 이전 디렉터리와 X를 모두 본다.
     쓰기 앞에 괄호·중괄호가 있으면 줄에 나온 모든 디렉터리를 본다. 어느 하나에서라도 규칙 파일이면 ask다. 위치를 알 수
     없는 `cd`(`$VAR`, `~`, `-`) 뒤의 상대 경로 쓰기는 ask다. 성분 이름이 `.`이나 공백으로 끝나면
@@ -208,8 +211,10 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
   - git은 긴 옵션의 모호하지 않은 앞부분을 받는다(`--upload-p`는 `--upload-pack`). 프로그램을 실행하거나 ref를 지우는
     옵션(`--upload-pack`, `--receive-pack`, `--exec`, `--ext-diff`, `--textconv`, `--prune`), `git fetch`의 강제·갱신 옵션,
     `git switch`의 위 옵션은 그 앞부분(대시 뒤 2자 이상, switch는 1자 이상)도 같은 ask다. 실제 옵션 이름인
-    `--text`·`--exit-code`는 제외한다. `git checkout-index`는 작업 트리 파일을 덮어쓰므로 `git-write` ask이고, 보호 경로가
-    인자이면 `protected-path` deny다.
+    `--text`·`--exit-code`는 제외한다. `git checkout-index`·`git read-tree`·`git sparse-checkout`은 작업 트리 파일을
+    덮어쓰거나 지울 수 있으므로 `git-write` ask이고, 보호 경로가 인자이면 `protected-path` deny다.
+  - 짧은 옵션 묶음은 값을 받는 글자(`fetch`의 `-j`·`-o`, `push`의 `-o`, `switch`의 `-c`·`-C`) 앞까지의 글자를 모두
+    플래그로 본다. 숫자도 플래그다. 그래서 `git fetch -fj4`, `git fetch -4f`의 `f`(강제), `git push -4f`도 잡는다.
   - `pytest-config` (ask): pytest의 `-o`·`--override-ini`, `-c`·`--config-file`·`--inifile`·`--rootdir`(짧은 옵션 묶음
     `-qo`·`-qc` 포함), 환경 변수 `PYTEST_ADDOPTS`. 다른 설정이 보고서·캐시 파일을 어디든 쓰게 할 수 있다.
   - `pytest-args` (ask): pytest는 정해진 일상 형태에서만 확인 없이 돈다. 허용되는 인자는 `-q`·`-x`·`-v`·`-s`(묶음 포함),
@@ -218,7 +223,8 @@ guard의 직접 merge 차단(`merge-direct`)은 문자열 규칙이다. `gh … 
     `-p <플러그인>`, `--lf`, `-W`, `--cov` 등)는 ask다. `.claude/settings.json`의 pytest allow 항목도
     `.venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/*` 형태로 좁혔다. 항목은 `*`로 끝나
     뒤 인자를 고정하지 못하므로, 인자 목록 전체는 guard가 검사한다. 리다이렉트(`2>&1`, `> f`, `&> f`, `< f`)는 대상과
-    함께 빼고 그 뒤 인자도 검사한다(대상은 쓰는 대상 규칙이 판정). 읽지 못한 리다이렉트 표기는 ask다.
+    함께 빼고 그 뒤 인자도 검사한다(대상은 쓰는 대상 규칙이 판정). 읽지 못한 리다이렉트 표기는 ask다. pytest 옵션은
+    대소문자를 구분하므로(`-V`는 버전만 출력하고 시험을 돌리지 않음) 대문자가 든 옵션은 ask다(`-rA` 같은 보고 글자는 제외).
   - git 전역 옵션이 붙은 git 명령은 전역 옵션을 뺀 형태로 한 번 더 전체 검사를 받는다. main을 갱신할 수 있는 matching(`:`)·
     wildcard(`*`) push refspec(`--repo`나 그 줄임 `--rep`로 저장소를 준 경우 첫 인자부터), 묶음 안의 `git archive -o`(`-vo`)도 `git` deny다.
   - 한계: 설정 파일 안의 값, 변수·명령 치환으로 만든 경로, 스크립트가 고르는 경로는 문자열 검사가 알 수 없다. 숨긴

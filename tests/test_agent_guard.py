@@ -545,6 +545,50 @@ def test_review12_install_utility(cmd, expected):
     assert d.action == expected, (cmd, d)
 
 
+# PR #76 review 13 F19: `>& file` writes the file (bash); `>&2` and `2>&1` only move descriptors
+@pytest.mark.parametrize("cmd, expected", [
+    ("git diff >& .claude/hooks/guard.py", "deny"), ("git diff >& .claude/settings.json", "deny"),
+    ("git diff >& configs/research_v04.toml", "deny"), ("git diff >&.git/config", "deny"),
+    ("git diff >& .github/workflows/ci-tests.yml", "ask"), ("git diff >& src/moneylab/ops/policy.py", "ask"),
+    ("git diff >& C:/mltmp/out.txt", "pass"), ("git diff 2>&1 | tail -3", "pass"), ("git diff >&2", "pass"),
+    ("echo x 1>&2", "pass"),
+])
+def test_review13_combined_output_redirect(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 13 F20: pytest options are case sensitive (-V is --version and runs no test)
+@pytest.mark.parametrize("cmd, expected", [
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -V -V", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -VV", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 --TB=short", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -v", "pass"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 -vv -rA", "pass"),
+])
+def test_review13_pytest_option_case(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 13 F21/F22/F23/F24: install options, popd and Git Bash drive paths, git plumbing that
+# writes the working tree, short-option clusters with digits or attached values
+@pytest.mark.parametrize("cmd, expected", [
+    ("install -m644 tmp .claude/hooks/guard.py", "deny"), ("install --mode=644 tmp .claude/hooks/guard.py", "deny"),
+    ("install -m644 tmp coverage.py", "ask"), ("make install", "pass"), ("npm install", "pass"),
+    ("pushd docs && popd && git diff > coverage.py", "ask"), ("pushd docs && git diff > out.txt && popd", "pass"),
+    ("cd {msys} && git diff > coverage.py", "ask"), ("cd /c/mltmp && git diff > coverage.py", "pass"),
+    ("git read-tree --reset -u HEAD", "ask"), ("git read-tree -mu HEAD", "ask"),
+    ("git sparse-checkout set docs", "ask"),
+    ("git fetch -fj4 origin", "ask"), ("git fetch -fuqj4 origin", "ask"), ("git fetch -4f origin", "ask"),
+    ("git fetch -j4 origin", "pass"), ("git fetch -4 origin", "pass"),
+    ("git push -4f origin agent/x", "deny"), ("git switch -4f main", "ask"), ("git switch -c agent/new", "pass"),
+])
+def test_review13_more_write_and_option_spellings(cmd, expected):
+    # the repository root as Git Bash spells it (C:/x is /c/x; a POSIX root stays as it is)
+    msys = re.sub(r"^([A-Za-z]):", lambda m: "/" + m.group(1).lower(), str(REPO).replace("\\", "/"))
+    c = cmd.format(msys=msys)
+    assert guard.check_command(c, REPO, str(REPO)).action == expected, c
+
+
 # PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own
 G5_PARITY_PATHS = [
     "claude.md", "agents.md", "docs/agent_workflow.md", "pyproject.toml", "requirements.txt",

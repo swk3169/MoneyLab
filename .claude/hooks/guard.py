@@ -331,6 +331,17 @@ _PUSH_VALUE = {"-o", "--push-option", "--receive-pack", "--exec", "--repo"}
 _GIT_EXACT_SAFE = {"--text", "--exit-code"}
 
 
+def _short_flags(a: str, value_letters: str) -> str:
+    """The flag letters of a short-option cluster (-fj4, -4f, -qfo x) up to the first letter that takes a
+    value (the rest of the word is that value). Digits are flags too (-4, -6)."""
+    out = ""
+    for ch in a[1:]:
+        if ch in value_letters:
+            break
+        out += ch
+    return out
+
+
 def _git_long(name: str, guarded: tuple[str, ...], shortest: int = 4) -> bool:
     """True when a long option name (without =value) is one of `guarded` or a prefix git may expand to
     one of them: git accepts any unambiguous prefix (--upload-p is --upload-pack). At least `shortest`
@@ -469,7 +480,7 @@ def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = No
                 elif a in _PUSH_VALUE:
                     skip = True
                 elif a.startswith("--force") or a in ("--mirror", "--all", "--prune") \
-                        or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", a) or a.startswith("+"):
+                        or (re.match(r"-[^-]", a) and "f" in _short_flags(a, "o")) or a.startswith("+"):
                     return DENY, "force push or a push that can rewrite main"
                 elif not a.startswith("-"):
                     positional += 1
@@ -501,7 +512,8 @@ def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = No
                             break
         ask = None
         if sub == "switch" and any(_git_long(a.split("=", 1)[0], ("--force", "--discard-changes", "--merge"), 1)
-                                   or re.fullmatch(r"-[a-zA-Z]*[fm][a-zA-Z]*", a) for a in args):
+                                   or (re.match(r"-[^-]", a) and re.search(r"[fm]", _short_flags(a, "cC")))
+                                   for a in args):
             ask = "git switch that discards or merges local changes"
         elif sub == "checkout" and _checkout_path_operand(
                 args, [Path(b) for b in (root, cwd) if b is not None]):
@@ -510,7 +522,7 @@ def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = No
             ask = "git -c / --config-env can name a program"
         elif unknown:
             ask = "unknown git global option"
-        elif sub in ("update-index", "bundle", "checkout-index"):
+        elif sub in ("update-index", "bundle", "checkout-index", "read-tree", "sparse-checkout"):
             ask = f"git {sub} changes the index or writes files"
         elif any(_git_long(name, _GIT_RUN_OPTIONS, 2) for name in names):
             ask = "git option that runs a program or prunes refs"
@@ -521,8 +533,8 @@ def _git_argument_check(cmd: str, root: Path | None = None, cwd: str | None = No
                     if _git_long(a.split("=", 1)[0], ("--force", "--update-head-ok", "--refmap",
                                                        "--recurse-submodules", "--update-shallow"), 2):
                         ask = "git fetch that forces, prunes or updates local refs"
-                elif re.fullmatch(r"-[a-zA-Z]+", a):
-                    if re.search(r"[pPfu]", a):
+                elif re.match(r"-[^-]", a):
+                    if re.search(r"[pPfu]", _short_flags(a, "jo")):
                         ask = "git fetch that forces, prunes or updates local refs"
                 else:
                     positional += 1
@@ -691,6 +703,22 @@ _PYTEST_VALUE = {"-p": re.compile(r"no:cacheprovider"), "-k": re.compile(r"[a-z0
 _PYTEST_PATH = re.compile(r"([a-z]:)?[a-z0-9_./][a-z0-9_./-]*(::[a-z0-9_\[\]-]+)*")
 
 
+def _pytest_case_odd(raw: str) -> str | None:
+    """A pytest option spelled with an upper-case letter (-V is --version and exits 0 without running tests;
+    normalize() lower-cases it into -v). -r<chars> takes report letters (-rA) and is left to the grammar."""
+    for seg in re.split(r"[;&|\n]", raw):
+        m = re.search(PYTEST_CALL, seg, re.I)
+        if m is None:
+            continue
+        for w in seg[m.end():].split():
+            name = w.split("=", 1)[0]
+            if name.startswith("--") and name != name.lower():
+                return w
+            if re.fullmatch(r"-[a-zA-Z]+", w) and not w.startswith("-r") and w != w.lower():
+                return w
+    return None
+
+
 def _pytest_odd_argument(c: str) -> str | None:
     """The first argument of a pytest call in c (normalize()d, quoted words joined) that is not one of
     the routine forms, else None."""
@@ -810,6 +838,11 @@ def _destination(token: str, base: str | None = None, root: str | None = None) -
 _UNKNOWN_BASE = "\ue002"  # a cd whose target the guard cannot place ($VAR, ~, -)
 
 
+def _msys(path: str) -> str:
+    """Git Bash spells C:/x as /c/x."""
+    return re.sub(r"^/([a-z])(?=/|$)", r"\1:", path)
+
+
 def _command_bases(c: str, root: Path, cwd: str | None, upto: int | None = None) -> list[str | None]:
     """The directories a relative path at position `upto` of line c may start from, as repository paths
     ("" for the root, None outside root, _UNKNOWN_BASE when a cd cannot be placed). The hook's cwd (else
@@ -818,14 +851,24 @@ def _command_bases(c: str, root: Path, cwd: str | None, upto: int | None = None)
     (the cd may fail, or run in a pipe) both count. With parentheses or braces before `upto`, or with no
     position, every directory the line names counts."""
     r = str(root).replace("\\", "/").lower().rstrip("/")
-    start = (cwd or str(root)).replace("\\", "/").lower().rstrip("/")
+    start = _msys((cwd or str(root)).replace("\\", "/").lower().rstrip("/"))
     every = upto is None or bool(re.search(r"[(){}]", c[:upto]))
     cur: list[str] = [start]
     seen: list[str] = [start]
-    for m in re.finditer(r"(?:^|[;&|(]\s*)(?:cd|pushd|chdir|set-location|sl)((?:\s+/d)?)\s*([^\s;&|()]*)", c):
+    stack: list[list[str]] = []
+    verbs = r"cd|pushd|popd|chdir|set-location|sl|push-location|pop-location"
+    for m in re.finditer(r"(?:^|[;&|(]\s*)(" + verbs + r")\b((?:\s+/d)?)\s*([^\s;&|()]*)", c):
         if not every and m.start() >= upto:
             break
-        target = m.group(2).replace("\\", "/").rstrip("/")
+        verb = m.group(1)
+        target = _msys(m.group(3).replace("\\", "/").rstrip("/"))
+        if verb in ("popd", "pop-location"):
+            new = stack.pop() if stack else [_UNKNOWN_BASE]  # back to the directory before the pushd
+            cur = new if re.match(r"\s*&&", c[m.end():]) else cur + new
+            seen += new
+            continue
+        if verb in ("pushd", "push-location"):
+            stack.append(list(cur))
         if not target or target.startswith(("$", "~", "%", "-")) or "`" in target:
             new = [_UNKNOWN_BASE]
         elif re.match(r"[a-z]:/|/", target + "/"):
@@ -865,6 +908,8 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
     """(paths a command certainly writes, words of commands that may write one of their operands).
     c is normalize()d: lower case, '/' separators, quotes removed, operators spaced."""
     sure = re.findall(r"(?<!>)>>?\|?\s*(?!&)([^\s;&|()<>]+)", c)  # >, >>, >|, 2>, &> (not 2>&1)
+    # >& file and >&file write the file (bash); >&2, 2>&1 and >&- only move descriptors
+    sure += re.findall(r"(?<![\d>])>&\s*(?![\d-]+(?:[\s;&|)]|$))([^\s;&|()<>]+)", c)
     for m in re.finditer(r"\b(tee|out-file|set-content|add-content)\b((\s+[^\s;&|()<>]+)+)", c):
         sure += [w for w in m.group(2).split() if not w.startswith("-")]
     sure += re.findall(r"--(?:junit-?xml|log-file|report-log|resultlog|html|debug|json-report-file)(?:=|\s+)(\S+)", c)
@@ -886,9 +931,7 @@ def _write_destinations(c: str) -> tuple[list[str], list[str]]:
 
 MUTATE = (r"(\b(rm|rmdir|rd|del|erase|mv|move|ren|rename|cp|copy|xcopy|robocopy|tee|touch|truncate|shred"
           r"|attrib|icacls|takeown|chmod|chown|ln|mklink|sed|perl|dd|unlink|rmtree|gunzip)\b"
-          r"|\bgit\s+checkout-index\b|(?<![\w.-])(?<!pip )(?<!pip3 )(?<!npm )(?<!uv pip )(?<!winget )(?<!choco )"
-          r"(?<!scoop )(?<!apt )(?<!apt-get )(?<!brew )(?<!yarn )(?<!pnpm )(?<!dotnet )(?<!-m pip )install\s+"
-          r"(-[a-z]+\s+(\d+\s+)?)*[^-\s;&|]\S*\s+[^-\s;&|]"
+          r"|\bgit\s+(checkout-index|read-tree)\b|(?:^\s*|[;&|(]\s*|\bsudo\s+|\bcommand\s+)install\s+\S"
           r"|\b(remove|move|rename|copy|set|clear|new)-item\b|\b(set|add|clear)-content\b|\bout-file\b"
           r"|\bopen\([^)]*,\s*(mode\s*=\s*)?[rwabxt+]*[wax+][rwabxt+]*\s*[,)]"
           r"|\.write\(|write_text|write_bytes|os\.replace|os\.rename|os\.remove)")
@@ -1491,7 +1534,7 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         if re.search(r"/locked\b|locked/", c) and not re.fullmatch(
                 r"(sha256sum|certutil -hashfile|get-filehash|ls|dir|get-childitem)\s[^;|&><]*", c):
             return Decision(DENY, "locked", "test split files under locked/ are opened only by research-final")
-        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\|?\s*\S*" + PROTECTED, c) \
+        if re.search(MUTATE, c if path_operation is None else path_operation) or re.search(r">>?\|?&?\s*\S*" + PROTECTED, c) \
                 or re.search(PYTEST_OUTPUT + PROTECTED, c) or re.search(PYTEST_INI + r"\S*?" + PROTECTED, c):
             return Decision(DENY, "protected-path", "command would change a protected path")
     sure, maybe = _write_destinations(normalize(_join_quoted(cmd)))
@@ -1513,7 +1556,8 @@ def _base_command(cmd: str, root: Path = ROOT, cwd: str | None = None, bash: boo
         late_ask = Decision(ASK, "rule-file", "command would write a rule file (gate G5 RULES)")
     elif re.search(PYTEST_CONFIG, c):
         late_ask = Decision(ASK, "pytest-config", "pytest with another configuration or an ini override")
-    elif (odd := _pytest_odd_argument(normalize(_join_quoted(cmd)))) is not None:
+    elif (odd := _pytest_odd_argument(normalize(_join_quoted(cmd)))) is not None \
+            or (odd := _pytest_case_odd(_join_quoted(cmd))) is not None:
         late_ask = Decision(ASK, "pytest-args", f"pytest argument outside the routine forms: {odd}")
     if re.search(DELETE_MOVE, c) and re.search(r"\b(raw|locked)\b", c):
         return Decision(DENY, "protected-word", "delete/move next to 'raw' or 'locked' (path may be hidden)")
