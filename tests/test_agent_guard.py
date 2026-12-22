@@ -478,6 +478,73 @@ def test_review11_other_pytest_arguments_ask(cmd):
     assert d.action == "ask", (cmd, d)
 
 
+# PR #76 review 12 F12: a write before or after a cd is placed against every directory the line runs in
+@pytest.mark.parametrize("cmd", [
+    "cd docs && git diff > ../coverage.py", "git diff > coverage.py && cd docs",
+    "cd src/moneylab && git diff > ../../pyproject.toml", "pushd docs && git diff > ../pyproject.toml",
+    "cd $HOME && git diff > x.txt",  # a cd the guard cannot place: a relative write asks
+    # after `cd X;` the cd may have failed, and a subshell may not change the directory: both places count
+    "cd C:/mltmp/x; git diff > coverage.py", "(cd C:/mltmp/x && true); git diff > coverage.py",
+    "cd C:/mltmp/x || true && git diff > coverage.py",
+])
+def test_review12_writes_around_cd_ask(cmd):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert (d.action, d.rule) == ("ask", "rule-file"), (cmd, d)
+
+
+@pytest.mark.parametrize("cmd", ["cd docs && git diff > out.txt", "cd C:/mltmp/x && git diff > out.txt",
+                                 "cd C:/mltmp/x && git diff > coverage.py",
+                                 "cd C:/mltmp/rules-v3 && cp guard_v3.py guard_v3_x.py",
+                                 "cd docs; git diff > notes.txt", "cd .. && ls", "cd ~ && ls"])
+def test_review12_ordinary_cd_passes(cmd):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert d.action == "pass", (cmd, d)
+
+
+# PR #76 review 12 F13/F15: git accepts an unambiguous prefix of a long option; checkout-index writes files
+@pytest.mark.parametrize("cmd, expected", [
+    ("git switch --discard main", "ask"), ("git switch --discard-ch main", "ask"), ("git switch --for main", "ask"),
+    ("git switch --me main", "ask"), ("git switch --detach main", "pass"),
+    ("git fetch --upload-p=abc origin", "ask"), ("git fetch --up=abc origin", "ask"),
+    ("git fetch --upd origin", "ask"), ("git log --ext-d -p", "ask"),
+    ("git fetch origin", "pass"), ("git fetch -q origin main", "pass"), ("git diff --text a b", "pass"),
+    ("git log --pretty=oneline -3", "pass"), ("git diff --exit-code", "pass"),
+    ("git checkout-index -a", "ask"), ("git checkout-index -f -- src/moneylab/x.py", "ask"),
+    ("git checkout-index -f -- .claude/hooks/guard.py", "deny"),
+    ("git checkout-index -f -- configs/research_v04.toml", "deny"),
+])
+def test_review12_git_option_prefixes_and_checkout_index(cmd, expected):
+    assert guard.check_command(cmd, REPO, str(REPO)).action == expected, cmd
+
+
+# PR #76 review 12 F14: a redirection between arguments does not end the pytest argument check
+@pytest.mark.parametrize("cmd, expected", [
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 2>&1 --lf", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 2>&1 -p foo", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q 2> C:/mltmp/e.txt -p foo", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q < C:/mltmp/in.txt -p foo", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q &> C:/mltmp/o.txt --lf", "ask"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 > C:/mltmp/out.txt 2>&1", "pass"),
+    (".venv/Scripts/python.exe -m pytest -q --basetemp=C:/mltmp/pytest-bt/r1 tests/test_x.py 2>&1 | tail -5",
+     "pass"),
+])
+def test_review12_pytest_arguments_after_a_redirection(cmd, expected):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert d.action == expected, (cmd, d)
+
+
+# PR #76 review 12 F16: install(1) copies its source onto the destination
+@pytest.mark.parametrize("cmd, expected", [
+    ("install tmp .claude/hooks/guard.py", "deny"), ("install tmp coverage.py", "ask"),
+    ("install -m 644 tmp src/moneylab/ops/policy.py", "ask"),
+    ("pip install -e . --no-deps", "ask"), ("npm install", "pass"), ("make install", "pass"),
+    ("echo install the thing", "pass"),
+])
+def test_review12_install_utility(cmd, expected):
+    d = guard.check_command(cmd, REPO, str(REPO))
+    assert d.action == expected, (cmd, d)
+
+
 # PR #76 review 8: the guard's copy of the gate G5 RULES classifier agrees with the gate's own
 G5_PARITY_PATHS = [
     "claude.md", "agents.md", "docs/agent_workflow.md", "pyproject.toml", "requirements.txt",

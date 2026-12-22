@@ -20,7 +20,8 @@ or anything it cannot decide stops without merging.
       `CODEX-REVIEW v1 head=<head> sha256=<SHA-256 of --codex-output> verdict=APPROVE`;
       the file has exactly one `Reviewed head: <head>` line and its last non-empty line is `APPROVE`
   G5  the merge of head into the base (git merge-tree) changes no raw/locked/.env path, no link or
-      submodule, no binary or compiled file, and no preregistration file the base has; a new
+      submodule, no binary or compiled file by name (policy.unreviewable: suffixes and
+      __pycache__, not the content), and no preregistration file the base has; a new
       preregistration (a regular file) is allowed: that merge is the freeze. Rule/guard/CI/ops
       files (policy.RULES) are merged under the same checks (user decision 2026-12-21) and listed
       in the record as rule_files

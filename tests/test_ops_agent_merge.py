@@ -522,6 +522,16 @@ def test_deleting_a_compiled_file_is_merged(world):
     assert world.main() == 0
 
 
+def test_binary_refusal_is_by_name_not_content(world):
+    # PR #76 review 12 F17: G5 refuses the named binary/compiled classes only; another binary name is
+    # left to the Codex review (docs/agent_workflow.md G5)
+    from moneylab.ops import policy
+    assert policy.unreviewable("tools/x.exe") and policy.unreviewable("a/__pycache__/m.txt")
+    assert not policy.unreviewable("assets/model.bin")
+    world.diff = raw(("A", "assets/model.bin"))
+    assert world.main() == 0 and world.merged
+
+
 def test_ordinary_pr_records_no_rule_files(world):
     assert world.main() == 0
     assert json.loads(world.log.read_text(encoding="utf-8"))["rule_files"] == []
