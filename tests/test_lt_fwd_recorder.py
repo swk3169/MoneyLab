@@ -891,3 +891,44 @@ def test_computing_a_missing_date_leaves_the_predecessor_state_unchanged(tmp_pat
                                             trial=False)
     assert {k: json.dumps(lf.state_to_doc(s), sort_keys=True) for k, s in states.items()} == before
     assert any(s.g1_missing for s in new_states.values())  # the recovered date counted in the new states only
+
+
+# --- review 8 regressions --------------------------------------------------------------------------------------
+
+def _deny_listing(monkeypatch, blocked):
+    """os.scandir raises PermissionError for `blocked` (a directory), as a restore or ACL problem would."""
+    import os
+    real = os.scandir
+
+    def scandir(path="."):
+        if Path(path) == blocked:
+            raise PermissionError(13, "Access is denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+@pytest.mark.parametrize("which", ["hashes_root", "newest_date_dir"])
+def test_unlistable_evidence_directory_stops_the_recorder(tmp_path, monkeypatch, which):
+    # review 8 MAJOR-01: an unreadable directory is not an empty one; nothing is recomputed or published
+    ro, markers = _two_committed_days(tmp_path, which)
+    blocked = ro.study / "hashes" if which == "hashes_root" else markers[-1].parent
+    before = sorted(p for p in ro.study.rglob("*") if p.is_file())
+    _deny_listing(monkeypatch, blocked)
+    with pytest.raises(rec.RecorderError, match="cannot list"):
+        rec.cell_checkpoints(ro)
+    with pytest.raises(rec.RecorderError, match="cannot list"):
+        rec.unlisted_files(ro)
+    cal = lf.Calendar(R_DAY)
+    t = cal.j0 + 3 * DAY + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="cannot list"):
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    monkeypatch.undo()
+    assert sorted(p for p in ro.study.rglob("*") if p.is_file()) == before  # nothing written
+    assert rec.cell_checkpoints(ro)  # access back: the earlier history is intact
+
+
+def test_trial_run_embeds_the_corrected_d11(tmp_path):
+    # review 8 MINOR-01: the decision declaration serialized in every run matches the trial behaviour
+    d11 = next(d for d in lf.DECISIONS if d.startswith("D11"))
+    assert "decision-time equity and current weight" in d11 and "no measured" in d11

@@ -23,6 +23,7 @@ so the day can be recomputed (G4). Layout (relative to the data roots):
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -427,9 +428,26 @@ def _read_json(f: Path) -> dict[str, Any]:
     return doc
 
 
+def _files(base: Path, pattern: str = "*") -> list[Path]:
+    """Every file under `base` whose name matches `pattern`, sorted. Strict (D14): Path.rglob hides scanning
+    errors (an unreadable directory looks empty), so evidence is listed with os.walk and any error stops the
+    recorder. Only a base that does not exist is empty."""
+    try:
+        os.stat(base)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot read {base}: {exc}") from exc
+
+    def fail(exc: OSError) -> None:
+        raise RecorderError(f"integrity: cannot list {exc.filename}: {exc}") from exc
+
+    out = [Path(d) / n for d, _, names in os.walk(base, onerror=fail) for n in names if fnmatch.fnmatch(n, pattern)]
+    return sorted(out)
+
+
 def _manifests(roots: Roots) -> list[tuple[Path, dict[str, Any]]]:
-    base = roots.study / "hashes"
-    return [(f, _read_json(f)) for f in sorted(base.rglob("daily_hashes_*.json"))] if base.exists() else []
+    return [(f, _read_json(f)) for f in _files(roots.study / "hashes", "daily_hashes_*.json")]
 
 
 def _listed(roots: Roots) -> dict[str, str]:
@@ -458,7 +476,7 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
             if not p.is_file() or sha256_file(p) != sha:
                 raise RecorderError(f"integrity: commit marker {rel} is missing or changed")
     out = []
-    for f in sorted(base.rglob("published_*.json")) if base.exists() else []:
+    for f in _files(base, "published_*.json"):
         doc = _read_json(f)
         # the marker's own fields agree with its name and place (the stamp is the clock read for it): an edited
         # newest marker, which no hash file lists yet, is caught where it contradicts them (D14)
@@ -718,7 +736,7 @@ def snapshot_record(roots: Roots, date: datetime) -> dict[str, Any]:
     (ties: the first received); VALID or NONE."""
     best: tuple[int, str, Path, dict[str, Any]] | None = None
     day_dir = roots.orderbook / date.strftime("%Y-%m-%d")
-    for f in sorted(day_dir.glob("*.json")) if day_dir.exists() else []:
+    for f in (p for p in _files(day_dir, "*.json") if p.parent == day_dir):
         m = json.loads(f.read_text(encoding="utf-8"))
         if m.get("valid") and m.get("parsed"):
             key = (int(m["parsed"]["server_ms"]), m["received_utc"], f, m)
@@ -941,18 +959,16 @@ def unlisted_files(roots: Roots) -> list[Path]:
     lists. A pull still being written is left for a later hash file (its pull.json changes until it ends)."""
     listed = _listed(roots)
     out: list[Path] = []
-    if roots.orderbook.exists():
-        out += [p for p in roots.orderbook.rglob("*") if p.is_file()]
+    out += _files(roots.orderbook)
     if roots.candles.exists():
         for d in roots.candles.iterdir():
             if d.is_dir() and _pull_finished(d):
-                out += [p for p in d.rglob("*") if p.is_file()]
+                out += _files(d)
     if (roots.study / "start.json").exists():
         out.append(roots.study / "start.json")
-    if (roots.study / "records").exists():
-        out += [p for p in (roots.study / "records").rglob("*.json")]
-    if (roots.study / "hashes").exists():  # earlier commit markers (each names its own hash file's SHA-256)
-        out += [p for p in (roots.study / "hashes").rglob("published_*.json")]
+    out += _files(roots.study / "records", "*.json")
+    # earlier commit markers (each names its own hash file's SHA-256)
+    out += _files(roots.study / "hashes", "published_*.json")
     return sorted(p for p in out if _rel(p, roots) not in listed)
 
 

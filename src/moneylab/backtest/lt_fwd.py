@@ -99,8 +99,9 @@ DECISIONS = (
     "D10 a measurement with no price at all (no hourly bar ended by M_k and no earlier measured price) records "
     "price, equity and weight as null and skips the risk watch (VT-M60 writes no daily row then); the first "
     "fallback may be an hourly close ended before J0 (prereg M66: the valuation is the last price known)",
-    "D11 trial (DRY_RUN) records keep the decisions, orders and mock fills but no equity, weight, return or risk "
-    "watch (no performance is computed)",
+    "D11 trial (DRY_RUN) records keep the decisions, orders and mock fills, with the decision-time equity and "
+    "current weight the rules need, but no measured (01:00) equity, weight, return or risk watch (no performance "
+    "is computed)",
 )
 
 
@@ -360,7 +361,7 @@ def step(st: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, cal:
          force_missing: str | None = None) -> StepResult:
     """Signal day `day` of one cell. `now` is the run time (None: the final ledger, every search ends at once);
     with a run time no bar is used that was not confirmed (end + 120 s) by then. trial: DRY_RUN, no performance
-    (no equity, weight or risk watch). force_missing: the daily-ledger first-decision check failed, so a candidate
+    (decision-time equity and weight for the rules, but no measured equity, weight or risk watch). force_missing: the daily-ledger first-decision check failed, so a candidate
     records INPUT_MISSING with this reason. Returns a new state and the records; `st` is not changed."""
     with localcontext() as ctx:
         ctx.prec = PRECISION
