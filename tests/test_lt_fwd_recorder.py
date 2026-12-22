@@ -125,7 +125,7 @@ def test_record_days_hashes_and_recovery(tmp_path):
     assert run["g1"]["A"] == {"recorded": True, "problems": []}
     assert run["orderbook_snapshot"] == {"status": "NONE"}
     assert {p["interval"] for p in run["inputs"]} == {"day", "hour"}
-    hashes = json.loads(written[-1].read_text(encoding="utf-8"))
+    hashes = json.loads(written[-2].read_text(encoding="utf-8"))
     listed = {f["path"]: f["sha256"] for f in hashes["files"]}
     assert any(p.startswith("processed/lt_fwd_01-fixture/records/") for p in listed)
     assert any(p.startswith("raw/upbit/lt_fwd_01_candles-fixture/") for p in listed)
@@ -166,7 +166,7 @@ def test_daily_records_equal_the_final_ledger_on_the_same_bars(tmp_path):
     day_run(ro, cal.j0, lookback=True)
     for i in range(1, 5):
         day_run(ro, cal.j0 + i * DAY)
-    _, end = rec.last_end_state(ro)
+    end = {"cells": {k: v[2] for k, v in rec.cell_checkpoints(ro).items()}}
     inputs = rec.load_inputs(ro, before=cal.j0 + 6 * DAY)
     st = lf.CellState.initial("B", "E0")
     day = cal.d0
@@ -251,19 +251,25 @@ def test_fixture_pull_in_a_real_root_is_refused(tmp_path):
         rec.load_inputs(trial, before=t + DAY)
 
 
-def test_end_state_without_its_hash_file_is_not_a_checkpoint(tmp_path):
+def _checkpoint_files(ro):
+    return {v[0] for v in rec.cell_checkpoints(ro).values()}
+
+
+def test_end_state_without_a_commit_marker_is_not_a_checkpoint(tmp_path):
     ro = roots(tmp_path)
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
     cal = lf.Calendar(R_DAY)
     day_run(ro, cal.j0, lookback=True)
     written = day_run(ro, cal.j0 + DAY)
-    good, _ = rec.last_end_state(ro)
-    assert good == [p for p in written if p.name.startswith("end_state_")][0]
-    # a later run that stopped after its end state but before its hash file
+    good = [p for p in written if p.name.startswith("end_state_")][0]
+    assert _checkpoint_files(ro) == {good}
+    # a later run that stopped after its end state but before its commit marker; a later hash file lists the
+    # stray file, but no marker names it, so it never starts a run
     stray = good.parent.parent / (cal.j0 + 2 * DAY).strftime("%Y-%m-%d") / "end_state_20990101T000000000000Z.json"
     stray.parent.mkdir(parents=True)
     stray.write_text(good.read_text(encoding="utf-8"), encoding="utf-8")
-    assert rec.last_end_state(ro)[0] == good
+    rec.write_daily_hashes(ro, utcnow=lambda: cal.j0 + 2 * DAY + timedelta(hours=2))
+    assert _checkpoint_files(ro) == {good}
 
 
 def test_g1_fixes_not_evaluable_at_three_consecutive_or_eight_total():
@@ -410,8 +416,8 @@ def test_hash_file_made_after_midnight_does_not_count_for_the_record_date(tmp_pa
     cal = lf.Calendar(R_DAY)
     late = day_run(ro, cal.j0, lookback=True, at=timedelta(hours=23, minutes=49),
                    published=cal.j0 + DAY + timedelta(seconds=30))
-    assert late[-1].parent.name == (cal.j0 + DAY).strftime("%Y-%m-%d")
-    assert rec.last_end_state(ro) == (None, None)
+    assert late[-2].parent.name == late[-1].parent.name == (cal.j0 + DAY).strftime("%Y-%m-%d")
+    assert rec.cell_checkpoints(ro) == {}
     written = day_run(ro, cal.j0 + DAY)
     runs = [json.loads(p.read_text(encoding="utf-8")) for p in written if p.name.startswith("run_")]
     assert [(r["record_date"], r["recovered"]) for r in runs] == [
@@ -428,7 +434,7 @@ def test_a_pull_still_being_written_is_hashed_only_once_finished(tmp_path):
     running.mkdir(parents=True)
     (running / "pull.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
     first = day_run(ro, cal.j0, lookback=True)
-    listed = json.loads(first[-1].read_text(encoding="utf-8"))["files"]
+    listed = json.loads(first[-2].read_text(encoding="utf-8"))["files"]
     assert not any(running.name in f["path"] for f in listed)
     run = json.loads(first[0].read_text(encoding="utf-8"))
     assert {"dir": running.name, "reason": "status 'running': None"} in run["inputs_excluded"]
@@ -436,7 +442,7 @@ def test_a_pull_still_being_written_is_hashed_only_once_finished(tmp_path):
     (running / "pull.json").write_text(json.dumps({"status": "failed", "error": "x", "finished_utc": "t"}),
                                        encoding="utf-8")
     second = day_run(ro, cal.j0 + DAY)
-    listed = json.loads(second[-1].read_text(encoding="utf-8"))["files"]
+    listed = json.loads(second[-2].read_text(encoding="utf-8"))["files"]
     assert any(f["path"].endswith(running.name + "/pull.json") for f in listed)
 
 
@@ -506,8 +512,9 @@ def test_changed_listed_run_or_end_state_stops_the_recorder(tmp_path):
             day_run(ro, cal.j0 + DAY)
 
 
-def test_hash_file_is_stamped_after_hashing_and_late_stamps_get_no_credit(tmp_path, monkeypatch):
-    # MAJOR-02: the clock is read after the files are listed and hashed; a stamp at or after 23:59 is not on time
+def test_publication_is_dated_by_the_commit_marker_after_the_hash_file(tmp_path, monkeypatch):
+    # review 4 MAJOR-02: the whole record date counts (no 23:59 cutoff); the date is the marker's, whose
+    # clock is read after the hash file is written
     ro = roots(tmp_path)
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
     order = []
@@ -518,11 +525,119 @@ def test_hash_file_is_stamped_after_hashing_and_late_stamps_get_no_credit(tmp_pa
     assert order == ["list", "clock"]
     monkeypatch.setattr(rec, "unlisted_files", listing)
     run = {"recovered": False, "record_date": "2026-06-11T00:00:00Z", "g1": {}}
-    assert rec._cell_good("B2/E0", run, "2026-06-11T23:58:59Z")
-    assert not rec._cell_good("B2/E0", run, "2026-06-11T23:59:00Z")
+    assert rec._cell_good("B2/E0", run, "2026-06-11T23:59:59Z")
     assert not rec._cell_good("B2/E0", run, "2026-06-12T00:00:01Z")
     assert not rec._cell_good("A/E0", run | {"g1": {"A": {"recorded": False}}}, "2026-06-11T02:00:00Z")
     assert rec._cell_good("A/E0", run | {"g1": {"A": {"required": False}}}, "2026-06-11T02:00:00Z")
+    # a run whose hash file is written at 23:59:58 and whose marker is dated 23:59:59 counts; one whose marker
+    # is dated after midnight does not
+    cal = lf.Calendar(R_DAY)
+    for marker, counted in ((cal.j0 + timedelta(hours=23, minutes=59, seconds=59), True),
+                            (cal.j0 + DAY + timedelta(seconds=1), False)):
+        r = roots(tmp_path / str(counted))
+        rec.create_start(r, R_DAY, now=R_DAY, code_commit="0" * 40)
+        clock = iter([cal.j0 + timedelta(hours=23, minutes=59, seconds=58), marker])
+        t_collect = cal.j0 + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(t_collect), r, now=t_collect, lookback=True, max_pages=60,
+                    utcnow=lambda: t_collect)
+        rec.record(r, now=cal.j0 + timedelta(hours=23, minutes=49), code_commit="0" * 40, clean=False,
+                   utcnow=lambda: next(clock))
+        assert bool(rec.cell_checkpoints(r)) is counted
+
+
+def test_missing_committed_end_state_stops_the_recorder(tmp_path):
+    # review 4 MAJOR-01: an end state a commit marker names must exist; it is never silently passed over
+    for which in (0, 1):  # the latest, or an earlier (intermediate) committed end state
+        ro = roots(tmp_path / str(which))
+        rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+        cal = lf.Calendar(R_DAY)
+        ends = [p for i in range(2) for p in day_run(ro, cal.j0 + i * DAY, lookback=i == 0)
+                if p.name.startswith("end_state_")]
+        gone = ends[-1 - which]
+        gone.rename(gone.with_name("moved_aside.json"))
+        with pytest.raises(rec.RecorderError, match="integrity"):
+            rec.cell_checkpoints(ro)
+
+
+def test_missing_committed_recovery_end_state_stops_the_recorder(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    real = rec.candidate_problems
+    monkeypatch.setattr(rec, "candidate_problems", lambda cell, c, trial=False: ["measure"] if c == "A" else
+                        real(cell, c, trial=trial))
+    day_run(ro, cal.j0 + DAY)
+    monkeypatch.setattr(rec, "candidate_problems", real)
+    written = day_run(ro, cal.j0 + 2 * DAY)
+    recovery = [p for p in written if p.name.startswith("end_state_")][0]
+    assert set(json.loads(recovery.read_text(encoding="utf-8"))["cells"]) == {"A/E0"}
+    recovery.rename(recovery.with_name("moved_aside.json"))
+    with pytest.raises(rec.RecorderError, match="integrity"):
+        rec.cell_checkpoints(ro)
+
+
+def test_a_second_run_while_one_holds_the_study_lock_is_refused(tmp_path):
+    # review 4 MAJOR-03: one record run per study; the second neither computes nor writes
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    t_collect = cal.j0 + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(t_collect), ro, now=t_collect, lookback=True, max_pages=60, utcnow=lambda: t_collect)
+    with rec.StudyLock(ro):
+        with pytest.raises(rec.RecorderError, match="record.lock"):
+            rec.record(ro, now=cal.j0 + timedelta(hours=1, minutes=10), code_commit="0" * 40, clean=False)
+    assert not (ro.study / "records").exists()
+    rec.record(ro, now=cal.j0 + timedelta(hours=1, minutes=10), code_commit="0" * 40, clean=False)
+    assert not (ro.study / "record.lock").exists()
+
+
+def test_uncommitted_run_never_advances_a_cell(tmp_path, monkeypatch):
+    # review 4 MAJOR-03: a run that stops after its records but before its commit marker is abandoned; the
+    # next run starts from the last committed state and its own records are the ones that count
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    committed = _checkpoint_files(ro)
+
+    def stop(*a, **k):
+        raise RuntimeError("stopped before the commit marker")
+    monkeypatch.setattr(rec, "commit_run", stop)
+    with pytest.raises(RuntimeError):
+        day_run(ro, cal.j0 + DAY)
+    monkeypatch.undo()
+    assert _checkpoint_files(ro) == committed and not (ro.study / "record.lock").exists()
+    t = cal.j0 + DAY + timedelta(hours=2)
+    written = rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    assert _checkpoint_files(ro) == {p for p in written if p.name.startswith("end_state_")}
+
+
+def test_mixed_predecessor_runs_replay_exactly(tmp_path, monkeypatch):
+    # review 4 MINOR-02: after A alone is recovered, the next run starts A from the recovery file and the other
+    # cells from their originals; replaying every committed run from its start_states reproduces it
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    cal = lf.Calendar(R_DAY)
+    day_run(ro, cal.j0, lookback=True)
+    real = rec.candidate_problems
+    monkeypatch.setattr(rec, "candidate_problems", lambda cell, c, trial=False: ["measure"] if c == "A" else
+                        real(cell, c, trial=trial))
+    day_run(ro, cal.j0 + DAY)
+    monkeypatch.setattr(rec, "candidate_problems", real)
+    written = day_run(ro, cal.j0 + 2 * DAY)
+    last_run = [p for p in written if p.name.startswith("run_")][-1]
+    sources = {v["file"] for v in json.loads(last_run.read_text(encoding="utf-8"))["start_states"].values()}
+    assert len(sources) == 2  # A/E0 from the recovery file, the rest from the J0 + 1 original
+    runs = [p for p in written if p.name.startswith("run_")]  # the A recovery of J0 + 1 and J0 + 2
+    assert len(runs) == 2
+    for p in runs + [sorted((ro.study / "records").rglob("run_*.json"))[0]]:  # and J0 itself
+        assert rec.replay_run(ro, p) == [], p
+    # a start state that changed after the run is refused
+    src = rec._abs(json.loads(last_run.read_text(encoding="utf-8"))["start_states"]["B2/E0"]["file"], ro)
+    src.write_text(src.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="integrity"):
+        rec.replay_run(ro, last_run)
 
 
 def test_terminal_records_need_a_registered_status_and_their_fields():
