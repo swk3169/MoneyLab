@@ -226,7 +226,7 @@ def test_confirmed_stop_writes_a_confirmation_run_and_stops_the_candidate(tmp_pa
     def fake_check(roots_, cur):
         return (qpath, q) if cur.progress == lf.ACTIVE else None  # both candidates in one run
 
-    def fake_apply(c, cur, q_, inputs, cal, record_date):
+    def fake_apply(c, cur, q_, inputs, cal, record_date, rebuild=None):
         st = lf.state_from_doc(lf.state_to_doc(cur))
         st.progress, st.risk, st.risk_check = lf.STOPPED_RISK, lf.RISK_NONE, None
         return st, rec.CONFIRMED, {"measure_time": "2026-06-11T01:00:00Z", "confirmation": {"exceeded": True}}
@@ -433,7 +433,7 @@ def test_hold_keeps_the_stop_pending_and_blocks_the_final_report(tmp_path, monke
     applied = []
     monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: ("x", {"status": ev.NOT_EVALUATED}))
     monkeypatch.setattr(rec, "check_hashes", lambda *a: None)
-    monkeypatch.setattr(rec, "apply_confirmation", lambda c, *a: applied.append(c))  # None: wait
+    monkeypatch.setattr(rec, "apply_confirmation", lambda c, *a, **k: applied.append(c))  # None: wait
     t = CAL.j0 + DAY + timedelta(hours=1, minutes=10)
     rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
     assert applied == ["B"]  # A is held: its confirmation is never applied, its records continue
@@ -485,7 +485,7 @@ def test_interrupted_batch_with_a_confirmation_restarts_cleanly(tmp_path, monkey
     qpath.write_bytes(rec._json_bytes(q))
     monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: (qpath, q) if cur.strategy == "A" else None)
 
-    def fake_apply(c, cur, q_, inputs, cal, record_date):
+    def fake_apply(c, cur, q_, inputs, cal, record_date, rebuild=None):
         st = lf.state_from_doc(lf.state_to_doc(cur))
         st.version += 1
         return st, rec.CANCELLED_STOP, {"measure_time": "2026-06-11T01:00:00Z", "corrections": {}}
@@ -612,7 +612,7 @@ def test_missed_dates_are_recovered_before_a_confirmation(tmp_path, monkeypatch)
     seen = []
     monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: ("x", q) if cur.strategy == "A" else None)
 
-    def fake_apply(c, cur, q_, inputs, cal, record_date):
+    def fake_apply(c, cur, q_, inputs, cal, record_date, rebuild=None):
         seen.append((record_date, list(cur.g1_missing)))
         return None  # wait (NOT_EVALUATED defers)
     monkeypatch.setattr(rec, "apply_confirmation", fake_apply)

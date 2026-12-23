@@ -420,3 +420,18 @@ def test_interim_report_covers_m0_to_mt():
     assert rep["through_measure"] == lf.utc_iso(CAL.j0 + 90 * DAY + HOUR)
     with pytest.raises(lf.LtFwdError):
         ev.interim(D, H, CAL, 100)
+
+
+def test_cancel_rebuild_after_a_delayed_recovery_uses_the_run_time(monkeypatch):
+    # review 8 MAJOR-01: the check was made long before the dates being rebuilt (an interrupted run, recovered
+    # later): rebuilding at the check's cutoff cannot measure those dates; the confirming run's time can
+    cur = _pending_state(CAL.j0 + 70 * DAY)
+    cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
+    early = _q("weekly", ev.PASS) | {"input_cutoff_utc": lf.utc_iso(_monday(CAL.j0 + 35 * DAY) + timedelta(hours=2))}
+    with pytest.raises(lf.LtFwdError):
+        rec.apply_confirmation("A", cur, early, _inputs(), CAL, CAL.j0 + 70 * DAY)
+    run_time = CAL.j0 + 71 * DAY + timedelta(hours=1, minutes=10)
+    st, outcome, extra = rec.apply_confirmation("A", cur, early, _inputs(), CAL, CAL.j0 + 70 * DAY,
+                                                rebuild=(_inputs(), run_time))
+    assert outcome == rec.CANCELLED_STOP and extra["rebuild"]["input_cutoff_utc"] == run_time.isoformat()
+    assert max(extra["corrections"]) == lf.utc_iso(CAL.j0 + 70 * DAY)

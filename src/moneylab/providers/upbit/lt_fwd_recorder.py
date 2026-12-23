@@ -743,7 +743,8 @@ CONFIRMED, CANCELLED_STOP, DEFERRED_CHECK, INVALID_TWICE = (
 
 
 def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inputs | None, cal: lf.Calendar,
-                       record_date: datetime) -> tuple[lf.CellState, str, dict[str, Any]] | None:
+                       record_date: datetime, rebuild: tuple[Inputs, datetime] | None = None
+                       ) -> tuple[lf.CellState, str, dict[str, Any]] | None:
     """The outcome of a RISK_STOP_PENDING candidate's confirmation check `q` (stop rule 1, R3), or None (wait):
     PASS -> recompute D_0 .. the check window with the check's data: above 30 % confirms (STOPPED_RISK), else the
     stop is cancelled and the cell continues from the recomputed path through `record_date` (version + 1; the
@@ -751,7 +752,10 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
     INVALID on a recheck -> NOT_EVALUABLE; INVALID on the first check -> wait for the recheck; NOT_EVALUATED ->
     the next weekly check (or the final check) becomes the confirmation check. A settled outcome (confirmed,
     NOT_EVALUABLE) clears the pending state (risk NONE, no check), so it is never decided again (prereg line
-    345, 368); the exceedance time stays in the state as evidence."""
+    345, 368); the exceedance time stays in the state as evidence.
+    `rebuild` (the confirming run's inputs and run time): after a cancel the cell's corrected path through
+    `record_date` is rebuilt with them, as a recovery run at that time would compute it (review 8 MAJOR-01);
+    the decision itself uses only the check's data. Without it, the check's data and cutoff are used."""
     monday = _parse(str(cur.risk_check))
     status = q["status"]
     st = lf.state_from_doc(lf.state_to_doc(cur))  # a copy
@@ -766,10 +770,13 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
             extra["measure_time"] = conf["first_exceed_time"]
             return st, CONFIRMED, extra
         day = cal.day_of_record_date(record_date)
-        # rebuilt at the check's input cutoff (review 7 MAJOR-02): a fill search whose deadline is after it
-        # stays open, as in the daily run (D9); the cutoff is in the check record, so G4 replays it
-        new, _, recs = lf.run_path(c, lf.SCENARIO_JUDGED, inputs.daily, inputs.hourly, cal, until=day,
-                                   now=datetime.fromisoformat(q["input_cutoff_utc"]))
+        # rebuilt like a recovery run of the confirming execution (review 7 MAJOR-02, review 8 MAJOR-01): its
+        # inputs and run time, so a fill search open then stays open (D9) and no date is measured before its
+        # measurement is confirmed; both are recorded, so G4 replays them
+        r_inputs, r_now = rebuild if rebuild is not None else (inputs, datetime.fromisoformat(q["input_cutoff_utc"]))
+        new, _, recs = lf.run_path(c, lf.SCENARIO_JUDGED, r_inputs.daily, r_inputs.hourly, cal, until=day,
+                                   now=r_now)
+        extra["rebuild"] = {"input_cutoff_utc": r_now.isoformat(), "inputs": r_inputs.pulls}
         # the whole corrected version (D_0 .. the last record date): the window part replaces the original path,
         # the later dates are the correction records (review 2 MINOR-08)
         extra["corrections"] = {r["record_date"]: r for r in recs}
@@ -1376,7 +1383,7 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                 continue  # a hold (D18) keeps the stop pending and the candidate recorded
             check_hashes(roots, qc[1])
             q_inputs = check_inputs(roots, qc[1]) if qc[1]["status"] == ev.PASS else None
-            out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key])
+            out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key], rebuild=(inputs, now))
             if out is None:
                 continue
             new, outcome, extra = out
@@ -1452,6 +1459,7 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
                "check_file": {"file": _rel(qc[0], roots), "sha256": sha256_file(qc[0])},
                "input_cutoff_utc": qc[1]["input_cutoff_utc"], "inputs": qc[1]["inputs"], "outcome": outcome,
                "confirmation": extra.get("confirmation"), "corrections": extra.get("corrections", {}),
+               "rebuild": extra.get("rebuild"),
                "version": new.version, "g1": {}, "decisions": list(lf.DECISIONS),
                "cells": {key: {"status": status}}}
     run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
@@ -1547,14 +1555,21 @@ def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any],
         diffs.append("inputs")
     check_hashes(roots, q)
     inputs = check_inputs(roots, q) if q["status"] == ev.PASS else None
-    out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]))
+    rebuild = None
+    if run.get("rebuild"):  # the corrected path's own inputs and run time (recorded, hash-checked by name)
+        cut = datetime.fromisoformat(run["rebuild"]["input_cutoff_utc"])
+        r_inputs = load_inputs(roots, before=cut)
+        if r_inputs.pulls != run["rebuild"]["inputs"]:
+            diffs.append("rebuild inputs")
+        rebuild = (r_inputs, cut)
+    out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]), rebuild=rebuild)
     if out is None:
         return diffs + ["outcome"]
     new, outcome, extra = out
     if outcome != run["outcome"]:
         diffs.append("outcome")
-    for name in ("corrections", "confirmation"):
-        if json.loads(_json_bytes(extra.get(name, {} if name == "corrections" else None))) != run[name]:
+    for name in ("corrections", "confirmation", "rebuild"):
+        if json.loads(_json_bytes(extra.get(name, {} if name == "corrections" else None))) != run.get(name):
             diffs.append(name)
     status = lf.status_record(new)
     status["change"] = {"from": {"progress": cur.progress, "risk": cur.risk}, "reason": outcome,
