@@ -63,6 +63,7 @@ DAY = timedelta(days=1)
 
 STRATEGIES = ("A", "B", "B2", "B3", "VT")  # A = TF-SMA200-M, B = FV-VC60, daily baselines B2, B3, VT-M60 reference
 CANDIDATES = ("A", "B")
+FIXED_BASELINES = ("B2", "B5")  # first entry phase, then hold (B2) or month-end adjustment (B5, final ledger only)
 # daily closes a decision can read (the decision record's input bar range): A SMA200, B 61 closes, VT-M60 M60
 INPUT_BARS = {"A": A_SMA_DAYS, "B": B_RETURNS + 1, "VT": 61, "B2": 1, "B3": 1}
 
@@ -206,6 +207,7 @@ class CellState:
     last_day: datetime | None = None  # signal day of the last step
     terminal: dict[str, Any] | None = None
     version: int = 1
+    capital: Decimal = CAPITAL  # initial cash: the level before M_0 (sensitivity cells: 1,000,000 KRW, D15)
 
     @classmethod
     def initial(cls, strategy: str, scenario: str) -> CellState:
@@ -508,7 +510,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
                 else:
                     new = ORDER
                     st.pending = Pending(day, "buy", decided_at, spec.order_time(day), p_dec, krw=krw,
-                                         entry=st.entry_phase and st.strategy in ("B2",))
+                                         entry=st.entry_phase and st.strategy in FIXED_BASELINES)
             else:
                 q_want = st.qty if dec.target == 0 else min(st.qty, (st.qty * p_dec - dec.target * eq) / p_dec)
                 splan = plan_sell(q_want if q_want > 0 else Decimal(0), p_dec, costs, rules)
@@ -617,7 +619,7 @@ def _step(st0: CellState, day: datetime, daily: BarSeries, hourly: BarSeries, ca
 def _watch(st: CellState, equity: Decimal, val_time: datetime, cal: Calendar) -> None:
     """Running log-return path of the measured equity (VT-M60 equity_path / max_drawdown_log order)."""
     level = float(equity)
-    prev = st.prev_equity if st.prev_equity is not None else float(CAPITAL)
+    prev = st.prev_equity if st.prev_equity is not None else float(st.capital)
     st.logcum += math.log(level / prev)
     if st.logcum > st.peak:
         st.peak, st.peak_time = st.logcum, val_time
@@ -719,7 +721,8 @@ def state_to_doc(st: CellState) -> dict[str, Any]:
         "g1": {"missing_dates": list(st.g1_missing), "missing_total": len(st.g1_missing),
                "current_consecutive": st.g1_consecutive, "longest_consecutive": st.g1_longest},
         "logcum": st.logcum, "peak": st.peak, "peak_time": _dt(st.peak_time), "prev_equity": st.prev_equity,
-        "mdd": st.mdd, "last_day": _dt(st.last_day), "terminal": st.terminal, "version": st.version}
+        "mdd": st.mdd, "last_day": _dt(st.last_day), "terminal": st.terminal, "version": st.version,
+        **({} if st.capital == CAPITAL else {"capital": str(st.capital)})}  # daily cells: unchanged documents
 
 
 def state_from_doc(d: dict[str, Any]) -> CellState:
@@ -738,20 +741,32 @@ def state_from_doc(d: dict[str, Any]) -> CellState:
         g1_missing=list(g1["missing_dates"]), g1_consecutive=int(g1["current_consecutive"]),
         g1_longest=int(g1["longest_consecutive"]), logcum=float(d["logcum"]), peak=float(d["peak"]),
         peak_time=_pdt(d["peak_time"]), prev_equity=None if d["prev_equity"] is None else float(d["prev_equity"]),
-        mdd=float(d["mdd"]), last_day=_pdt(d["last_day"]), terminal=d["terminal"], version=int(d["version"]))
+        mdd=float(d["mdd"]), last_day=_pdt(d["last_day"]), terminal=d["terminal"], version=int(d["version"]),
+        capital=Decimal(str(d.get("capital", CAPITAL))))
 
 
 # --- whole-path runs (final ledger, development sample) -------------------------------------------------------
 
 def run_path(strategy: str, scenario: str, daily: BarSeries, hourly: BarSeries, cal: Calendar, *,
              decider: Callable[..., Decision] | None = None, costs: CostModel | None = None,
-             initial: CellState | None = None) -> tuple[CellState, Ledger, list[dict[str, Any]]]:
-    """D_0 .. J0 + 363 with every bar and no run time: the final-ledger calculation of one cell."""
-    st = initial or CellState.initial(strategy, scenario)
-    led = Ledger(CAPITAL)
+             initial: CellState | None = None, capital: Decimal = CAPITAL, fee_bps: int = FEE_BPS,
+             until: datetime | None = None) -> tuple[CellState, Ledger, list[dict[str, Any]]]:
+    """D_0 .. J0 + 363 (or through signal day `until`) with every bar and no run time: the final-ledger
+    calculation of one cell. `capital` and `fee_bps` select a sensitivity cell (costs and initial cash, D15);
+    `until` stops before the exit for interim reports and the risk-stop confirmation (no virtual exit)."""
+    last = cal.final if until is None else _midnight(until, "until")
+    if not cal.d0 <= last <= cal.final:
+        raise LtFwdError(f"until {utc_iso(last)} is outside D_0 .. J0 + 363")
+    if initial is None:
+        if strategy not in STRATEGIES + ("B5",) or scenario not in SCENARIOS_DAILY:
+            raise LtFwdError(f"unknown cell {strategy}/{scenario}")
+        initial = CellState(strategy, scenario, capital, entry_phase=strategy in FIXED_BASELINES, capital=capital)
+    st = initial
+    costs = costs or costs_for(scenario, fee_bps, capital)
+    led = Ledger(st.capital)
     records = []
     day = cal.d0
-    while day <= cal.final:
+    while day <= last:
         r = step(st, day, daily, hourly, cal, now=None, ledger=led, decider=decider, costs=costs)
         st = r.state
         records.append(r.records)
