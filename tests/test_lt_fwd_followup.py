@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import requests
@@ -355,7 +356,7 @@ def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_p
 
 def test_interrupted_final_refill_uses_the_exception(study, tmp_path, monkeypatch):
     ro, _, _ = study
-    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     base = other.study / "quality" / "final"
     base.mkdir(parents=True)
@@ -623,9 +624,8 @@ def test_missed_dates_are_recovered_before_a_confirmation(tmp_path, monkeypatch)
     assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(CAL.j0 + 4 * DAY)
 
 
-def test_cancellation_rebuild_equals_the_daily_path_at_the_check_cutoff(study):
-    # review 7 MAJOR-02: rebuilt at the check's cutoff, a cell equals the daily run made then (open searches
-    # stay open); without a run time every search is closed
+def test_run_path_at_a_run_time_equals_the_daily_path(study):
+    # run_path(now=) steps as a record run at that time does (open fill searches stay open, D9)
     ro, _, _ = study
     t = MONDAY + timedelta(hours=1, minutes=10)
     inputs = rec.load_inputs(ro, before=t)
@@ -684,3 +684,87 @@ def test_final_report_needs_every_committed_run_to_replay(study, monkeypatch):
     assert rec.replay_all(ro, "0" * 40, CAL.j0 + 364 * DAY)["status"] == "MATCH"
     monkeypatch.setattr(rec, "replay_run", lambda *a, **k: ["cells"])
     assert rec.replay_all(ro, "0" * 40, CAL.j0 + 364 * DAY)["mismatches"]
+
+
+
+def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_path, monkeypatch):
+    # review 10 MAJOR-01: reserved, refill pulls exist, done record gone (stopped mid-refill or a partial restore)
+    ro, _, _ = study
+    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    pending = lf.state_to_doc(lf.CellState.initial("A", "E0")) | {"risk": lf.RISK_STOP_PENDING,
+                                                                    "risk_check": "final"}
+    monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
+    t = datetime(2027, 6, 14, 1, 10, tzinfo=UTC)  # a pull time no other test of the shared study uses
+    rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
+    rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    (done,) = rec.quality_files(other, "final", rec.REFILL_DONE)
+    kept = tmp_path / "done.bak"
+    done.rename(kept)
+    try:
+        assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
+        with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
+            rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+        with pytest.raises(rec.RecorderError, match="after the one final re-collection"):
+            rec.write_quality(other, "final_recheck", now=t + timedelta(minutes=5), cal=CAL)
+        with pytest.raises(rec.RecorderError, match="final check has started"):
+            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    finally:
+        kept.rename(done)
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
+
+
+def test_final_report_gate_refuses_on_a_g4_mismatch(tmp_path, monkeypatch):
+    # review 10 MINOR-01: the replay result gates the final report itself
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    monkeypatch.setattr(rec, "final_quality", lambda roots_: (Path("q.json"), {"kind": "final", "status": ev.PASS}))
+    monkeypatch.setattr(rec, "final_collection_state", lambda *a: rec.FINAL_FROZEN)
+    monkeypatch.setattr(rec, "_require_records_through", lambda *a: {})
+    monkeypatch.setattr(rec, "history_problems", lambda roots_: [])
+    monkeypatch.setattr(rec, "replay_all", lambda *a: {"runs": 3, "status": "MISMATCH",
+                                                        "mismatches": [{"run_file": "x", "differences": ["cells"]}]})
+    graded = []
+    monkeypatch.setattr(rec, "check_inputs", lambda *a: graded.append(a))
+    with pytest.raises(rec.RecorderError, match="G4: committed runs do not replay"):
+        rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
+    assert graded == [] and not (ro.study / "reports").exists()
+
+
+def test_cancel_hold_survives_an_interrupted_run(tmp_path, monkeypatch):
+    # review 10 MINOR-02: the hold is written, the run stops before its commit marker, the next run goes on
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    q = {"kind": "weekly", "label": "x", "status": ev.PASS, "inputs": [],
+         "input_cutoff_utc": "2026-06-12T01:09:00+00:00"}
+    qpath = ro.study / "quality" / "x" / "weekly_20260612T010900000000Z.json"
+    qpath.parent.mkdir(parents=True)
+    qpath.write_bytes(rec._json_bytes(q))
+    monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: (qpath, q) if cur.strategy == "A" else None)
+    monkeypatch.setattr(rec, "check_inputs", lambda *a: None)
+    monkeypatch.setattr(rec, "apply_confirmation", lambda c, cur, *a: (
+        cur, rec.CANCELLED_STOP, {"confirmation": {"exceeded": False}, "user_procedure": "user"}))
+    real_commit = rec.commit_run
+
+    def crash(*a, **k):
+        raise RuntimeError("power cut before the commit marker")
+    monkeypatch.setattr(rec, "commit_run", crash)
+    with pytest.raises(RuntimeError):
+        day_run(ro, CAL.j0 + DAY)
+    (h,) = rec.holds(ro, "A")
+    original = h.read_bytes()
+    monkeypatch.setattr(rec, "commit_run", real_commit)
+    t = CAL.j0 + DAY + timedelta(hours=1, minutes=20)
+    rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    assert rec.holds(ro, "A") == [h] and h.read_bytes() == original  # kept as it was, not written again
+    assert rec._rel(h, ro) in rec._listed(ro)
+    cps = rec.cell_checkpoints(ro)
+    assert cps["A/E0"][1] == lf.utc_iso(CAL.j0) and cps["B/E0"][1] == lf.utc_iso(CAL.j0 + DAY)
+    assert any(a["kind"] == "HOLD" for a in rec.status_report(ro, now=t + timedelta(hours=1))["alerts"])
+    with pytest.raises(rec.RecorderError, match="hold exists"):
+        rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)

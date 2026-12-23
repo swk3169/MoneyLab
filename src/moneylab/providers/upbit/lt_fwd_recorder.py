@@ -695,6 +695,7 @@ def final_collection_problems(roots: Roots, pulls: list[ev.PullData], cal: lf.Ca
 
 
 FINAL_REFILL_OPEN, FINAL_REFILL_DONE, FINAL_FROZEN = "refill_open", "refill_done", "frozen"
+FINAL_REFILL_UNRESOLVED = "refill_unresolved"  # reserved, no done record, but refill pulls exist (review 10)
 REFILL_RESERVED, REFILL_DONE = "final_refill_reserved", "final_refill_done"
 REFILL_SLOT = "final_refill_slot.json"  # fixed name: the single reservation (review 6 MINOR-02)
 
@@ -713,8 +714,14 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
         return FINAL_FROZEN
     if quality_files(roots, "final", REFILL_DONE):
         return FINAL_REFILL_DONE
-    if quality_files(roots, "final", REFILL_RESERVED) or (roots.study / "quality" / "final" / REFILL_SLOT).exists():
-        return FINAL_FROZEN
+    reserved = quality_files(roots, "final", REFILL_RESERVED)
+    slot = roots.study / "quality" / "final" / REFILL_SLOT
+    if reserved or slot.exists():
+        # an interruption before any request leaves the initial final check standing (FROZEN); a refill pull
+        # made after the reservation without the done record (stopped mid-refill, or the done record lost in a
+        # restore) cannot be told apart automatically: UNRESOLVED, the final steps refuse (review 10 MAJOR-01)
+        times = [_reserved_time(f) for f in [*reserved, *([slot] if slot.exists() else [])]]
+        return FINAL_REFILL_UNRESOLVED if refill_pulls_after(roots, min(times)) else FINAL_FROZEN
     q = final[1]
     if q["status"] != ev.INVALID or not q["refillable"]:
         return FINAL_FROZEN
@@ -723,6 +730,36 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
                and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk") == lf.RISK_STOP_PENDING
                and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk_check") == "final"]
     return FINAL_REFILL_OPEN if pending else FINAL_FROZEN
+
+
+def _reserved_time(f: Path) -> datetime:
+    """The reservation time: its `reserved_utc`, else the stamp in its name, else the earliest time (every refill
+    pull then counts: an unreadable reservation never lets the initial final check stand by itself)."""
+    try:
+        return _parse(str(_read_json(f)["reserved_utc"]))
+    except (KeyError, ValueError, RecorderError):
+        pass
+    m = re.search(r"_(\d{8}T\d{12})Z\.json$", f.name)
+    if m:
+        return datetime.strptime(m.group(1), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
+    return datetime.min.replace(tzinfo=UTC)
+
+
+def refill_pulls_after(roots: Roots, t: datetime) -> list[str]:
+    """Pull directories of this study's --refill (pull.json origin, complete or not) created at or after `t`."""
+    out = []
+    if not roots.candles.exists():
+        return out
+    for d in sorted(roots.candles.iterdir()):
+        if not d.is_dir() or _PULL_DIR.match(d.name) is None or _pull_created(d.name) < t:
+            continue
+        try:
+            origin = json.loads((d / PULL_FILE).read_text(encoding="utf-8")).get("origin")
+        except (OSError, ValueError):
+            origin = None
+        if origin is None or origin == f"{lf.STUDY_ID} refill":  # unreadable: it may be one, so it counts
+            out.append(d.name)
+    return out
 
 
 def weekly_mondays(cal: lf.Calendar, now: datetime) -> list[datetime]:
@@ -1444,9 +1481,9 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
                         new: lf.CellState, outcome: str, extra: dict[str, Any], qc: tuple[Path, dict[str, Any]], *,
                         now: datetime, code_commit: str, source: dict[str, str] | None,
                         record_date: datetime) -> tuple[Path, Path]:
-    """A risk-confirmation run (R3): the outcome, the check it used, the status change and, after a cancelled
-    stop, the correction records of the dates after the check window (version + 1); its end state is the cell's
-    checkpoint from then on. The original records and their hashes stay as they are."""
+    """A risk-confirmation run (R3) for a confirmed stop, NOT_EVALUABLE or a deferred check: the outcome, the
+    check it used and the status change; its end state is the cell's checkpoint from then on. A cancel writes a
+    cancel hold instead (D18). The original records and their hashes stay as they are."""
     status = lf.status_record(new)
     status["change"] = {"from": {"progress": before.progress, "risk": before.risk}, "reason": outcome,
                         "measure_time": extra.get("measure_time")}
@@ -1536,7 +1573,7 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
 def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any], cal: lf.Calendar,
                          code_commit: str) -> list[str]:
     """G4 of a risk-confirmation run: the same start state, the same check record (SHA-256) and its inputs give
-    the same outcome, status, corrections and end state."""
+    the same outcome, status, version and end state."""
     diffs = []
     if code_commit != run["code_commit"]:
         diffs.append("code_commit")
@@ -1875,6 +1912,10 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
     fq = final_quality(roots)
     if fq is None:
         raise RecorderError("no final quality check (lt-fwd-quality --kind final)")
+    if final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
+        raise RecorderError("the final re-collection was reserved and refill pulls exist, but its done record is "
+                            "missing (stopped mid-refill or lost in a restore): the user reconciles the evidence "
+                            "first (D17); nothing is graded")
     if final_collection_state(roots, cal) in (FINAL_REFILL_OPEN, FINAL_REFILL_DONE):
         raise RecorderError("the final check is INVALID with missing candles and doubles as a risk confirmation: "
                             "re-collect once (--refill) if not done, then lt-fwd-quality --kind final_recheck")
