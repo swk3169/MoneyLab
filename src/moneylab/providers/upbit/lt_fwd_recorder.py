@@ -602,6 +602,9 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
             raise RecorderError("a final recheck is allowed only once, after the one final re-collection, when the "
                                 "final check doubles as a risk confirmation and is INVALID with missing candles "
                                 "(prereg 데이터 품질)")
+    if kind in ("final", "final_recheck") and (lost := history_problems(roots)):
+        raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
+                            f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
     pulls, excluded = pull_data(roots, before=now)
     if kind == "final":
         assert cal is not None
@@ -619,6 +622,18 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
 
 
 CONFIRM_ALL = timedelta(hours=1, minutes=2)  # the last hourly bucket of a window is confirmed at end + 120 s
+
+
+def history_problems(roots: Roots) -> list[str]:
+    """Files some daily hash file lists (snapshots, pulls, records, quality, holds) that are no longer there with
+    the listed SHA-256 (review 5 MAJOR-01/02). Listed evidence is never changed or removed, so any entry is a
+    lost or edited file: the final check and the final report stop instead of grading on the rest."""
+    out = []
+    for rel, sha in _listed(roots).items():
+        f = _abs(rel, roots)
+        if not f.is_file() or sha256_file(f) != sha:
+            out.append(rel)
+    return sorted(out)
 
 
 def final_collection_problems(roots: Roots, pulls: list[ev.PullData], cal: lf.Calendar) -> list[str]:
@@ -1277,7 +1292,8 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         keys = [k for k in keys if k.split("/")[0] not in stopped]
         next_date = min(done[k] for k in keys) + lf.DAY
         last_date = min(today, cal.final + lf.DAY)
-        if next_date > last_date and not written:
+        held_new = [f for f in unlisted_files(roots) if f.is_relative_to(roots.study / "holds")]
+        if next_date > last_date and not written and not held_new:
             raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
         inputs = load_inputs(roots, before=now)
         if lost := committed_inputs_problems(committed, inputs):
@@ -1792,7 +1808,12 @@ def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: 
             raise RecorderError(f"candidate {c}: the weekly risk confirmation {st.risk_check} is unresolved; "
                                 "run lt-fwd-record (and the recheck) first")
     qpath, q = fq
+    if lost := history_problems(roots):
+        raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
+                            f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
     inputs = check_inputs(roots, q)
+    if lost_inputs := committed_inputs_problems(_committed_runs(roots), inputs):
+        raise RecorderError(f"integrity: pulls used by committed runs are not in the final data set: {lost_inputs}")
     cells = ev.final_ledger(inputs.daily, inputs.hourly, cal)
     snaps = snapshots_through(roots, cal, cal.j0 + 364 * lf.DAY)
     g2 = ev.g2(snaps, cal, cal.j0 + 364 * lf.DAY)

@@ -438,6 +438,17 @@ def test_hold_keeps_the_stop_pending_and_blocks_the_final_report(tmp_path, monke
     rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
     assert applied == ["B"]  # A is held: its confirmation is never applied, its records continue
     assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(CAL.j0 + DAY)
+    # review 5 MINOR-03: interpretation files written after the day's run are published by lt-fwd-record
+    interp = ro.study / "holds" / "interp_A_1" / lf.utc_iso(CAL.j0 + DAY)[:10] / "record.json"
+    interp.parent.mkdir(parents=True)
+    interp.write_bytes(rec._json_bytes({"id": 1}))
+    t2 = t + timedelta(hours=2)
+    written = rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2)
+    marker = json.loads([w for w in written if w.name.startswith("published_")][0].read_text(encoding="utf-8"))
+    assert marker["quality_only"] is True and rec._rel(interp, ro) in rec._listed(ro)
+    with pytest.raises(rec.RecorderError, match="nothing to record"):  # nothing new: no empty publication
+        rec.record(ro, now=t2 + timedelta(minutes=1), code_commit="0" * 40, clean=False,
+                   utcnow=lambda: t2 + timedelta(minutes=1))
     with pytest.raises(rec.RecorderError, match="hold exists"):
         rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
     assert any(a["kind"] == "HOLD" for a in rec.status_report(ro, now=CAL.j0 + DAY + timedelta(hours=3))["alerts"])
@@ -526,3 +537,27 @@ def test_monday_quality_only_run_keeps_the_study_loadable(tmp_path):
     assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(MONDAY + DAY)
     last = sorted((ro.study / "records" / (MONDAY + DAY).strftime("%Y-%m-%d")).glob("run_*.json"))[-1]
     assert rec.replay_run(ro, last, code_commit="0" * 40) == []
+
+
+def test_final_check_stops_on_lost_committed_evidence(study, tmp_path):
+    # review 5 MAJOR-01/02: a partial restore that loses a listed snapshot or pull file
+    ro, _, _ = study
+    assert rec.history_problems(ro) == []
+    pull = sorted(d for d in ro.candles.iterdir() if rec._rel(d / "pull.json", ro) in rec._listed(ro))[0]
+    small = roots(tmp_path / "small")
+    rec.create_start(small, R_DAY, now=R_DAY, code_commit="0" * 40)
+    snap = small.orderbook / CAL.j0.strftime("%Y-%m-%d") / "snapshot_meta.json"
+    snap.parent.mkdir(parents=True)
+    snap.write_bytes(rec._json_bytes({"valid": False}))
+    day_run(small, CAL.j0, lookback=True)
+    assert rec._rel(snap, small) in rec._listed(small)
+    for r, victim in ((small, snap), (ro, pull / "pull.json")):
+        moved = tmp_path / "moved.bak"
+        victim.rename(moved)
+        try:
+            assert rec._rel(victim, r) in rec.history_problems(r)
+            with pytest.raises(rec.RecorderError, match="committed evidence is missing"):
+                rec.write_quality(r, "final", now=CAL.j0 + 366 * DAY, cal=CAL)
+        finally:
+            moved.rename(victim)
+    assert rec.history_problems(ro) == []
