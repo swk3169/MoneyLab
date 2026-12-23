@@ -1,6 +1,7 @@
 """LT-FWD-01 follow-up: snapshot fixes, weekly quality, risk confirmation runs, hash mirror, status, refill."""
 
 import json
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -308,6 +309,7 @@ def test_final_report_needs_the_final_check_and_a_recheck_after_missing_candles(
     q.parent.mkdir(parents=True)
     q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
                                    "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    rec.write_final_boundary(other, mir, datetime(2027, 6, 12, 2, tzinfo=UTC))  # as the final check does
     # no candidate's risk confirmation is the final check: the final data are frozen, no re-collection
     assert rec.final_collection_state(other, CAL) == rec.FINAL_FROZEN
     with pytest.raises(rec.RecorderError, match="allowed only once"):
@@ -759,8 +761,11 @@ def test_final_report_gate_refuses_on_a_g4_mismatch(tmp_path, monkeypatch):
                                                         "mismatches": [{"run_file": "x", "differences": ["cells"]}]})
     graded = []
     monkeypatch.setattr(rec, "check_inputs", lambda *a: graded.append(a))
+    monkeypatch.setattr(rec, "boundary_problem", lambda *a: None)
+    monkeypatch.setattr(rec, "read_boundary", lambda *a: {"kind": "final_boundary"})
     with pytest.raises(rec.RecorderError, match="G4: committed runs do not replay"):
-        rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
+        rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL,
+                               hash_mirror=tmp_path / "mirror")
     assert graded == [] and not (ro.study / "reports").exists()
 
 
@@ -847,3 +852,73 @@ def test_ledger_differences_report_every_decision_field_but_not_run_metadata():
     assert [d["fields"] for d in rec.ledger_differences({day: base}, [other])] == [["decision"]]
     late = base | {"recorded_utc": "2027-01-05T01:10:00Z", "decision": base["decision"] | {"run_utc": "x"}}
     assert rec.ledger_differences({day: base}, [late]) == []
+
+
+def test_record_refuses_a_study_folder_restored_to_an_earlier_consistent_state(tmp_path):
+    # review 14 MAJOR-01: three published days lost by restoring the study folder alone; mirror and raw kept
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    backup = tmp_path / "backup"
+    day = CAL.j0
+    for i in range(4):
+        tc = day + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(tc), ro, now=tc, lookback=i == 0, max_pages=60, utcnow=lambda: tc)
+        t = day + timedelta(hours=1, minutes=10)
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+        if i == 0:
+            shutil.copytree(ro.study, backup)  # a consistent backup after the first day
+        day += DAY
+    assert rec.rollback_evidence(ro, mir) == []
+    later = tmp_path / "later"
+    ro.study.rename(later)
+    shutil.copytree(backup, ro.study)  # the restore; the later history stays for the user
+    assert rec.history_problems(ro) == []  # a coherent shorter history: no integrity failure by itself
+    assert any("only in the mirror" in p for p in rec.rollback_evidence(ro, mir))
+    tc = day + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(tc), ro, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)
+    t = day + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+    assert not (ro.study / "records" / (CAL.j0 + DAY).strftime("%Y-%m-%d")).exists()  # nothing recovered
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.write_quality(ro, "final", now=CAL.j0 + 365 * DAY + timedelta(hours=1, minutes=15), cal=CAL,
+                          hash_mirror=mir)
+    assert rec.read_boundary(ro, mir) is None  # refused before the boundary is written
+
+
+def test_final_report_refuses_a_final_check_that_is_not_the_boundary_one(tmp_path):
+    # review 14 MINOR-02: the boundary-specific refusals of the final report
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    q = ro.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.PASS, "refillable": False, "inputs": [],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    t = datetime(2027, 6, 12, 3, tzinfo=UTC)
+    kw = {"now": t, "code_commit": "0" * 40, "clean": False, "declaration": DECL}
+    with pytest.raises(rec.RecorderError, match="hash mirror is required"):
+        rec.write_final_report(ro, **kw)
+    with pytest.raises(rec.RecorderError, match="boundary is missing from the hash mirror"):
+        rec.write_final_report(ro, **kw, hash_mirror=mir)
+    rec.write_final_boundary(ro, mir, datetime(2027, 6, 12, 1, 50, tzinfo=UTC))  # another (earlier) final check
+    with pytest.raises(rec.RecorderError, match="lacks that final check"):
+        rec.write_final_report(ro, **kw, hash_mirror=mir)
+
+
+def test_status_does_not_advise_a_weekly_recheck_after_the_final_check(study, tmp_path):
+    # review 14 MINOR-01
+    ro, mirror, _ = study
+    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    shutil.copytree(ro.study, other.study)
+    weekly = sorted((other.study / "quality").glob("*/weekly_*.json"))[0]
+    doc = json.loads(weekly.read_text(encoding="utf-8"))
+    weekly.write_bytes(rec._json_bytes(doc | {"status": ev.INVALID}))
+    now = MONDAY + 2 * DAY + timedelta(hours=3)
+    before = [a for a in rec.status_report(other, now=now)["alerts"] if a["kind"] == "QUALITY_INVALID"]
+    assert before and "recheck" in before[0]["detail"] and "final check has started" not in before[0]["detail"]
+    q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.PASS, "refillable": False, "inputs": [],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    after = [a for a in rec.status_report(other, now=now)["alerts"] if a["kind"] == "QUALITY_INVALID"]
+    assert after and "final check has started" in after[0]["detail"] and "lt-fwd-quality" not in after[0]["detail"]

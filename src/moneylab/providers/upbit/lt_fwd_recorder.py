@@ -599,6 +599,8 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
     if kind == "recheck" and latest_quality(roots, "final", "final") is not None:
         raise RecorderError("the final check has started: no weekly recheck after it (D17); a confirmation still "
                             "open is decided by the final check")
+    if kind in ("final", "final_recheck"):
+        _refuse_rollback(roots, hash_mirror)
     if kind not in QUALITY_KINDS:
         raise RecorderError(f"quality kind must be one of {QUALITY_KINDS}")
     if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
@@ -1424,6 +1426,7 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
         raise RecorderError(f"record runs between 01:05 and 23:50 UTC, not {utc_iso(now)}")
     with StudyLock(roots):
+        _refuse_rollback(roots, hash_mirror)
         committed = _committed_runs(roots)
         cps = cell_checkpoints(roots, committed)
         keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
@@ -1543,6 +1546,20 @@ def mirror_hashes(roots: Roots, files: list[Path], mirror: Path) -> list[Path]:
     for f in files:
         out.append(_create(mirror_path(roots, f, mirror), f.read_bytes()))
     return out
+
+
+def rollback_evidence(roots: Roots, mirror: Path) -> list[str]:
+    """mirror_problems without the missing mirror copies (a failed copy is allowed, D22): hash files that only
+    the mirror has or whose copy differs. They mean the study folder was restored or changed on its own; recording
+    and the final steps refuse then, and both histories stay for the user's reconciliation (review 14)."""
+    return [p for p in mirror_problems(roots, mirror) if not p.endswith(": no mirror copy")]
+
+
+def _refuse_rollback(roots: Roots, mirror: Path | None) -> None:
+    if mirror is not None and (bad := rollback_evidence(roots, mirror)):
+        raise RecorderError(f"the hash mirror holds publication evidence the study folder lacks or that differs "
+                            f"(the study folder restored on its own?): {bad[:3]}{' ...' if len(bad) > 3 else ''} "
+                            f"({len(bad)}); nothing is recorded or graded until the user reconciles both (D22)")
 
 
 def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
@@ -2009,6 +2026,10 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
     fq = final_quality(roots)
     if fq is None:
         raise RecorderError("no final quality check (lt-fwd-quality --kind final)")
+    if (problem := boundary_problem(roots, hash_mirror)) or read_boundary(roots, hash_mirror) is None:  # type: ignore[arg-type]
+        raise RecorderError(problem or "the final-check boundary is missing from the hash mirror: the user "
+                            "reconciles the evidence first (D17)")
+    _refuse_rollback(roots, hash_mirror)
     if final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
         raise RecorderError("the final re-collection was reserved and refill pulls exist, but its done record is "
                             "missing (stopped mid-refill or lost in a restore): the user reconciles the evidence "
@@ -2030,9 +2051,6 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
         raise RecorderError(f"G4: committed runs do not replay ({len(g4['mismatches'])}: "
                             f"{g4['mismatches'][:3]}); the final report runs from the study's code commit and "
                             "grades nothing while any run differs")
-    if (problem := boundary_problem(roots, hash_mirror)) or read_boundary(roots, hash_mirror) is None:  # type: ignore[arg-type]
-        raise RecorderError(problem or "the final-check boundary is missing from the hash mirror: the user "
-                            "reconciles the evidence first (D17)")
     inputs = check_inputs(roots, q)
     if q["kind"] == "final_recheck" and (lost_first := recheck_lost_inputs(
             roots, {x["dir"]: x["pull_json_sha256"] for x in inputs.pulls})):
@@ -2139,10 +2157,16 @@ def status_report(roots: Roots, *, now: datetime, hash_mirror: Path | None = Non
                 alerts.append({"kind": "QUALITY_MISSING", "monday": label})
             continue
         quality.append({"monday": label, "kind": q[1]["kind"], "status": q[1]["status"]})
+    final_started = latest_quality(roots, "final", "final") is not None
     for item in quality:  # every INVALID result, not only the latest (review 7 MINOR-04)
         if item["status"] != ev.INVALID:
             continue
-        if item["kind"] == "weekly":
+        if item["kind"] == "weekly" and final_started:
+            alerts.append({"kind": "QUALITY_INVALID", "monday": item["monday"], "check": "weekly",
+                           "detail": "the final check has started: no weekly re-collection or recheck any more "
+                                     "(D17); an open weekly confirmation is the user's reconciliation (the final "
+                                     "report refuses until then)"})
+        elif item["kind"] == "weekly":
             alerts.append({"kind": "QUALITY_INVALID", "monday": item["monday"], "check": "weekly",
                            "detail": "stop rule 2: collection continues; re-collect what can be collected again "
                                      "(lt-fwd-collect --refill-start/--refill-end), then lt-fwd-quality --kind "
