@@ -561,3 +561,37 @@ def test_final_check_stops_on_lost_committed_evidence(study, tmp_path):
         finally:
             moved.rename(victim)
     assert rec.history_problems(ro) == []
+
+
+def test_final_recheck_keeps_the_initial_final_inputs_and_one_reservation(study, tmp_path, monkeypatch):
+    # review 6 MAJOR-01 and MINOR-02
+    ro, _, _ = study
+    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    pull = sorted(d for d in ro.candles.iterdir() if (d / "pull.json").is_file())[0]
+    first = {"dir": pull.name, "pull_json_sha256": rec.sha256_file(pull / "pull.json")}
+    q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [first],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    pending = lf.state_to_doc(lf.CellState.initial("A", "E0")) | {"risk": lf.RISK_STOP_PENDING,
+                                                                    "risk_check": "final"}
+    monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
+    t = datetime(2027, 6, 13, 1, 10, tzinfo=UTC)  # a pull time no other test of the shared study uses
+    rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
+    with monkeypatch.context() as m:  # two overlapping invocations that both saw the exception open
+        m.setattr(rec, "final_collection_state", lambda *a: rec.FINAL_REFILL_OPEN)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+        with pytest.raises(rec.RecorderError, match="already reserved"):
+            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
+    t2 = t + timedelta(minutes=10)
+    moved = tmp_path / "moved"
+    pull.rename(moved)
+    try:
+        with pytest.raises(rec.RecorderError, match="initial final check"):
+            rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
+    finally:
+        moved.rename(pull)
+    _, rq = rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
+    assert first["dir"] in {x["dir"] for x in rq["inputs"]}

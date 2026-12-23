@@ -358,6 +358,10 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback:
     provenance = "fixture" if roots.mode == "fixture" else "real"
     if state == FINAL_REFILL_OPEN:  # consume the one permitted final re-collection before any request
         assert refill is not None
+        try:  # one fixed create-new name per study: two overlapping invocations cannot both reserve
+            _create(roots.study / "quality" / "final" / REFILL_SLOT, _json_bytes({"reserved_utc": utc_iso(now)}))
+        except FileExistsError as exc:
+            raise RecorderError("the final re-collection is already reserved (once only)") from exc
         _create(roots.study / "quality" / "final" / f"{REFILL_RESERVED}_{_stamp(now)}.json", _json_bytes(
             {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": REFILL_RESERVED, "reserved_utc": utc_iso(now),
              "range": [utc_iso(refill[0]), utc_iso(refill[1])]}))
@@ -615,6 +619,8 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
         have = {p.dir: p.pull_json_sha256 for p in pulls}
         if any(have.get(x["dir"]) != x["pull_json_sha256"] for x in done["pulls"]):
             raise RecorderError("integrity: the final re-collection's pulls are missing or changed")
+        if lost := recheck_lost_inputs(roots, {d: x for d, x in have.items()}):
+            raise RecorderError(f"integrity: pulls of the initial final check are missing or changed: {lost}")
     res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
            "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
@@ -622,6 +628,15 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
 
 
 CONFIRM_ALL = timedelta(hours=1, minutes=2)  # the last hourly bucket of a window is confirmed at end + 120 s
+
+
+def recheck_lost_inputs(roots: Roots, have: dict[str, str]) -> list[str]:
+    """Pulls of the initial final check that are not in `have` (dir -> pull.json SHA-256) with the same SHA-256
+    (review 6 MAJOR-01): the final recheck is the initial data set plus the one re-collection."""
+    first = latest_quality(roots, "final", "final")
+    if first is None:
+        return []
+    return sorted(x["dir"] for x in first[1]["inputs"] if have.get(x["dir"]) != x["pull_json_sha256"])
 
 
 def history_problems(roots: Roots) -> list[str]:
@@ -655,6 +670,7 @@ def final_collection_problems(roots: Roots, pulls: list[ev.PullData], cal: lf.Ca
 
 FINAL_REFILL_OPEN, FINAL_REFILL_DONE, FINAL_FROZEN = "refill_open", "refill_done", "frozen"
 REFILL_RESERVED, REFILL_DONE = "final_refill_reserved", "final_refill_done"
+REFILL_SLOT = "final_refill_slot.json"  # fixed name: the single reservation (review 6 MINOR-02)
 
 
 def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
@@ -671,7 +687,7 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
         return FINAL_FROZEN
     if quality_files(roots, "final", REFILL_DONE):
         return FINAL_REFILL_DONE
-    if quality_files(roots, "final", REFILL_RESERVED):
+    if quality_files(roots, "final", REFILL_RESERVED) or (roots.study / "quality" / "final" / REFILL_SLOT).exists():
         return FINAL_FROZEN
     q = final[1]
     if q["status"] != ev.INVALID or not q["refillable"]:
@@ -1653,9 +1669,10 @@ def daily_fills(daily: dict[str, dict[str, Any]], through: datetime) -> list[dic
 def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool
                          ) -> tuple[Path, dict[str, Any]]:
     """Interim report t (E12), once per t, after that day's record run (prereg: 그날 기록 실행 뒤): the candidates'
-    committed records reach record date J0 + t (M_t). t = 90 adds the operational review (G1 per candidate,
-    G2, a provisional G3 from the recomputed judged cells, G4 replay of the latest committed run). Report only:
-    it declares no pass and changes no value or rule."""
+    committed records reach record date J0 + t (M_t). t = 90 adds the operational review from what was committed
+    by that day's recording run (D20): G1 per candidate from the states then, G2, a provisional G3 from the
+    corrected daily-ledger fills, and G4 replay of every committed run through J0 + t. Report only: it declares
+    no pass and changes no value or rule."""
     now = _now_utc(now)
     _report_guard(roots, code_commit, clean)
     start, cal = load_start(roots)
@@ -1812,6 +1829,9 @@ def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: 
         raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
                             f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
     inputs = check_inputs(roots, q)
+    if q["kind"] == "final_recheck" and (lost_first := recheck_lost_inputs(
+            roots, {x["dir"]: x["pull_json_sha256"] for x in inputs.pulls})):
+        raise RecorderError(f"integrity: the final recheck lacks pulls of the initial final check: {lost_first}")
     if lost_inputs := committed_inputs_problems(_committed_runs(roots), inputs):
         raise RecorderError(f"integrity: pulls used by committed runs are not in the final data set: {lost_inputs}")
     cells = ev.final_ledger(inputs.daily, inputs.hourly, cal)
