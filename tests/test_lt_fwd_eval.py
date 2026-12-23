@@ -48,6 +48,7 @@ def test_quality_passes_on_complete_consistent_bars():
     assert q["status"] == ev.PASS and q["failed"] == [] and not q["refillable"]
     assert q["expected"] == {"day": 100, "hour": 2400}
     assert q["Q7"]["comparable_days"] == 100 and q["Q7"]["mismatched_days"] == 0
+    assert q["Q7"]["volume_report_only"] == {"comparable_days": 100, "mismatched_days": 0, "first_mismatch": None}
     assert [i["pull_json_sha256"] for i in q["inputs"]] == ["d" * 64, "h" * 64]
 
 

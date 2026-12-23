@@ -335,6 +335,9 @@ def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_p
     rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
     rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
+    with pytest.raises(rec.RecorderError, match="re-collect once"):  # review 3 MAJOR-01: recheck first
+        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+    assert not (other.study / "reports").exists()
     t2 = t + timedelta(minutes=10)
     with pytest.raises(rec.RecorderError, match="final check has started"):  # the refill is used
         rec.collect(candle_client(t2), other, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, refill=rng)
@@ -444,4 +447,41 @@ def test_daily_and_final_ledgers_differ_only_by_the_first_decision_check(study):
     timed = rec.ledger_differences(rec.daily_ledger_records(ro, "A/E0", with_time=True), final,
                                    rec.bucket_arrivals(ro, MONDAY + DAY + timedelta(hours=1, minutes=9)))
     assert timed[0]["record_date"] == lf.utc_iso(CAL.j0)
-    assert all(not b.startswith("day") for b in timed[0]["late_buckets"])  # no late daily bar: cause D12
+    assert timed[0]["possible_late_buckets"] == []  # nothing arrived late: the cause is D12
+    assert all(d.get("may_follow_from") in (None, lf.utc_iso(CAL.j0)) for d in timed[1:])
+    cut = rec.day_cutoff(ro, CAL.j0)
+    assert cut is not None and set(rec.daily_ledger_records(ro, "A/E0", published_by=cut)) == {lf.utc_iso(CAL.j0)}
+    assert rec.states_at(ro, CAL.j0 + 3 * DAY, cut)["A"].last_day == CAL.d0
+
+
+def test_interrupted_batch_with_a_confirmation_restarts_cleanly(tmp_path, monkeypatch):
+    # review 3 MAJOR-02: a cancellation and a date in one batch, stopped before the commit marker
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    q = {"kind": "weekly", "label": "x", "status": ev.NOT_EVALUATED, "input_cutoff_utc": "2026-06-12T01:09:00+00:00",
+         "inputs": []}
+    qpath = ro.study / "quality" / "x" / "weekly_20260612T010900000000Z.json"
+    qpath.parent.mkdir(parents=True)
+    qpath.write_bytes(rec._json_bytes(q))
+    monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: (qpath, q) if cur.strategy == "A" else None)
+
+    def fake_apply(c, cur, q_, inputs, cal, record_date):
+        st = lf.state_from_doc(lf.state_to_doc(cur))
+        st.version += 1
+        return st, rec.CANCELLED_STOP, {"measure_time": "2026-06-11T01:00:00Z", "corrections": {}}
+    monkeypatch.setattr(rec, "apply_confirmation", fake_apply)
+    real_commit = rec.commit_run
+
+    def crash(*a, **k):
+        raise RuntimeError("power cut before the commit marker")
+    monkeypatch.setattr(rec, "commit_run", crash)
+    t = CAL.j0 + DAY + timedelta(hours=1, minutes=10)
+    with pytest.raises(RuntimeError):
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    (ro.study / "record.lock").unlink(missing_ok=True)
+    assert list((ro.study / "records").rglob("end_state_*_confirm-A.json"))  # the unpublished batch survives
+    monkeypatch.setattr(rec, "commit_run", real_commit)
+    t2 = t + timedelta(minutes=5)
+    written = rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2)
+    assert any(p.name.endswith("_confirm-A.json") for p in written)  # no integrity stop; applied again

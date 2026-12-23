@@ -223,8 +223,8 @@ def quality(pulls: Sequence[PullData], lo: datetime, hi: datetime, *, now: datet
     bad = {iv: sorted(t for t in conflicts[iv] | invalid[iv] if lo <= t < hi) for iv in steps}
     q6 = {"status": PASS if not any(bad.values()) else FAIL,
           "buckets": {iv: [utc_iso(t) for t in v] for iv, v in bad.items()}}
-    comparable = mismatched = 0
-    first_mismatch = None
+    comparable = mismatched = vol_mismatched = 0
+    first_mismatch = first_vol = None
     for d in expected["day"]:
         db = merged["day"].get(d)
         hs = [merged["hour"].get(d + h * HOUR) for h in range(24)]
@@ -236,10 +236,15 @@ def quality(pulls: Sequence[PullData], lo: datetime, hi: datetime, *, now: datet
                                                     hb[-1].close):
             mismatched += 1
             first_mismatch = first_mismatch or utc_iso(d)
+        if db.volume != sum((h.volume for h in hb), Decimal(0)):  # report only (prereg: 거래량 일치는 보고 전용)
+            vol_mismatched += 1
+            first_vol = first_vol or utc_iso(d)
     q7 = {"status": NOT_EVALUATED if comparable == 0 else (
         PASS if Fraction(mismatched, comparable) <= Q7_MAX else FAIL),
         "comparable_days": comparable, "mismatched_days": mismatched, "first_mismatch": first_mismatch,
-        "threshold": str(Q7_MAX)}
+        "threshold": str(Q7_MAX),
+        "volume_report_only": {"comparable_days": comparable, "mismatched_days": vol_mismatched,
+                               "first_mismatch": first_vol}}
     checks = {"Q1": q1, "Q2": q2, "Q3": q3, "Q4": q4, "Q6": q6, "Q7": q7}
     failed = [k for k, v in checks.items() if v["status"] == FAIL]
     status = INVALID if failed else (NOT_EVALUATED if any(v["status"] == NOT_EVALUATED for v in checks.values())

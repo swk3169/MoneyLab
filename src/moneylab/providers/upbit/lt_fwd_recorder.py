@@ -914,15 +914,19 @@ def _check_surviving_predecessors(roots: Roots, committed_ends: set[str]) -> Non
     record whose start_states names an end state that is not committed now proves lost history: a restore
     without hashes/, or a stale hashes/ with newer records. The recorder stops instead of starting the cells
     again from J0 (D14). An interrupted first run (all start states null) or an unpublished batch that starts
-    from its own files is not such evidence."""
+    from its own files is not such evidence; its own files include the batch's risk-confirmation end states
+    (`end_state_<stamp>_confirm-<candidate>.json`, same stamp), when they exist (review 3 MAJOR-02)."""
     for run_path in _files(roots.study / "records", "run_*.json"):
         run = _read_json(run_path)
-        batch = run_path.name[len("run_"):]
+        stamp = run_path.name[len("run_"):-len(".json")].split("_confirm-")[0]
         for src in (run.get("start_states") or {}).values():
             if not src:
                 continue
             ref = str(src.get("file", ""))
-            if ref in committed_ends or Path(ref).name == f"end_state_{batch}":
+            name = Path(ref).name
+            own = name == f"end_state_{stamp}.json" or (
+                name in {f"end_state_{stamp}_confirm-{c}.json" for c in lf.CANDIDATES} and _abs(ref, roots).is_file())
+            if ref in committed_ends or own:
                 continue
             raise RecorderError(f"integrity: {_rel(run_path, roots)} started from {ref}, which is no longer a "
                                 "committed end state (a restore without its hash files?)")
@@ -1555,9 +1559,26 @@ def snapshots_through(roots: Roots, cal: lf.Calendar, through: datetime) -> dict
     return out
 
 
-def replay_all(roots: Roots, code_commit: str, through: datetime) -> dict[str, Any]:
-    """G4 over every committed run (dates, recoveries, confirmations) with record date <= `through`."""
-    runs = sorted((r for r in _committed_runs(roots) if _parse(r[1]["record_date"]) <= through),
+def day_cutoff(roots: Roots, record_date: datetime) -> str | None:
+    """The publication time of the recording execution of `record_date` (review 3 MINOR-04): the earliest
+    commit that has a run of that date for every candidate still recorded then (the latest of the candidates'
+    earliest such commits)."""
+    first: dict[str, str] = {}
+    for doc, run, published, _ in _committed_runs(roots):
+        if run.get("kind") == "risk_confirmation" or run["record_date"] != utc_iso(record_date):
+            continue
+        for c in lf.CANDIDATES:
+            if f"{c}/{lf.SCENARIO_JUDGED}" in doc["cells"] and (c not in first or published < first[c]):
+                first[c] = published
+    return max(first.values()) if first else None
+
+
+def replay_all(roots: Roots, code_commit: str, through: datetime, published_by: str | None = None
+               ) -> dict[str, Any]:
+    """G4 over every committed run (dates, recoveries, confirmations) with record date <= `through` (and, with
+    `published_by`, published by then)."""
+    runs = sorted((r for r in _committed_runs(roots) if _parse(r[1]["record_date"]) <= through
+                   and (published_by is None or r[2] <= published_by)),
                   key=lambda r: (r[1]["run_utc"], r[3].name))
     out = []
     for doc, _, _, _ in runs:
@@ -1568,9 +1589,11 @@ def replay_all(roots: Roots, code_commit: str, through: datetime) -> dict[str, A
         "MISMATCH" if out else "NO_COMMITTED_RUN")}
 
 
-def states_at(roots: Roots, through: datetime) -> dict[str, lf.CellState]:
-    """The candidates' E0 states of the latest committed end state with record date <= `through`."""
-    runs = sorted((r for r in _committed_runs(roots) if _parse(r[0]["record_date"]) <= through),
+def states_at(roots: Roots, through: datetime, published_by: str | None = None) -> dict[str, lf.CellState]:
+    """The candidates' E0 states of the latest committed end state with record date <= `through` (published by
+    `published_by`)."""
+    runs = sorted((r for r in _committed_runs(roots) if _parse(r[0]["record_date"]) <= through
+                   and (published_by is None or r[2] <= published_by)),
                   key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
     out: dict[str, lf.CellState] = {}
     for doc, run, published, _ in runs:
@@ -1609,23 +1632,25 @@ def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: st
     if _files(roots.study / "reports", f"interim_{t:03d}_*.json"):
         raise RecorderError(f"interim report {t} exists (once per point)")
     _require_records_through(roots, cal.j0 + t * lf.DAY, f"interim report {t}")
-    inputs = load_inputs(roots, before=now)
+    cutoff = day_cutoff(roots, cal.j0 + t * lf.DAY)  # the data and records of that day's recording execution
+    inputs = load_inputs(roots, before=_parse(cutoff) if cutoff else now)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "interim", "start_label": start["label"],
-           "input_cutoff_utc": now.isoformat(), "inputs": inputs.pulls, "code_commit": code_commit,
+           "input_cutoff_utc": cutoff or now.isoformat(), "inputs": inputs.pulls, "code_commit": code_commit,
            "decisions": [d for d in ev.EVAL_DECISIONS if d.startswith(("E7 ", "E8 ", "E12 "))]
            } | ev.interim(inputs.daily, inputs.hourly, cal, t)
     if t == ev.INTERIM_DAYS[0]:  # 운영 점검: from the committed daily ledger through record date J0 + t
         through = cal.j0 + t * lf.DAY
         snaps = snapshots_through(roots, cal, through)
-        at = states_at(roots, through)
+        at = states_at(roots, through, cutoff)
         doc["operational_review"] = {
             "through_record_date": through.strftime("%Y-%m-%d"),
             "g1": {c: {"missing_dates": list(st.g1_missing), "longest_consecutive": st.g1_longest,
                        "progress": st.progress, "risk": st.risk} for c, st in at.items()},
             "g2": ev.g2(snaps, cal, through),
+            "published_by": cutoff,
             "g3_provisional": {c: ev.g3_pairs(daily_fills(daily_ledger_records(
-                roots, f"{c}/{lf.SCENARIO_JUDGED}"), through), snaps) for c in lf.CANDIDATES},
-            "g4": replay_all(roots, code_commit, through)}
+                roots, f"{c}/{lf.SCENARIO_JUDGED}", published_by=cutoff), through), snaps) for c in lf.CANDIDATES},
+            "g4": replay_all(roots, code_commit, through, cutoff)}
     return _create(roots.study / "reports" / f"interim_{t:03d}_{_stamp(now)}.json", _json_bytes(doc)), doc
 
 
@@ -1638,12 +1663,15 @@ def final_quality(roots: Roots) -> tuple[Path, dict[str, Any]] | None:
 DECLARATION_KEYS = ("peeked_before_j0", "user_stopped_after_quality_alert", "ambiguities")
 
 
-def daily_ledger_records(roots: Roots, key: str, *, with_time: bool = False) -> dict[str, Any]:
+def daily_ledger_records(roots: Roots, key: str, *, with_time: bool = False, published_by: str | None = None
+                         ) -> dict[str, Any]:
     """The daily ledger of one cell by record date: committed run records, later runs and the corrected
-    version of risk confirmations replacing earlier ones (the latest version of each date). `with_time`:
-    (record, run_utc of the run that wrote it)."""
+    version of risk confirmations replacing earlier ones (the latest version of each date), using only commits
+    published by `published_by` when given. `with_time`: (record, run_utc of the run that wrote it)."""
     out: dict[str, Any] = {}
-    for _, run, _, _ in sorted(_committed_runs(roots), key=lambda r: (r[1]["run_utc"], r[3].name)):
+    for _, run, published, _ in sorted(_committed_runs(roots), key=lambda r: (r[1]["run_utc"], r[3].name)):
+        if published_by is not None and published > published_by:
+            continue
         if run.get("kind") == "risk_confirmation":
             if key in run["cells"]:
                 out.update({k: (v, run["run_utc"]) for k, v in run.get("corrections", {}).items()})
@@ -1665,13 +1693,19 @@ def bucket_arrivals(roots: Roots, before: datetime) -> dict[tuple[str, datetime]
     return out
 
 
+LOOKBACK_FOR = {"A": 200, "B": 61}  # daily closes a decision reads (prereg: 200 / 61 consecutive closes)
+
+
 def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
-                       arrivals: dict[tuple[str, datetime], datetime] | None = None) -> list[dict[str, Any]]:
+                       arrivals: dict[tuple[str, datetime], datetime] | None = None, strategy: str = "A"
+                       ) -> list[dict[str, Any]]:
     """Dates whose decision, E0 fill or measured equity differ between the daily and the final ledger. With
     `daily` from daily_ledger_records(with_time=True) and `arrivals`, each difference lists the buckets of its
-    window (signal day - 1 d .. record date + 2 d) that were confirmed by the daily run's time but collected only
-    after it (late or re-collected bars);
-    none listed means another cause (e.g. the first-decision check D12)."""
+    windows (daily: the strategy's lookback of closes through the signal day; hourly: signal day - 1 d .. record
+    date + 2 d) that were confirmed by the daily run's time but collected only after it, as possible causes
+    (late or re-collected bars). A later difference without such a bucket names the first earlier difference
+    it may follow from (a changed position carries forward); otherwise the cause is another one (e.g. the
+    first-decision check D12). These are candidates for a cause, not a verified one."""
     timed = bool(daily) and isinstance(next(iter(daily.values())), tuple)
     def view(r: dict[str, Any]) -> dict[str, Any]:
         d, f, m = r.get("decision", {}), r.get("e0_fill", r.get("fill", {})), r.get("measure", {})
@@ -1679,7 +1713,8 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
         return {"decision": [d.get("result"), d.get("new"), d.get("target")],
                 "e0_fill": [f.get("status"), fill.get("fill_bar_start"), fill.get("exec_price")],
                 "equity": m.get("equity")}
-    out = []
+    out: list[dict[str, Any]] = []
+    first_diff: str | None = None
     for r in final:
         got = daily.get(r["record_date"])
         if got is None:
@@ -1692,13 +1727,18 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
             item: dict[str, Any] = {"record_date": r["record_date"], "fields": diff,
                                     "daily": {k: a[k] for k in diff}, "final": {k: b[k] for k in diff}}
             if arrivals is not None and run_utc is not None:
-                lo, hi = _parse(r["signal_day"]) - lf.DAY, _parse(r["record_date"]) + 2 * lf.DAY
+                sig, rd = _parse(r["signal_day"]), _parse(r["record_date"])
+                windows = {"day": (sig - (LOOKBACK_FOR.get(strategy, 1) - 1) * lf.DAY, rd + 2 * lf.DAY),
+                           "hour": (sig - lf.DAY, rd + 2 * lf.DAY)}
                 ran = _parse(run_utc)
                 # late = confirmed by the daily run's time (end + 120 s) but collected only after it
-                item["late_buckets"] = sorted(
+                item["possible_late_buckets"] = sorted(
                     f"{iv} {utc_iso(t)}" for (iv, t), arr in arrivals.items()
-                    if lo <= t < hi and arr > ran
+                    if windows[iv][0] <= t < windows[iv][1] and arr > ran
                     and t + (lf.DAY if iv == "day" else timedelta(hours=1)) + CONFIRM_DELAY <= ran)
+                if not item["possible_late_buckets"] and first_diff is not None:
+                    item["may_follow_from"] = first_diff
+            first_diff = first_diff or r["record_date"]
             out.append(item)
     return out
 
@@ -1719,16 +1759,16 @@ def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: 
         raise RecorderError(f"the final report needs the declaration {DECLARATION_KEYS}")
     if declaration["ambiguities"] or any(holds(roots, c) for c in lf.CANDIDATES):
         raise RecorderError("an interpretation list or a hold exists (알려진 한계 2): the per-interpretation grades "
-                            "are not automated; report to the user (D18)")
+                            "are not automated; follow the D18 procedure and report to the user")
     start, cal = load_start(roots)
     if _files(roots.study / "reports", "final_*.json"):
         raise RecorderError("the final report exists (the judgment is made once)")
     fq = final_quality(roots)
     if fq is None:
         raise RecorderError("no final quality check (lt-fwd-quality --kind final)")
-    if final_collection_state(roots, cal) == FINAL_REFILL_OPEN:
+    if final_collection_state(roots, cal) in (FINAL_REFILL_OPEN, FINAL_REFILL_DONE):
         raise RecorderError("the final check is INVALID with missing candles and doubles as a risk confirmation: "
-                            "re-collect once (--refill), then lt-fwd-quality --kind final_recheck")
+                            "re-collect once (--refill) if not done, then lt-fwd-quality --kind final_recheck")
     states = _require_records_through(roots, cal.j0 + 364 * lf.DAY, "final report")
     for c, (_, st) in states.items():
         if st.risk == lf.RISK_STOP_PENDING and st.risk_check != "final":
@@ -1764,7 +1804,7 @@ def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: 
         grades[c] = ev.grade_candidate(c, cells, cal, quality_status=q["status"], g3=g3s[c],
                                        f=ev.fstar(c, inputs.daily, inputs.hourly, cal), facts=facts)
         diffs[c] = ledger_differences(daily_ledger_records(roots, f"{c}/{lf.SCENARIO_JUDGED}", with_time=True),
-                                      judged.records, arrivals)
+                                      judged.records, arrivals, c)
         intraday[c] = ev.intraday_drawdown(judged, inputs.hourly)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "final", "start_label": start["label"],
            "code_commit": code_commit, "quality_file": {"file": _rel(qpath, roots), "sha256": sha256_file(qpath)},
