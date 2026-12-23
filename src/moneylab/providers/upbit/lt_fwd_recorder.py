@@ -347,6 +347,11 @@ def guarded_candle_client(timeout: float, user_agent: str,
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
             utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None) -> list[dict[str, Any]]:
     check_collect_time(now, lookback=lookback or refill is not None)
+    if (roots.study / "start.json").is_file():
+        state = final_collection_state(roots, load_start(roots)[1])
+        if state == FINAL_FROZEN or (state == FINAL_REFILL_OPEN and refill is None):
+            raise RecorderError("the final check has started: nothing more is collected for this study "
+                                "(the one exception is a --refill for a pending risk confirmation)")
     plans = collect_plan(now, lookback=lookback, refill=refill)
     short = [f"{p['interval']} needs {pages_needed(p)}" for p in plans if pages_needed(p) > max_pages]
     if short:
@@ -499,6 +504,18 @@ def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
     return out, excluded
 
 
+def check_inputs(roots: Roots, q: dict[str, Any]) -> Inputs:
+    """The inputs of a quality check record, verified (MAJOR 6): the same pulls by name with the same pull.json
+    SHA-256, else the recorder stops (integrity)."""
+    want = {i["dir"]: i["pull_json_sha256"] for i in q["inputs"]}
+    inputs = load_inputs(roots, before=datetime.fromisoformat(q["input_cutoff_utc"]), only=set(want))
+    got = {i["dir"]: i["pull_json_sha256"] for i in inputs.pulls}
+    if got != want:
+        bad = sorted(k for k in want if got.get(k) != want[k])
+        raise RecorderError(f"integrity: pulls of the check record changed since the check: {bad}")
+    return inputs
+
+
 def quality_files(roots: Roots, label: str, kind: str) -> list[Path]:
     return [f for f in _files(roots.study / "quality" / label, f"{kind}_*.json")]
 
@@ -510,13 +527,15 @@ def latest_quality(roots: Roots, label: str, kind: str) -> tuple[Path, dict[str,
 
 def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
                   r_day: datetime | None = None, monday: datetime | None = None,
-                  code_commit: str = "unknown") -> tuple[Path, dict[str, Any]]:
+                  code_commit: str = "unknown", clean: bool = False) -> tuple[Path, dict[str, Any]]:
     """One quality check record (create-new) under <study>/quality/<label>/<kind>_<stamp>.json with its data set
     (every complete pull finished before `now`), the window and Q1 - Q7. A recheck follows a weekly check of the
     same Monday (stop rule 1: re-collect once, check once more); final_recheck follows the final check once."""
     now = _now_utc(now)
     if kind not in QUALITY_KINDS:
         raise RecorderError(f"quality kind must be one of {QUALITY_KINDS}")
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("quality records are made only from committed code (a clean worktree, known commit)")
     if kind == "readiness":
         if r_day is None:
             raise RecorderError("the readiness check needs R")
@@ -545,9 +564,16 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
                                 "collection")
         if quality_files(roots, label, kind):
             raise RecorderError(f"the {kind} check exists (once only; no collection after the final check)")
-        if kind == "final_recheck" and latest_quality(roots, label, "final") is None:
-            raise RecorderError("no final check to recheck")
+        if kind == "final_recheck" and final_collection_state(roots, cal) != FINAL_REFILL_OPEN:
+            raise RecorderError("a final recheck is allowed only once, when the final check doubles as a risk "
+                                "confirmation and is INVALID with missing candles (prereg 데이터 품질)")
     pulls, excluded = pull_data(roots, before=now)
+    if kind == "final":
+        after = cal.j0 + FINAL_AFTER  # type: ignore[union-attr]
+        done = {p.interval for p in pulls if p.verify_ok and _pull_created(p.dir) >= after}
+        if done != {"day", "hour"}:
+            raise RecorderError(f"the final check needs the quality-only collection after {utc_iso(after)} "
+                                f"(complete daily and hourly pulls; found {sorted(done) or 'none'})")
     res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
            "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
@@ -555,6 +581,28 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
 
 
 CONFIRM_ALL = timedelta(hours=1, minutes=2)  # the last hourly bucket of a window is confirmed at end + 120 s
+
+
+FINAL_REFILL_OPEN, FINAL_FROZEN = "refill_open", "frozen"
+
+
+def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
+    """None before the final check; FINAL_REFILL_OPEN when the final check doubles as a pending risk
+    confirmation (risk_check final), is INVALID with only missing candles and has no recheck yet (the one
+    permitted re-collection, prereg 데이터 품질); else FINAL_FROZEN: nothing more is collected for the study."""
+    final = latest_quality(roots, "final", "final")
+    if final is None:
+        return None
+    if quality_files(roots, "final", "final_recheck"):
+        return FINAL_FROZEN
+    q = final[1]
+    if q["status"] != ev.INVALID or not q["refillable"]:
+        return FINAL_FROZEN
+    cps = cell_checkpoints(roots)
+    pending = [c for c in lf.CANDIDATES if f"{c}/{lf.SCENARIO_JUDGED}" in cps
+               and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk") == lf.RISK_STOP_PENDING
+               and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk_check") == "final"]
+    return FINAL_REFILL_OPEN if pending else FINAL_FROZEN
 
 
 def weekly_mondays(cal: lf.Calendar, now: datetime) -> list[datetime]:
@@ -581,7 +629,9 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
     stop is cancelled and the cell continues from the recomputed path through `record_date` (version + 1; the
     path's own watch may set a new RISK_STOP_PENDING after the window; a held NOT_EVALUABLE is fixed);
     INVALID on a recheck -> NOT_EVALUABLE; INVALID on the first check -> wait for the recheck; NOT_EVALUATED ->
-    the next weekly check (or the final check) becomes the confirmation check."""
+    the next weekly check (or the final check) becomes the confirmation check. A settled outcome (confirmed,
+    NOT_EVALUABLE) clears the pending state (risk NONE, no check), so it is never decided again (prereg line
+    345, 368); the exceedance time stays in the state as evidence."""
     monday = _parse(str(cur.risk_check))
     status = q["status"]
     st = lf.state_from_doc(lf.state_to_doc(cur))  # a copy
@@ -592,6 +642,7 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
         extra["confirmation"] = {k: v for k, v in conf.items() if k != "run"}
         if conf["exceeded"]:
             st.progress, st.deferred = lf.STOPPED_RISK, None
+            st.risk, st.risk_check = lf.RISK_NONE, None
             extra["measure_time"] = conf["first_exceed_time"]
             return st, CONFIRMED, extra
         day = cal.day_of_record_date(record_date)
@@ -600,17 +651,26 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
         extra["corrections"] = {r["record_date"]: r for r in recs if _parse(r["signal_day"]) > last}
         new.g1_missing, new.g1_consecutive, new.g1_longest = list(cur.g1_missing), cur.g1_consecutive, cur.g1_longest
         new.version = cur.version + 1
-        if new.risk == lf.RISK_NONE and cur.deferred:
-            new.progress = lf.NOT_EVALUABLE
-            new.not_evaluable = {"reason": cur.deferred, "record_date": utc_iso(record_date)}
-        else:
-            new.deferred = cur.deferred
+        if cur.deferred:
+            # the held NOT_EVALUABLE is fixed by the cancel (prereg line 368), unless the corrected path's own new
+            # exceedance came before the G1 condition: then that condition arose while the new stop was pending
+            # and stays held for it (chronological order, D18)
+            cond = g1_condition_time(cur.g1_missing)
+            new_first = new.risk == lf.RISK_STOP_PENDING and new.risk_exceed_time is not None and (
+                cond is None or new.risk_exceed_time < cond)
+            if new_first:
+                new.deferred = cur.deferred
+            else:
+                new.progress, new.deferred = lf.NOT_EVALUABLE, None
+                new.risk, new.risk_check = lf.RISK_NONE, None
+                new.not_evaluable = {"reason": cur.deferred, "record_date": utc_iso(record_date)}
         extra["measure_time"] = conf["last_measure"]
         return new, CANCELLED_STOP, extra
     if status == ev.INVALID:
         if q["kind"] != "recheck":
             return None  # re-collect what can be collected again, then `lt-fwd-quality --kind recheck`
         st.progress, st.deferred = lf.NOT_EVALUABLE, None
+        st.risk, st.risk_check = lf.RISK_NONE, None
         st.not_evaluable = {"reason": INVALID_TWICE, "record_date": utc_iso(record_date)}
         extra["measure_time"] = utc_iso(record_date + timedelta(hours=1))
         return st, INVALID_TWICE, extra
@@ -620,9 +680,23 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
     return st, DEFERRED_CHECK, extra
 
 
+def g1_condition_time(missing: list[str]) -> datetime | None:
+    """When the G1 NOT_EVALUABLE condition arose: the end of the UTC day of the 3rd consecutive or the 8th
+    missing date (prereg: a missing date is fixed when its day ends)."""
+    run, prev = 0, None
+    for i, d in enumerate(missing):
+        t = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=UTC)
+        run = run + 1 if prev is not None and t - prev == lf.DAY else 1
+        prev = t
+        if run >= 3 or i + 1 >= 8:
+            return t + lf.DAY
+    return None
+
+
 def confirmation_check(roots: Roots, cur: lf.CellState) -> tuple[Path, dict[str, Any]] | None:
-    """The check that decides a pending stop: the recheck of its Monday if there is one, else the weekly check."""
-    if cur.risk != lf.RISK_STOP_PENDING or cur.risk_check in (None, "final"):
+    """The check that decides a pending stop: the recheck of its Monday if there is one, else the weekly check.
+    Only an active candidate with a pending weekly check has one."""
+    if cur.progress != lf.ACTIVE or cur.risk != lf.RISK_STOP_PENDING or cur.risk_check in (None, "final"):
         return None
     label = str(cur.risk_check)[:10]
     return latest_quality(roots, label, "recheck") or latest_quality(roots, label, "weekly")
@@ -1079,16 +1153,13 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         for monday in weekly_mondays(cal, now):  # R4: due weekly checks (create-new, once per Monday)
             if not quality_files(roots, monday.strftime("%Y-%m-%d"), "weekly"):
                 written.append(write_quality(roots, "weekly", now=now, cal=cal, monday=monday,
-                                             code_commit=code_commit)[0])
+                                             code_commit=code_commit, clean=clean)[0])
         for c in lf.CANDIDATES:  # R3: a pending stop whose confirmation check is there
             key = f"{c}/{lf.SCENARIO_JUDGED}"
             qc = confirmation_check(roots, states[key])
             if qc is None:
                 continue
-            q_inputs = None
-            if qc[1]["status"] == ev.PASS:
-                q_inputs = load_inputs(roots, before=datetime.fromisoformat(qc[1]["input_cutoff_utc"]),
-                                       only={i["dir"] for i in qc[1]["inputs"]})
+            q_inputs = check_inputs(roots, qc[1]) if qc[1]["status"] == ev.PASS else None
             out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key])
             if out is None:
                 continue
@@ -1103,7 +1174,7 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         keys = [k for k in keys if k.split("/")[0] not in stopped]
         next_date = min(done[k] for k in keys) + lf.DAY
         last_date = min(today, cal.final + lf.DAY)
-        if next_date > last_date and not runs:
+        if next_date > last_date and not written:
             raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
         inputs = load_inputs(roots, before=now)
         if lost := committed_inputs_problems(committed, inputs):
@@ -1185,7 +1256,7 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
     status = lf.status_record(new)
     status["change"] = {"from": {"progress": before.progress, "risk": before.risk}, "reason": outcome,
                         "measure_time": extra.get("measure_time")}
-    stamp = _stamp(now)
+    stamp = f"{_stamp(now)}_confirm-{key.split('/')[0]}"  # both candidates can be confirmed in one run
     date_dir = roots.study / "records" / record_date.strftime("%Y-%m-%d")
     run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"], "mode": roots.mode,
                "kind": "risk_confirmation", "record_date": utc_iso(record_date),
@@ -1284,18 +1355,25 @@ def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any],
     if not qf.is_file() or sha256_file(qf) != run["check_file"]["sha256"]:
         raise RecorderError(f"integrity: check record {run['check_file']['file']} is missing or changed")
     q = _read_json(qf)
-    inputs = None
-    if q["status"] == ev.PASS:
-        inputs = load_inputs(roots, before=datetime.fromisoformat(q["input_cutoff_utc"]),
-                             only={i["dir"] for i in q["inputs"]})
+    if q["inputs"] != run["inputs"] or q["input_cutoff_utc"] != run["input_cutoff_utc"]:
+        diffs.append("inputs")
+    inputs = check_inputs(roots, q) if q["status"] == ev.PASS else None
     out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]))
     if out is None:
         return diffs + ["outcome"]
     new, outcome, extra = out
     if outcome != run["outcome"]:
         diffs.append("outcome")
-    if json.loads(_json_bytes(extra.get("corrections", {}))) != run["corrections"]:
-        diffs.append("corrections")
+    for name in ("corrections", "confirmation"):
+        if json.loads(_json_bytes(extra.get(name, {} if name == "corrections" else None))) != run[name]:
+            diffs.append(name)
+    status = lf.status_record(new)
+    status["change"] = {"from": {"progress": cur.progress, "risk": cur.risk}, "reason": outcome,
+                        "measure_time": extra.get("measure_time")}
+    if json.loads(_json_bytes(status)) != run["cells"][key]["status"]:
+        diffs.append("status")
+    if new.version != run["version"]:
+        diffs.append("version")
     if lf.state_to_doc(new) != end["cells"][key]:
         diffs.append("end state")
     return diffs
@@ -1350,9 +1428,57 @@ def _report_guard(roots: Roots, code_commit: str, clean: bool) -> None:
         raise RecorderError("reports are made only from committed code (a clean worktree, known commit)")
 
 
+def _candidate_states(roots: Roots) -> dict[str, tuple[str, lf.CellState] | None]:
+    cps = cell_checkpoints(roots)
+    out: dict[str, tuple[str, lf.CellState] | None] = {}
+    for c in lf.CANDIDATES:
+        key = f"{c}/{lf.SCENARIO_JUDGED}"
+        out[c] = (cps[key][1], lf.state_from_doc(cps[key][2])) if key in cps else None
+    return out
+
+
+def _require_records_through(roots: Roots, through: datetime, what: str) -> dict[str, tuple[str, lf.CellState]]:
+    """Every candidate still recorded (ACTIVE) has committed records through `through`: missed dates are
+    recovered by lt-fwd-record first, so their G1 missing dates are counted (MAJOR 5)."""
+    states = _candidate_states(roots)
+    out = {}
+    for c, v in states.items():
+        if v is None:
+            raise RecorderError(f"{what}: candidate {c} has no committed record")
+        rdate, st = v
+        if st.progress == lf.ACTIVE and _parse(rdate) < through:
+            raise RecorderError(f"{what}: candidate {c} is recorded through {rdate[:10]}, not "
+                                f"{through.strftime('%Y-%m-%d')}; run lt-fwd-record first (missed dates are "
+                                "recovered and counted)")
+        out[c] = v
+    return out
+
+
+def snapshots_through(roots: Roots, cal: lf.Calendar, through: datetime) -> dict[str, dict[str, Any]]:
+    out, t = {}, cal.j0
+    while t <= through:
+        out[t.strftime("%Y-%m-%d")] = snapshot_record(roots, t)
+        t += lf.DAY
+    return out
+
+
+def _latest_replay(roots: Roots, code_commit: str) -> dict[str, Any]:
+    runs = sorted(_committed_runs(roots), key=lambda r: (r[1]["run_utc"], r[3].name))
+    if not runs:
+        return {"status": NOT_EVALUATED_REPLAY}
+    run_rel = runs[-1][0]["run_file"]
+    diffs = replay_run(roots, _abs(run_rel, roots), code_commit=code_commit)
+    return {"run_file": run_rel, "differences": diffs, "status": "MATCH" if not diffs else "MISMATCH"}
+
+
+NOT_EVALUATED_REPLAY = "NO_COMMITTED_RUN"
+
+
 def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool
                          ) -> tuple[Path, dict[str, Any]]:
-    """Interim report t (E12), once per t, after M_t is measured and collected (J0 + t 01:05 UTC). Report only:
+    """Interim report t (E12), once per t, after that day's record run (prereg: 그날 기록 실행 뒤): the candidates'
+    committed records reach record date J0 + t (M_t). t = 90 adds the operational review (G1 per candidate,
+    G2, a provisional G3 from the recomputed judged cells, G4 replay of the latest committed run). Report only:
     it declares no pass and changes no value or rule."""
     now = _now_utc(now)
     _report_guard(roots, code_commit, clean)
@@ -1362,83 +1488,143 @@ def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: st
         raise RecorderError(f"interim report {t} runs after {utc_iso(after)}")
     if _files(roots.study / "reports", f"interim_{t:03d}_*.json"):
         raise RecorderError(f"interim report {t} exists (once per point)")
+    states = _require_records_through(roots, cal.j0 + t * lf.DAY, f"interim report {t}")
     inputs = load_inputs(roots, before=now)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "interim", "start_label": start["label"],
            "input_cutoff_utc": now.isoformat(), "inputs": inputs.pulls, "code_commit": code_commit,
            "decisions": [d for d in ev.EVAL_DECISIONS if d.startswith(("E7 ", "E8 ", "E12 "))]
            } | ev.interim(inputs.daily, inputs.hourly, cal, t)
+    if t == ev.INTERIM_DAYS[0]:
+        snaps = snapshots_through(roots, cal, cal.j0 + t * lf.DAY)
+        until = cal.j0 + (t - 1) * lf.DAY
+        doc["operational_review"] = {
+            "g1": {c: {"missing_dates": list(st.g1_missing), "longest_consecutive": st.g1_longest,
+                       "progress": st.progress, "risk": st.risk} for c, (_, st) in states.items()},
+            "g2": ev.g2(snaps, cal, cal.j0 + t * lf.DAY),
+            "g3_provisional": {c: ev.g3_pairs(ev.regular_e0_fills(ev.run_cell(
+                c, lf.SCENARIO_JUDGED, inputs.daily, inputs.hourly, cal, until=until)), snaps)
+                for c in lf.CANDIDATES},
+            "g4": _latest_replay(roots, code_commit)}
     return _create(roots.study / "reports" / f"interim_{t:03d}_{_stamp(now)}.json", _json_bytes(doc)), doc
 
 
 def final_quality(roots: Roots) -> tuple[Path, dict[str, Any]] | None:
-    """The final data set: the final recheck if there is one, else the final check (stop rule 1)."""
+    """The final data set: the final recheck if there is one (it exists only under the stop rule 1
+    exception and is then the final result for every candidate), else the final check."""
     return latest_quality(roots, "final", "final_recheck") or latest_quality(roots, "final", "final")
 
 
-def daily_facts(roots: Roots, c: str) -> ev.DailyLedgerFacts:
-    """The grade's inputs from the daily ledger: the candidate's E0 end state (G1, progress, risk)."""
-    cps = cell_checkpoints(roots)
-    key = f"{c}/{lf.SCENARIO_JUDGED}"
-    if key not in cps:
-        return ev.DailyLedgerFacts(progress=lf.NOT_EVALUABLE)
-    st = lf.state_from_doc(cps[key][2])
-    return ev.DailyLedgerFacts(g1_missing_total=len(st.g1_missing), g1_longest=st.g1_longest, progress=st.progress,
-                               risk=st.risk, deferred_not_evaluable=st.deferred,
-                               risk_confirmation_unresolved=st.risk == lf.RISK_STOP_PENDING)
+DECLARATION_KEYS = ("peeked_before_j0", "user_stopped_after_quality_alert", "ambiguities")
 
 
-def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool
-                       ) -> tuple[Path, dict[str, Any]]:
-    """The final judgment (once): the final ledger on the final check's data set, metrics of every cell, B5,
-    f*, G2, G3, P1 - P4, NOT_EVALUABLE conditions and grades. A refillable INVALID final check without its
-    recheck is refused (re-collect once first). A pending risk stop whose confirmation is the final check is
-    decided here: PASS -> confirm or cancel by the recomputation (E11), else NOT_EVALUABLE."""
+def daily_ledger_records(roots: Roots, key: str) -> dict[str, dict[str, Any]]:
+    """The daily ledger of one cell by record date: committed run records, later runs and the correction
+    records of risk confirmations replacing earlier ones (the latest version of each date)."""
+    out: dict[str, dict[str, Any]] = {}
+    for _, run, _, _ in sorted(_committed_runs(roots), key=lambda r: (r[1]["run_utc"], r[3].name)):
+        if run.get("kind") == "risk_confirmation":
+            if key in run["cells"]:
+                out.update(run.get("corrections", {}))
+            continue
+        if key in run["cells"]:
+            out[run["record_date"]] = run["cells"][key]
+    return out
+
+
+def ledger_differences(daily: dict[str, dict[str, Any]], final: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Dates whose decision, E0 fill or measured equity differ between the daily and the final ledger (report:
+    late or re-collected bars, the first-decision check D12)."""
+    def view(r: dict[str, Any]) -> dict[str, Any]:
+        d, f, m = r.get("decision", {}), r.get("e0_fill", r.get("fill", {})), r.get("measure", {})
+        fill = f.get("fill") or {}
+        return {"decision": [d.get("result"), d.get("new"), d.get("target")],
+                "e0_fill": [f.get("status"), fill.get("fill_bar_start"), fill.get("exec_price")],
+                "equity": m.get("equity")}
+    out = []
+    for r in final:
+        dr = daily.get(r["record_date"])
+        if dr is None:
+            out.append({"record_date": r["record_date"], "fields": ["no daily record"]})
+            continue
+        a, b = view(dr), view(json.loads(_json_bytes(r)))
+        diff = [k for k in a if a[k] != b[k]]
+        if diff:
+            out.append({"record_date": r["record_date"], "fields": diff, "daily": {k: a[k] for k in diff},
+                        "final": {k: b[k] for k in diff}})
+    return out
+
+
+def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
+                       declaration: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    """The final judgment (once): the final ledger on the final check's data set (verified pull hashes), metrics
+    of every cell, B5, f*, G2, G3, P1 - P4, NOT_EVALUABLE conditions and grades. Refused until the candidates'
+    records reach J0 + 364 (missed dates recovered), while a weekly risk confirmation is unresolved, and while
+    the one permitted final re-collection is open. A pending stop whose confirmation is the final check is
+    decided here (E11). `declaration` is the user's statement (DECLARATION_KEYS): judgment data before J0, a
+    stop after a quality alert, and the interpretation list of 알려진 한계 2 (a non-empty list is refused: the
+    interpretation grades are computed by the user's procedure, D18)."""
     now = _now_utc(now)
     _report_guard(roots, code_commit, clean)
+    if set(declaration) != set(DECLARATION_KEYS) or not all(
+            isinstance(declaration[k], bool) for k in DECLARATION_KEYS[:2]):
+        raise RecorderError(f"the final report needs the declaration {DECLARATION_KEYS}")
+    if declaration["ambiguities"]:
+        raise RecorderError("an interpretation list exists (알려진 한계 2): the per-interpretation grades are not "
+                            "automated; report to the user (D18)")
     start, cal = load_start(roots)
     if _files(roots.study / "reports", "final_*.json"):
         raise RecorderError("the final report exists (the judgment is made once)")
     fq = final_quality(roots)
     if fq is None:
         raise RecorderError("no final quality check (lt-fwd-quality --kind final)")
+    if final_collection_state(roots, cal) == FINAL_REFILL_OPEN:
+        raise RecorderError("the final check is INVALID with missing candles and doubles as a risk confirmation: "
+                            "re-collect once (--refill), then lt-fwd-quality --kind final_recheck")
+    states = _require_records_through(roots, cal.j0 + 364 * lf.DAY, "final report")
+    for c, (_, st) in states.items():
+        if st.risk == lf.RISK_STOP_PENDING and st.risk_check != "final":
+            raise RecorderError(f"candidate {c}: the weekly risk confirmation {st.risk_check} is unresolved; "
+                                "run lt-fwd-record (and the recheck) first")
     qpath, q = fq
-    if q["kind"] == "final" and q["status"] == ev.INVALID and q["refillable"]:
-        raise RecorderError("the final check is INVALID with missing candles: re-collect once, then "
-                            "lt-fwd-quality --kind final_recheck")
-    inputs = load_inputs(roots, before=datetime.fromisoformat(q["input_cutoff_utc"]),
-                         only={i["dir"] for i in q["inputs"]})
+    inputs = check_inputs(roots, q)
     cells = ev.final_ledger(inputs.daily, inputs.hourly, cal)
-    snaps = {}
-    t = cal.j0
-    while t <= cal.j0 + 364 * lf.DAY:
-        snaps[t.strftime("%Y-%m-%d")] = snapshot_record(roots, t)
-        t += lf.DAY
+    snaps = snapshots_through(roots, cal, cal.j0 + 364 * lf.DAY)
     g2 = ev.g2(snaps, cal, cal.j0 + 364 * lf.DAY)
-    grades, g3s, risk = {}, {}, {}
-    for c in lf.CANDIDATES:
-        facts = daily_facts(roots, c)
-        if facts.risk == lf.RISK_STOP_PENDING:
+    grades, g3s, risk, diffs, intraday = {}, {}, {}, {}, {}
+    for c, (_, st) in states.items():
+        progress, unresolved = st.progress, False
+        if st.risk == lf.RISK_STOP_PENDING:  # risk_check == "final"
             if q["status"] == ev.PASS:
                 conf = ev.confirm_risk(c, inputs.daily, inputs.hourly, cal, cal.j0 + lf.PERIOD_DAYS * lf.DAY)
                 risk[c] = {k: v for k, v in conf.items() if k != "run"}
-                facts = ev.DailyLedgerFacts(**{**facts.__dict__, "risk_confirmation_unresolved": False,
-                                               "progress": lf.STOPPED_RISK if conf["exceeded"] else (
-                                                   lf.NOT_EVALUABLE if facts.deferred_not_evaluable else
-                                                   facts.progress)})
+                if conf["exceeded"]:
+                    progress = lf.STOPPED_RISK
+                elif st.deferred:
+                    progress = lf.NOT_EVALUABLE  # cancelled: the held NOT_EVALUABLE is fixed
             else:
+                unresolved = True
                 risk[c] = {"check": q["status"], "outcome": "NOT_EVALUABLE (final check as confirmation)"}
-        g3s[c] = ev.g3_pairs(ev.regular_e0_fills(cells[ev.cell_key(c, lf.SCENARIO_JUDGED)]), snaps)
+        facts = ev.DailyLedgerFacts(g1_missing_total=len(st.g1_missing), g1_longest=st.g1_longest,
+                                    progress=progress, risk=st.risk, deferred_not_evaluable=st.deferred,
+                                    risk_confirmation_unresolved=unresolved,
+                                    user_stopped=declaration["user_stopped_after_quality_alert"],
+                                    peeked=declaration["peeked_before_j0"])
+        judged = cells[ev.cell_key(c, lf.SCENARIO_JUDGED)]
+        g3s[c] = ev.g3_pairs(ev.regular_e0_fills(judged), snaps)
         grades[c] = ev.grade_candidate(c, cells, cal, quality_status=q["status"], g3=g3s[c],
                                        f=ev.fstar(c, inputs.daily, inputs.hourly, cal), facts=facts)
+        diffs[c] = ledger_differences(daily_ledger_records(roots, f"{c}/{lf.SCENARIO_JUDGED}"), judged.records)
+        intraday[c] = ev.intraday_drawdown(judged, inputs.hourly)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "final", "start_label": start["label"],
            "code_commit": code_commit, "quality_file": {"file": _rel(qpath, roots), "sha256": sha256_file(qpath)},
            "quality_status": q["status"], "input_cutoff_utc": q["input_cutoff_utc"], "inputs": inputs.pulls,
-           "g2": g2, "g3": g3s, "risk_confirmation_at_final": risk, "grades": grades,
-           "promotion_order": ev.promotion_order(grades),
-           "known_limits": {"ambiguities": [], "note": "no interpretation list was recorded before this report; a "
-                            "list (prereg 알려진 한계 2) is handled by the user's decision (D18), not here"},
+           "declaration": declaration, "g2": g2, "g3": g3s, "risk_confirmation_at_final": risk, "grades": grades,
+           "promotion_order": ev.promotion_order(grades), "daily_vs_final_ledger": diffs,
+           "intraday_drawdown_reference": intraday,
+           "known_limits": {"ambiguities": [], "note": "the declaration lists no interpretation (알려진 한계 2)"},
            "cells": {k: ev.metrics(v) for k, v in cells.items()}, "decisions": list(ev.EVAL_DECISIONS)}
     return _create(roots.study / "reports" / f"final_{_stamp(now)}.json", _json_bytes(doc)), doc
+
 
 # --- status and alerts (R6) ------------------------------------------------------------------------------------
 

@@ -207,30 +207,29 @@ def test_confirmed_stop_writes_a_confirmation_run_and_stops_the_candidate(tmp_pa
     qpath.write_bytes(rec._json_bytes(q))
 
     def fake_check(roots_, cur):
-        return (qpath, q) if cur.strategy == "A" and cur.progress == lf.ACTIVE else None
+        return (qpath, q) if cur.progress == lf.ACTIVE else None  # both candidates in one run
 
     def fake_apply(c, cur, q_, inputs, cal, record_date):
         st = lf.state_from_doc(lf.state_to_doc(cur))
-        st.progress = lf.STOPPED_RISK
+        st.progress, st.risk, st.risk_check = lf.STOPPED_RISK, lf.RISK_NONE, None
         return st, rec.CONFIRMED, {"measure_time": "2026-06-11T01:00:00Z", "confirmation": {"exceeded": True}}
     monkeypatch.setattr(rec, "confirmation_check", fake_check)
     monkeypatch.setattr(rec, "apply_confirmation", fake_apply)
-    real_load = rec.load_inputs
-
-    def fake_load(roots_, *, before, only=None):  # the check's own inputs are not used by fake_apply
-        return rec.Inputs(None, None, [], [], []) if only is not None else real_load(roots_, before=before)
-    monkeypatch.setattr(rec, "load_inputs", fake_load)
+    monkeypatch.setattr(rec, "check_inputs", lambda roots_, q_: rec.Inputs(None, None, [], [], []))
     t = CAL.j0 + DAY + timedelta(hours=1, minutes=10)
     written = rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
     runs = [json.loads(p.read_text(encoding="utf-8")) for p in written if p.name.startswith("run_")]
-    assert runs[0]["kind"] == "risk_confirmation" and runs[0]["outcome"] == rec.CONFIRMED
+    assert [r["kind"] for r in runs[:2]] == ["risk_confirmation"] * 2  # A and B: distinct files
+    assert len({p.name for p in written}) == len(written)
+    assert runs[0]["outcome"] == rec.CONFIRMED
     assert runs[0]["check_file"]["sha256"] == sha256_file(qpath)
     assert runs[0]["cells"]["A/E0"]["status"]["change"]["reason"] == rec.CONFIRMED
-    assert not any(k.startswith("A/") for k in runs[1]["cells"])  # stop rule 1: A's records stop
+    assert not any(k.startswith(("A/", "B/")) for k in runs[2]["cells"])  # stop rule 1: their records stop
     cps = rec.cell_checkpoints(ro)
     assert cps["A/E0"][2]["progress"] == lf.STOPPED_RISK  # the confirmation end state is A's checkpoint
     run_file = [p for p in written if p.name.startswith("run_")][0]
     assert rec.replay_run(ro, run_file, code_commit="0" * 40) == []
+    assert rec.confirmation_check(ro, lf.state_from_doc(cps["A/E0"][2])) is None  # settled: never decided again
 
 
 def test_cli_status_quality_and_report_commands(study, tmp_path, capsys):
@@ -248,10 +247,16 @@ def test_cli_status_quality_and_report_commands(study, tmp_path, capsys):
                  str(tmp_path / "p"), "--interim", "90"]) == 1  # no trial start record: refused
 
 
-def test_interim_report_waits_for_mt_and_is_written_once(study, tmp_path):
+def test_interim_report_waits_for_mt_and_is_written_once(study, tmp_path, monkeypatch):
     ro, _, _ = study
+    with pytest.raises(rec.RecorderError, match="recorded through"):  # J0 + 5 only: that day's run is missing
+        rec.write_interim_report(ro, 90, now=CAL.j0 + 90 * DAY + timedelta(hours=2), code_commit="0" * 40,
+                                 clean=False)
     other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    fake = lf.CellState.initial("A", "E0")
+    monkeypatch.setattr(rec, "_require_records_through", lambda *a: {c: ("x", fake) for c in lf.CANDIDATES})
+    monkeypatch.setattr(rec, "_latest_replay", lambda *a: {"status": "MATCH"})
     with pytest.raises(rec.RecorderError, match="runs after"):
         rec.write_interim_report(other, 90, now=CAL.j0 + 90 * DAY + timedelta(hours=1), code_commit="0" * 40,
                                  clean=False)
@@ -259,6 +264,8 @@ def test_interim_report_waits_for_mt_and_is_written_once(study, tmp_path):
     path, doc = rec.write_interim_report(other, 90, now=now, code_commit="0" * 40, clean=False)
     assert doc["t"] == 90 and set(doc["cells"]) >= {"A", "B", "B5-A", "B5-B"} and path.is_file()
     assert doc["label"].startswith("INTERIM_REPORT_ONLY")
+    ops = doc["operational_review"]  # t = 90: G1 - G4
+    assert set(ops) == {"g1", "g2", "g3_provisional", "g4"} and ops["g2"]["days"] == 91
     with pytest.raises(rec.RecorderError, match="exists"):
         rec.write_interim_report(other, 90, now=now + DAY, code_commit="0" * 40, clean=False)
     trial = rec.Roots(ro.raw, tmp_path / "t", "trial")
@@ -271,12 +278,83 @@ def test_final_report_needs_the_final_check_and_a_recheck_after_missing_candles(
     other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     now = CAL.j0 + 366 * DAY
+    kw = {"now": now, "code_commit": "0" * 40, "clean": False}
+    with pytest.raises(rec.RecorderError, match="declaration"):
+        rec.write_final_report(other, declaration={"peeked_before_j0": False}, **kw)
+    with pytest.raises(rec.RecorderError, match="interpretation list"):
+        rec.write_final_report(other, declaration=DECL | {"ambiguities": [{"section": "x"}]}, **kw)
     with pytest.raises(rec.RecorderError, match="no final quality check"):
-        rec.write_final_report(other, now=now, code_commit="0" * 40, clean=False)
+        rec.write_final_report(other, declaration=DECL, **kw)
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
     q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
                                    "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
-    with pytest.raises(rec.RecorderError, match="re-collect once"):
-        rec.write_final_report(other, now=now, code_commit="0" * 40, clean=False)
+    # no candidate's risk confirmation is the final check: the final data are frozen, no re-collection
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_FROZEN
+    with pytest.raises(rec.RecorderError, match="allowed only once"):
+        rec.write_quality(other, "final_recheck", now=now, cal=CAL)
+    with pytest.raises(rec.RecorderError, match="no committed record"):
+        rec.write_final_report(other, declaration=DECL, **kw)
     assert rec.final_quality(other)[0] == q
+    t = datetime(2027, 6, 12, 1, 10, tzinfo=UTC)
+    with pytest.raises(rec.RecorderError, match="final check has started"):
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+
+
+DECL = {"peeked_before_j0": False, "user_stopped_after_quality_alert": False, "ambiguities": []}
+
+
+def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_path, monkeypatch):
+    ro, _, _ = study
+    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    pending = lf.state_to_doc(lf.CellState.initial("A", "E0")) | {"risk": lf.RISK_STOP_PENDING,
+                                                                    "risk_check": "final"}
+    monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_OPEN
+    t = datetime(2027, 6, 12, 1, 10, tzinfo=UTC)
+    with pytest.raises(rec.RecorderError, match="final check has started"):  # only a --refill
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+    with pytest.raises(rec.RecorderError, match="re-collect once"):
+        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+    rec.write_quality(other, "final_recheck", now=t, cal=CAL)
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_FROZEN  # once only
+
+
+def test_final_check_needs_the_quality_only_collection(study):
+    ro, _, _ = study
+    with pytest.raises(rec.RecorderError, match="quality-only collection"):
+        rec.write_quality(ro, "final", now=CAL.j0 + 366 * DAY, cal=CAL)
+
+
+def test_quality_records_need_committed_code_outside_fixture(tmp_path):
+    study_roots = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study")
+    with pytest.raises(rec.RecorderError, match="committed code"):
+        rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, code_commit="0" * 40,
+                          clean=False)
+    with pytest.raises(rec.RecorderError, match="committed code"):
+        rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, clean=True)
+
+
+def test_check_inputs_refuses_a_changed_pull(study, tmp_path):
+    ro, _, _ = study
+    q = json.loads(rec.quality_files(ro, MONDAY.strftime("%Y-%m-%d"), "weekly")[0].read_text(encoding="utf-8"))
+    assert {i["dir"] for i in rec.check_inputs(ro, q).pulls} == {i["dir"] for i in q["inputs"]}
+    forged = q | {"inputs": [dict(q["inputs"][0], pull_json_sha256="0" * 64)] + q["inputs"][1:]}
+    with pytest.raises(rec.RecorderError, match="integrity"):
+        rec.check_inputs(ro, forged)
+
+
+def test_daily_and_final_ledgers_differ_only_by_the_first_decision_check(study):
+    ro, _, _ = study
+    daily = rec.daily_ledger_records(ro, "A/E0")
+    assert sorted(daily)[0] == lf.utc_iso(CAL.j0) and len(daily) == (MONDAY + DAY - CAL.j0).days + 1
+    inputs = rec.load_inputs(ro, before=MONDAY + DAY + timedelta(hours=1, minutes=9))
+    _, _, final = lf.run_path("A", "E0", inputs.daily, inputs.hourly, CAL, until=MONDAY)
+    diffs = rec.ledger_differences(daily, final)
+    # D12: the daily D_0 decision was INPUT_MISSING (the synthetic lines fail Q7); the final ledger decides
+    assert diffs and diffs[0]["record_date"] == lf.utc_iso(CAL.j0) and "decision" in diffs[0]["fields"]

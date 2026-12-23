@@ -70,9 +70,11 @@ EVAL_DECISIONS = (
     "failed or unfinished pull is listed as excluded with its reason and is not data (as recorder D7)",
     "E2 Q2 / Q3 expected buckets: starts in the window whose end + 120 s is not after the check time; a bucket "
     "exists when any pull has it, also when two pulls disagree (that is Q6)",
-    "E3 Q4 gaps are runs of missing expected buckets measured over every pull, inside and outside the window; a "
-    "run counts when it overlaps the window; a run before the earliest collected bucket starts at the window "
-    "start, a run reaching the last confirmed bucket ends there, and both are listed as truncated",
+    "E3 Q4 gaps are runs of missing buckets measured over every pull, inside and outside the window, from the "
+    "earliest collected bucket (or the window start) to the later of the window's last expected bucket and the "
+    "latest collected bucket confirmed by the check time; a run counts when it overlaps the window; a run before "
+    "the earliest collected bucket and a run reaching that upper end (nothing collected after it) are cut there "
+    "and listed as truncated",
     "E4 Q6 counts buckets with different values in two pulls and invalid bars (low <= open, close <= high and "
     "low > 0 fail); Q7 compares days whose daily bar and 24 hourly bars all exist without a conflict",
     "E5 a check is INVALID when any of Q1, Q2, Q3, Q4, Q6, Q7 fails, NOT_EVALUATED when none fails and Q7 has no "
@@ -85,8 +87,9 @@ EVAL_DECISIONS = (
     "runs as for B2; a missing measurement (D10) leaves w-bar undefined and B5 unavailable",
     "E8 metrics follow VT-M60 describe(): unfilled attempts = SEARCH_ENDED records, cancelled orders = "
     "decisions with CANCELLED (the exit cancel included), fallback measurements = FALLBACK records",
-    "E9 f* re-runs only the fee of the judged cell (kappa, iota, scenario and the decision rules fixed); a "
-    "re-run that does not end LIQUIDATED passes its terminal record (VT-M60 narrow liquidation rule)",
+    "E9 f* re-runs only the fee of the judged cell (kappa, iota, scenario and the decision rules fixed); the net "
+    "of a re-run is the chronological float sum of its daily log returns (the metric order of 순수익); a re-run "
+    "that does not end LIQUIDATED passes its terminal record (VT-M60 narrow liquidation rule)",
     "E10 G3 pairs the final ledger's judged-cell trades of kind primary (not virtual, substituted or carried) "
     "with the G2 snapshot of the fill's UTC date; s uses the reference (bar close) price and mid = (bid + ask) / 2",
     "E11 the risk-stop confirmation recomputes the candidate's E0 cell from D_0 through the last signal day "
@@ -141,7 +144,7 @@ def _ratio(missing: int, expected: int, threshold: Fraction) -> dict[str, Any]:
 
 def _gaps(present: set[datetime], lo: datetime, hi: datetime, step: timedelta, last: datetime | None
           ) -> list[dict[str, Any]]:
-    """Missing runs over [min(lo, earliest), last] that overlap [lo, hi) (E3)."""
+    """Missing runs over [min(lo, earliest), last] that overlap [lo, hi) (E3); `last` is the upper end."""
     if last is None:
         return []
     earliest = min(present) if present else None
@@ -167,7 +170,7 @@ def _gaps(present: set[datetime], lo: datetime, hi: datetime, step: timedelta, l
         if earliest is None or first < earliest:
             cut = "before_first_collected"
         elif r[-1] == last:
-            cut = "at_last_confirmed"
+            cut = "at_collected_end"
         else:
             cut = None
         res.append({"first_missing": utc_iso(first), "missing": len(r), "truncated": cut})
@@ -206,7 +209,9 @@ def quality(pulls: Sequence[PullData], lo: datetime, hi: datetime, *, now: datet
     q3 = _ratio(sum(1 for t in expected["hour"] if t not in present["hour"]), len(expected["hour"]), Q3_MAX)
     events, truncated = [], []
     for iv, min_run in (("day", Q4_DAY_RUN), ("hour", Q4_HOUR_RUN)):
-        last = expected[iv][-1] if expected[iv] else None
+        confirmed = [t for t in present[iv] if t + steps[iv] + CONFIRM_DELAY <= now]
+        ends = ([expected[iv][-1]] if expected[iv] else []) + ([max(confirmed)] if confirmed else [])
+        last = max(ends) if expected[iv] else None
         for g in _gaps(present[iv], lo, hi, steps[iv], last):
             g = {"interval": iv} | g
             if g["truncated"]:
@@ -333,6 +338,7 @@ def metrics(run: CellRun) -> dict[str, Any]:
         "n_returns": n, "first_measure": utc_iso(led.daily[0].ref_time), "last_measure": utc_iso(led.daily[-1].ref_time),
         "annualized_net_log_return": ann, "total_simple_return": math.expm1(sum(r)), "daily_mdd": mdd,
         "calmar": ann / mdd if mdd else None, "calmar_reason": None if mdd else "MDD 0",
+        "monthly_log_returns": _monthly(led.daily, r),
         "mean_weight": sum(weights) / len(weights), "max_weight": max(weights),
         "trades": sum(1 for t in led.trades if not t.virtual), "legs_including_virtual_exit": len(led.trades),
         "unfilled_attempts": ended, "cancelled_orders": cancelled,
@@ -341,6 +347,39 @@ def metrics(run: CellRun) -> dict[str, Any]:
         "terminal": run.state.terminal, "final_equity_krw": str(led.daily[-1].equity),
         **({"b5_weight": str(run.weight)} if run.weight is not None else {}),
     }
+
+
+def _monthly(rows: Sequence[Any], r: Sequence[float]) -> dict[str, float]:
+    """Report only: the daily log returns summed by the UTC month of their measurement."""
+    out: dict[str, float] = {}
+    for d, x in zip(rows, r):
+        k = d.ref_time.strftime("%Y-%m")
+        out[k] = out.get(k, 0.0) + x
+    return out
+
+
+def intraday_drawdown(run: CellRun, hourly: BarSeries) -> dict[str, Any]:
+    """Report only ("지표": 장중 낙폭): the largest fall from the running peak of measured equity to the value of
+    the held quantity at the lowest hourly low between two measurements (cash plus quantity x low)."""
+    levels = equity_levels(run)
+    peak, worst, at = levels[0], 0.0, None
+    prev_t = None
+    for d, level in zip(run.ledger.daily, levels[1:]):
+        if prev_t is not None and d.quantity > 0:
+            t = prev_t
+            lows = []
+            while t < d.ref_time:
+                b = hourly.at_start(t)
+                if b is not None:
+                    lows.append(b.low)
+                t += HOUR
+            if lows:
+                low = float(d.cash + d.quantity * min(lows))
+                if peak > 0 and 1 - low / peak > worst:
+                    worst, at = 1 - low / peak, utc_iso(d.ref_time)
+        peak = max(peak, level)
+        prev_t = d.ref_time
+    return {"intraday_mdd": worst, "measure_time": at, "basis": "hourly low of held days, reference only"}
 
 
 def mdd_path(run: CellRun) -> list[tuple[datetime, float]]:
@@ -389,7 +428,8 @@ def fstar(strategy: str, daily: BarSeries, hourly: BarSeries, cal: lf.Calendar) 
         run = run_cell(strategy, lf.SCENARIO_JUDGED, daily, hourly, cal, costs=costs_with_fee(base, fee_bps))
         levels = equity_levels(run)
         term = run.state.terminal or {}
-        return FeeEval(math.log(levels[-1] / levels[0]), None if term.get("status") == lf.LIQUIDATED else dict(term))
+        net = sum(math.log(b / a) for a, b in zip(levels, levels[1:]))  # E9: the metric order
+        return FeeEval(net, None if term.get("status") == lf.LIQUIDATED else dict(term))
     out = break_even_fee_curve(net_at)
     out.update(kappa_bps=str(base.slippage_bps), impact_bps=str(base.impact_bps))
     return out

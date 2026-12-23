@@ -74,6 +74,19 @@ def test_q4_measures_gaps_outside_the_window_and_reports_truncation():
     assert q["Q4"]["truncated_gaps"][0]["missing"] == 3
 
 
+def test_q4_measures_a_gap_past_the_window_end_into_collected_data():
+    # review 1 MAJOR-08: 6 missing hours before the window end and 1 after it, with later hours collected
+    skip = tuple(HI - 6 * HOUR + k * HOUR for k in range(7))
+    q = ev.quality(_pulls(*_ohlc_bars(200, skip_hours=skip)), LO, HI, now=NOW)
+    hour = [e for e in q["Q4"]["events"] if e["interval"] == "hour"]
+    assert hour == [{"interval": "hour", "first_missing": lf.utc_iso(HI - 6 * HOUR), "missing": 7, "truncated": None}]
+    # nothing collected after the window: the run is cut at the window's last bucket and reported
+    days, hours = _ohlc_bars(200, skip_hours=skip)
+    q = ev.quality(_pulls([b for b in days if b.start_utc < HI], [h for h in hours if h.start_utc < HI]), LO, HI,
+                   now=NOW)
+    assert q["Q4"]["events"] == [] and q["Q4"]["truncated_gaps"][0]["truncated"] == "at_collected_end"
+
+
 def test_q6_conflict_and_invalid_bar_are_not_refillable():
     days, hours = _ohlc_bars(200)
     other = replace(days[20], close=days[20].close + 1)
@@ -154,6 +167,14 @@ def test_b5_is_cash_when_its_candidate_never_held():
     assert ev.mean_weight(a) == 0
     b5 = ev.run_b5(a, d, h, CAL)
     assert b5 is not None and b5.ledger.trades == [] and ev.metrics(b5)["annualized_net_log_return"] == 0
+
+
+def test_report_only_metrics_monthly_and_intraday():
+    run = ev.run_cell("B2", "E0", D, H, CAL)
+    m = ev.metrics(run)
+    assert sum(m["monthly_log_returns"].values()) == pytest.approx(m["annualized_net_log_return"])
+    intraday = ev.intraday_drawdown(run, H)
+    assert intraday["intraday_mdd"] >= 0 and intraday["basis"].endswith("reference only")
 
 
 def test_capital_cell_scales_the_ledger():
@@ -323,6 +344,8 @@ def test_confirmation_pass_confirms_the_stop():
     cur = _pending_state(CAL.j0 + 70 * DAY)
     st, outcome, extra = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
     assert outcome == rec.CONFIRMED and st.progress == lf.STOPPED_RISK
+    assert (st.risk, st.risk_check) == (lf.RISK_NONE, None)  # settled: no further confirmation
+    assert st.risk_exceed_time == cur.risk_exceed_time  # the evidence stays
     assert extra["measure_time"] == "2022-11-25T01:00:00Z"
     assert cur.progress == lf.ACTIVE  # the input state is not changed
 
@@ -350,11 +373,35 @@ def test_confirmation_cancel_without_a_new_exceedance_fixes_the_held_not_evaluab
     assert st.progress == lf.NOT_EVALUABLE and st.not_evaluable["reason"] == "g1_missing_3_consecutive"
 
 
+def test_cancel_fixes_the_held_not_evaluable_when_the_g1_condition_came_first():
+    # review 1 MAJOR-04: the G1 condition (3rd consecutive missing date) arose before the corrected path's new
+    # exceedance (2022-11-25): the cancel fixes NOT_EVALUABLE and the later exceedance does not take its place
+    cur = _pending_state(CAL.j0 + 70 * DAY)
+    cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
+    cur.deferred = "g1_missing_3_consecutive"
+    cur.g1_missing = ["2022-11-01", "2022-11-02", "2022-11-03"]
+    st, outcome, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
+    assert outcome == rec.CANCELLED_STOP and st.progress == lf.NOT_EVALUABLE
+    assert (st.risk, st.risk_check, st.deferred) == (lf.RISK_NONE, None, None)
+    # the same condition after the new exceedance stays held for the new pending stop
+    cur.g1_missing = ["2022-11-26", "2022-11-27", "2022-11-28"]
+    st, _, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
+    assert st.progress == lf.ACTIVE and st.risk == lf.RISK_STOP_PENDING and st.deferred == cur.deferred
+
+
+def test_g1_condition_time():
+    assert rec.g1_condition_time(["2023-01-01", "2023-01-03", "2023-01-04"]) is None
+    assert rec.g1_condition_time(["2023-01-01", "2023-01-02", "2023-01-03"]) == rec._parse("2023-01-04T00:00:00Z")
+    eight = [f"2023-01-{d:02d}" for d in range(1, 30, 3)][:8]
+    assert rec.g1_condition_time(eight) == rec._parse("2023-01-23T00:00:00Z")
+
+
 def test_confirmation_invalid_waits_once_then_not_evaluable_and_not_evaluated_defers():
     cur = _pending_state(CAL.j0 + 70 * DAY)
     assert rec.apply_confirmation("A", cur, _q("weekly", ev.INVALID), None, CAL, CAL.j0 + 70 * DAY) is None
     st, outcome, _ = rec.apply_confirmation("A", cur, _q("recheck", ev.INVALID), None, CAL, CAL.j0 + 70 * DAY)
     assert outcome == rec.INVALID_TWICE and st.progress == lf.NOT_EVALUABLE
+    assert (st.risk, st.risk_check) == (lf.RISK_NONE, None) and rec.confirmation_check(None, st) is None
     st, outcome, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.NOT_EVALUATED), None, CAL, CAL.j0 + 70 * DAY)
     assert outcome == rec.DEFERRED_CHECK and st.risk == lf.RISK_STOP_PENDING
     assert st.risk_check == lf.utc_iso(rec._parse(cur.risk_check) + 7 * DAY)

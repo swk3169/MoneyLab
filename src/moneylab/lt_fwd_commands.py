@@ -172,10 +172,10 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
 def cmd_quality(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     now = datetime.now(UTC)
-    commit, _ = _git_state()
+    commit, clean = _git_state()
     cal = None if args.kind == "readiness" else rec.load_start(roots)[1]
     path, doc = rec.write_quality(roots, args.kind, now=now, cal=cal, r_day=_day(args.r_day),
-                                  monday=_day(args.monday), code_commit=commit)
+                                  monday=_day(args.monday), code_commit=commit, clean=clean)
     print(f"{lf.STUDY_ID} quality {args.kind} {doc['label']} window {doc['window'][0]} .. {doc['window'][1]}: "
           f"{doc['status']} (failed {doc['failed'] or 'none'}, refillable {doc['refillable']})")
     for k in ("Q1", "Q2", "Q3", "Q4", "Q6", "Q7"):
@@ -208,7 +208,14 @@ def cmd_report(args: argparse.Namespace, settings: Any) -> int:
     now = datetime.now(UTC)
     commit, clean = _git_state()
     if args.final:
-        path, doc = rec.write_final_report(roots, now=now, code_commit=commit, clean=clean)
+        if args.peeked_before_j0 is None or args.user_stopped is None:
+            print("refused: the final report needs --peeked-before-j0 yes|no and --user-stopped yes|no (the "
+                  "user's declaration)")
+            return 1
+        ambiguities = json.loads(args.ambiguities.read_text(encoding="utf-8")) if args.ambiguities else []
+        declaration = {"peeked_before_j0": args.peeked_before_j0 == "yes",
+                       "user_stopped_after_quality_alert": args.user_stopped == "yes", "ambiguities": ambiguities}
+        path, doc = rec.write_final_report(roots, now=now, code_commit=commit, clean=clean, declaration=declaration)
         print(f"{lf.STUDY_ID} final report: {path}")
         for c, g in doc["grades"].items():
             print(f"  {c}: {g['grade']}" + (f" ({g['grade_reason']})" if g["grade_reason"] else ""))
@@ -269,5 +276,11 @@ def register(sub: Any) -> None:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--interim", type=int, choices=ev.INTERIM_DAYS)
     g.add_argument("--final", action="store_true")
+    p.add_argument("--peeked-before-j0", choices=["yes", "no"], default=None,
+                   help="final: was judgment data computed or seen before J0 (NOT_EVALUABLE condition)")
+    p.add_argument("--user-stopped", choices=["yes", "no"], default=None,
+                   help="final: did the user stop the study after a quality alert (stop rule 2)")
+    p.add_argument("--ambiguities", type=Path, default=None,
+                   help="final: the interpretation list of 알려진 한계 2 (JSON list); a non-empty list is refused")
     roots_args(p)
     p.set_defaults(func=cmd_report)
