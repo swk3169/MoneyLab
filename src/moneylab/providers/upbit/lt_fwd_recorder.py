@@ -647,6 +647,13 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
             raise RecorderError("integrity: the final re-collection's pulls are missing or changed")
         if lost := recheck_lost_inputs(roots, {d: x for d, x in have.items()}):
             raise RecorderError(f"integrity: pulls of the initial final check are missing or changed: {lost}")
+        first = latest_quality(roots, "final", "final")
+        assert first is not None
+        extra_refills = set(refill_pulls_after(roots, datetime.fromisoformat(first[1]["input_cutoff_utc"]))) - {
+            x["dir"] for x in done["pulls"]}
+        if extra_refills:  # only the one authorized refill joins the initial data set
+            raise RecorderError(f"integrity: refill pulls not of the recorded final re-collection: "
+                                f"{sorted(extra_refills)}")
     res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
            "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
@@ -705,8 +712,12 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
     the final check doubles as a pending risk confirmation (risk_check final) and is INVALID with only missing
     candles, FINAL_REFILL_OPEN until a --refill reserves it (a create-new reservation written before any
     request), then FINAL_REFILL_DONE once that refill finished (its pulls recorded) until the final recheck.
-    Else FINAL_FROZEN: nothing more is collected or rechecked. A refill that stopped after its reservation
-    leaves the state FROZEN (the exception is used; the final check stands)."""
+    Else FINAL_FROZEN: nothing more is collected or rechecked. A reservation without a done record and without
+    any refill pull made after it (stopped before its first request) leaves FROZEN: the exception is used and
+    the initial final check stands. FINAL_REFILL_UNRESOLVED when refill pulls exist that no done record accounts
+    for: after a reservation without a done record (stopped mid-refill, or the done record lost), or after the
+    initial final check with no reservation at all (the reservation lost in a restore); the final steps refuse
+    until the user reconciles the evidence (D17)."""
     final = latest_quality(roots, "final", "final")
     if final is None:
         return None
@@ -723,6 +734,8 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
         times = [_reserved_time(f) for f in [*reserved, *([slot] if slot.exists() else [])]]
         return FINAL_REFILL_UNRESOLVED if refill_pulls_after(roots, min(times)) else FINAL_FROZEN
     q = final[1]
+    if refill_pulls_after(roots, datetime.fromisoformat(q["input_cutoff_utc"])):
+        return FINAL_REFILL_UNRESOLVED  # a refill after the final check whose reservation is gone (review 11)
     if q["status"] != ev.INVALID or not q["refillable"]:
         return FINAL_FROZEN
     cps = cell_checkpoints(roots)
@@ -1706,7 +1719,9 @@ def day_cutoff(roots: Roots, record_date: datetime) -> str | None:
         if run.get("kind") == "risk_confirmation" or run["record_date"] != utc_iso(record_date):
             continue
         for c in lf.CANDIDATES:
-            if f"{c}/{lf.SCENARIO_JUDGED}" in doc["cells"] and (c not in first or published < first[c]):
+            key = f"{c}/{lf.SCENARIO_JUDGED}"
+            # only an eligible cell (review 11 MINOR-02): a late original is not the day's record, its recovery is
+            if key in doc["cells"] and _cell_good(key, run, published) and (c not in first or published < first[c]):
                 first[c] = published
     return max(first.values()) if first else None
 

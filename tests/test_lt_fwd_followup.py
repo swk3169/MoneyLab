@@ -690,7 +690,7 @@ def test_final_report_needs_every_committed_run_to_replay(study, monkeypatch):
 def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_path, monkeypatch):
     # review 10 MAJOR-01: reserved, refill pulls exist, done record gone (stopped mid-refill or a partial restore)
     ro, _, _ = study
-    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
@@ -716,6 +716,15 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
     finally:
         kept.rename(done)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
+    # review 11 MAJOR-01: the study folder restored to before the reservation, the refill pulls kept
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    for f in [done, *rec.quality_files(other, "final", rec.REFILL_RESERVED),
+              other.study / "quality" / "final" / rec.REFILL_SLOT]:
+        f.rename(gone / f.name)
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED  # no second refill
+    with pytest.raises(rec.RecorderError, match="final check has started"):
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
 
 
 def test_final_report_gate_refuses_on_a_g4_mismatch(tmp_path, monkeypatch):
