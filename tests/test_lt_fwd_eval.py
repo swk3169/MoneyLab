@@ -334,7 +334,8 @@ def _pending_state(record_date):
 
 
 def _q(kind, status):
-    return {"kind": kind, "label": "x", "status": status}
+    # a check made long after the window: every fill search of the rebuilt path is over at its cutoff
+    return {"kind": kind, "label": "x", "status": status, "input_cutoff_utc": "2100-01-01T00:00:00+00:00"}
 
 
 def _inputs():

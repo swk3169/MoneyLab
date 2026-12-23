@@ -595,3 +595,57 @@ def test_final_recheck_keeps_the_initial_final_inputs_and_one_reservation(study,
         moved.rename(pull)
     _, rq = rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
     assert first["dir"] in {x["dir"] for x in rq["inputs"]}
+
+
+def test_missed_dates_are_recovered_before_a_confirmation(tmp_path, monkeypatch):
+    # review 7 MAJOR-01: two missed recording days, then a run that also confirms: the missed dates are recorded
+    # (G1 missing) while the stop is pending, and the confirmation is made on that recovered state
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    day_run(ro, CAL.j0 + DAY)
+    for d in (CAL.j0 + 2 * DAY, CAL.j0 + 3 * DAY):  # collection runs, recording does not
+        tc = d + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(tc), ro, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)
+    q = {"kind": "weekly", "label": "x", "status": ev.NOT_EVALUATED, "inputs": [],
+         "input_cutoff_utc": "2026-06-14T01:09:00+00:00"}
+    seen = []
+    monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: ("x", q) if cur.strategy == "A" else None)
+
+    def fake_apply(c, cur, q_, inputs, cal, record_date):
+        seen.append((record_date, list(cur.g1_missing)))
+        return None  # wait (NOT_EVALUATED defers)
+    monkeypatch.setattr(rec, "apply_confirmation", fake_apply)
+    day_run(ro, CAL.j0 + 4 * DAY)
+    (record_date, missing), = seen
+    assert record_date == CAL.j0 + 3 * DAY  # yesterday: recovered before the confirmation
+    assert {(CAL.j0 + 2 * DAY).strftime("%Y-%m-%d"), (CAL.j0 + 3 * DAY).strftime("%Y-%m-%d")} <= set(missing)
+    assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(CAL.j0 + 4 * DAY)
+
+
+def test_cancellation_rebuild_equals_the_daily_path_at_the_check_cutoff(study):
+    # review 7 MAJOR-02: rebuilt at the check's cutoff, a cell equals the daily run made then (open searches
+    # stay open); without a run time every search is closed
+    ro, _, _ = study
+    t = MONDAY + timedelta(hours=1, minutes=10)
+    inputs = rec.load_inputs(ro, before=t)
+    day = CAL.day_of_record_date(MONDAY)
+    rebuilt, _, _ = lf.run_path("B2", "E0", inputs.daily, inputs.hourly, CAL, until=day, now=t)
+    _, rdate, cell = [v for k, v in rec.cell_checkpoints(ro).items() if k == "B2/E0"][0]
+    runs = sorted((ro.study / "records" / MONDAY.strftime("%Y-%m-%d")).glob("end_state_*.json"))
+    recorded = json.loads(runs[0].read_text(encoding="utf-8"))["cells"]["B2/E0"]
+    drop = {"g1_missing", "g1_consecutive", "g1_longest"}
+    got = {k: v for k, v in lf.state_to_doc(rebuilt).items() if k not in drop}
+    assert got == {k: v for k, v in recorded.items() if k not in drop}
+    assert rdate >= lf.utc_iso(MONDAY) and cell
+
+
+def test_final_steps_wait_for_the_study_lock(tmp_path):
+    # review 7 MINOR-03: a running refill (or record) holds the lock; the final check and report do not start
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    with rec.StudyLock(ro):
+        with pytest.raises(rec.RecorderError, match="another record run"):
+            rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
+        with pytest.raises(rec.RecorderError, match="another record run"):
+            rec.write_quality(ro, "final", now=CAL.j0 + 366 * DAY, cal=CAL)

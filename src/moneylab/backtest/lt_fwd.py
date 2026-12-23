@@ -750,10 +750,13 @@ def state_from_doc(d: dict[str, Any]) -> CellState:
 def run_path(strategy: str, scenario: str, daily: BarSeries, hourly: BarSeries, cal: Calendar, *,
              decider: Callable[..., Decision] | None = None, costs: CostModel | None = None,
              initial: CellState | None = None, capital: Decimal = CAPITAL, fee_bps: int = FEE_BPS,
-             until: datetime | None = None) -> tuple[CellState, Ledger, list[dict[str, Any]]]:
+             until: datetime | None = None, now: datetime | None = None
+             ) -> tuple[CellState, Ledger, list[dict[str, Any]]]:
     """D_0 .. J0 + 363 (or through signal day `until`) with every bar and no run time: the final-ledger
     calculation of one cell. `capital` and `fee_bps` select a sensitivity cell (costs and initial cash, D15);
-    `until` stops before the exit for interim reports and the risk-stop confirmation (no virtual exit)."""
+    `until` stops before the exit for interim reports and the risk-stop confirmation (no virtual exit). `now`: the
+    run time every step sees (None: every bar is there and every fill search is over); the risk-stop
+    cancellation rebuild passes its check's input cutoff, so a fill search open then stays open (D9)."""
     last = cal.final if until is None else _midnight(until, "until")
     if not cal.d0 <= last <= cal.final:
         raise LtFwdError(f"until {utc_iso(last)} is outside D_0 .. J0 + 363")
@@ -767,7 +770,7 @@ def run_path(strategy: str, scenario: str, daily: BarSeries, hourly: BarSeries, 
     records = []
     day = cal.d0
     while day <= last:
-        r = step(st, day, daily, hourly, cal, now=None, ledger=led, decider=decider, costs=costs)
+        r = step(st, day, daily, hourly, cal, now=now, ledger=led, decider=decider, costs=costs)
         st = r.state
         records.append(r.records)
         day += DAY
