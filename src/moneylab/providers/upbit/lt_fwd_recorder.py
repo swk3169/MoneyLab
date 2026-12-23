@@ -743,19 +743,16 @@ CONFIRMED, CANCELLED_STOP, DEFERRED_CHECK, INVALID_TWICE = (
 
 
 def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inputs | None, cal: lf.Calendar,
-                       record_date: datetime, rebuild: tuple[Inputs, datetime] | None = None
-                       ) -> tuple[lf.CellState, str, dict[str, Any]] | None:
+                       record_date: datetime) -> tuple[lf.CellState, str, dict[str, Any]] | None:
     """The outcome of a RISK_STOP_PENDING candidate's confirmation check `q` (stop rule 1, R3), or None (wait):
-    PASS -> recompute D_0 .. the check window with the check's data: above 30 % confirms (STOPPED_RISK), else the
-    stop is cancelled and the cell continues from the recomputed path through `record_date` (version + 1; the
-    path's own watch may set a new RISK_STOP_PENDING after the window; a held NOT_EVALUABLE is fixed);
-    INVALID on a recheck -> NOT_EVALUABLE; INVALID on the first check -> wait for the recheck; NOT_EVALUATED ->
-    the next weekly check (or the final check) becomes the confirmation check. A settled outcome (confirmed,
-    NOT_EVALUABLE) clears the pending state (risk NONE, no check), so it is never decided again (prereg line
-    345, 368); the exceedance time stays in the state as evidence.
-    `rebuild` (the confirming run's inputs and run time): after a cancel the cell's corrected path through
-    `record_date` is rebuilt with them, as a recovery run at that time would compute it (review 8 MAJOR-01);
-    the decision itself uses only the check's data. Without it, the check's data and cutoff are used."""
+    PASS -> recompute D_0 .. the check window with the check's data: above 30 % confirms (STOPPED_RISK); else
+    the stop would be cancelled: CANCELLED_STOP with the state unchanged (still pending). The corrected path after
+    a cancel (version + 1, correction records, the re-watch and a held NOT_EVALUABLE) is not automated in this
+    implementation (D18, user's decision 2026-12-23): the recorder writes a cancel hold, stops recording that
+    candidate and leaves the rest to the user's procedure. INVALID on a recheck -> NOT_EVALUABLE; INVALID on the
+    first check -> wait for the recheck; NOT_EVALUATED -> the next weekly check (or the final check) becomes the
+    confirmation check. A settled outcome (confirmed, NOT_EVALUABLE) clears the pending state (risk NONE, no
+    check), so it is never decided again (prereg line 345, 368); the exceedance time stays as evidence."""
     monday = _parse(str(cur.risk_check))
     status = q["status"]
     st = lf.state_from_doc(lf.state_to_doc(cur))  # a copy
@@ -769,35 +766,11 @@ def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inp
             st.risk, st.risk_check = lf.RISK_NONE, None
             extra["measure_time"] = conf["first_exceed_time"]
             return st, CONFIRMED, extra
-        day = cal.day_of_record_date(record_date)
-        # rebuilt like a recovery run of the confirming execution (review 7 MAJOR-02, review 8 MAJOR-01): its
-        # inputs and run time, so a fill search open then stays open (D9) and no date is measured before its
-        # measurement is confirmed; both are recorded, so G4 replays them
-        r_inputs, r_now = rebuild if rebuild is not None else (inputs, datetime.fromisoformat(q["input_cutoff_utc"]))
-        new, _, recs = lf.run_path(c, lf.SCENARIO_JUDGED, r_inputs.daily, r_inputs.hourly, cal, until=day,
-                                   now=r_now)
-        extra["rebuild"] = {"input_cutoff_utc": r_now.isoformat(), "inputs": r_inputs.pulls}
-        # the whole corrected version (D_0 .. the last record date): the window part replaces the original path,
-        # the later dates are the correction records (review 2 MINOR-08)
-        extra["corrections"] = {r["record_date"]: r for r in recs}
-        extra["window_last_signal_day"] = conf["last_signal_day"]
-        new.g1_missing, new.g1_consecutive, new.g1_longest = list(cur.g1_missing), cur.g1_consecutive, cur.g1_longest
-        new.version = cur.version + 1
-        if cur.deferred:
-            # the held NOT_EVALUABLE is fixed by the cancel (prereg line 368), unless the corrected path's own new
-            # exceedance came before the G1 condition: then that condition arose while the new stop was pending
-            # and stays held for it (chronological order, D18)
-            cond = g1_condition_time(cur.g1_missing)
-            new_first = new.risk == lf.RISK_STOP_PENDING and new.risk_exceed_time is not None and (
-                cond is None or new.risk_exceed_time < cond)
-            if new_first:
-                new.deferred = cur.deferred
-            else:
-                new.progress, new.deferred = lf.NOT_EVALUABLE, None
-                new.risk, new.risk_check = lf.RISK_NONE, None
-                new.not_evaluable = {"reason": cur.deferred, "record_date": utc_iso(record_date)}
         extra["measure_time"] = conf["last_measure"]
-        return new, CANCELLED_STOP, extra
+        extra["window_last_signal_day"] = conf["last_signal_day"]
+        extra["user_procedure"] = ("risk stop cancelled by the confirmation; the corrected path, its version and "
+                                   "the re-watch are the user's procedure (D18)")
+        return st, CANCELLED_STOP, extra
     if status == ev.INVALID:
         if q["kind"] != "recheck":
             return None  # re-collect what can be collected again, then `lt-fwd-quality --kind recheck`
@@ -838,6 +811,29 @@ def confirmation_check(roots: Roots, cur: lf.CellState) -> tuple[Path, dict[str,
 
 def holds(roots: Roots, c: str) -> list[Path]:
     return _files(roots.study / "holds", f"hold_{c}_*.json")
+
+
+CANCEL_HOLD = "cancelled_stop"
+
+
+def recording_stopped(roots: Roots, c: str) -> bool:
+    """A cancel hold (D18) exists for candidate `c`: the recorder no longer records it."""
+    return any(_read_json(h).get("kind") == CANCEL_HOLD for h in holds(roots, c))
+
+
+def write_cancel_hold(roots: Roots, c: str, qc: tuple[Path, dict[str, Any]], extra: dict[str, Any], *,
+                      record_date: datetime, now: datetime, code_commit: str) -> Path:
+    """The recorder's hold when a confirmation would cancel candidate `c`'s risk stop (D18, user's decision
+    2026-12-23): the check record (SHA-256), the recomputed values and the last record date, create-new; listed
+    by this run's hash file. From then on `c` is not recorded or confirmed again, lt-fwd-status shows HOLD and
+    the final report refuses: the corrected path and the rest of the study for `c` are the user's procedure."""
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": CANCEL_HOLD, "candidate": c,
+           "created_utc": utc_iso(_now_utc(now)), "code_commit": code_commit,
+           "record_date": utc_iso(record_date),
+           "check_file": {"file": _rel(qc[0], roots), "sha256": sha256_file(qc[0])},
+           "confirmation": extra.get("confirmation"), "window_last_signal_day": extra.get("window_last_signal_day"),
+           "reason": extra.get("user_procedure")}
+    return _create(roots.study / "holds" / f"hold_{c}_{_stamp(_now_utc(now))}.json", _json_bytes(doc))
 
 
 def write_hold(roots: Roots, c: str, *, reason: str, interpretations: Path, now: datetime, code_commit: str,
@@ -1330,8 +1326,9 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
             raise RecorderError(f"integrity: pulls used by committed runs are missing or changed: {lost}")
         trial = roots.mode == "trial"
 
-        def stepping() -> list[str]:  # a candidate whose stop is confirmed is no longer stepped (stop rule 1)
-            stopped = {c for c in lf.CANDIDATES if states[f"{c}/{lf.SCENARIO_JUDGED}"].progress == lf.STOPPED_RISK}
+        def stepping() -> list[str]:  # a confirmed stop (stop rule 1) or a cancel hold (D18) ends the records
+            stopped = {c for c in lf.CANDIDATES if states[f"{c}/{lf.SCENARIO_JUDGED}"].progress == lf.STOPPED_RISK
+                       or recording_stopped(roots, c)}
             return [k for k in keys if k.split("/")[0] not in stopped]
 
         def step_dates(until: datetime) -> None:
@@ -1383,10 +1380,14 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                 continue  # a hold (D18) keeps the stop pending and the candidate recorded
             check_hashes(roots, qc[1])
             q_inputs = check_inputs(roots, qc[1]) if qc[1]["status"] == ev.PASS else None
-            out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key], rebuild=(inputs, now))
+            out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key])
             if out is None:
                 continue
             new, outcome, extra = out
+            if outcome == CANCELLED_STOP:  # D18: a cancel hold; the candidate is no longer recorded from here
+                written.append(write_cancel_hold(roots, c, qc, extra, record_date=done[key], now=now,
+                                                 code_commit=code_commit))
+                continue
             run_file, end_path = _write_confirmation(roots, start_doc, key, states[key], new, outcome, extra,
                                                      qc, now=now, code_commit=code_commit, source=source.get(key),
                                                      record_date=done[key])
@@ -1459,7 +1460,6 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
                "check_file": {"file": _rel(qc[0], roots), "sha256": sha256_file(qc[0])},
                "input_cutoff_utc": qc[1]["input_cutoff_utc"], "inputs": qc[1]["inputs"], "outcome": outcome,
                "confirmation": extra.get("confirmation"), "corrections": extra.get("corrections", {}),
-               "rebuild": extra.get("rebuild"),
                "version": new.version, "g1": {}, "decisions": list(lf.DECISIONS),
                "cells": {key: {"status": status}}}
     run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
@@ -1555,20 +1555,13 @@ def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any],
         diffs.append("inputs")
     check_hashes(roots, q)
     inputs = check_inputs(roots, q) if q["status"] == ev.PASS else None
-    rebuild = None
-    if run.get("rebuild"):  # the corrected path's own inputs and run time (recorded, hash-checked by name)
-        cut = datetime.fromisoformat(run["rebuild"]["input_cutoff_utc"])
-        r_inputs = load_inputs(roots, before=cut)
-        if r_inputs.pulls != run["rebuild"]["inputs"]:
-            diffs.append("rebuild inputs")
-        rebuild = (r_inputs, cut)
-    out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]), rebuild=rebuild)
+    out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]))
     if out is None:
         return diffs + ["outcome"]
     new, outcome, extra = out
     if outcome != run["outcome"]:
         diffs.append("outcome")
-    for name in ("corrections", "confirmation", "rebuild"):
+    for name in ("corrections", "confirmation"):
         if json.loads(_json_bytes(extra.get(name, {} if name == "corrections" else None))) != run.get(name):
             diffs.append(name)
     status = lf.status_record(new)
@@ -1894,6 +1887,11 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
     if lost := history_problems(roots):
         raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
                             f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
+    g4 = replay_all(roots, code_commit, cal.j0 + 364 * lf.DAY)
+    if g4["mismatches"]:
+        raise RecorderError(f"G4: committed runs do not replay ({len(g4['mismatches'])}: "
+                            f"{g4['mismatches'][:3]}); the final report runs from the study's code commit and "
+                            "grades nothing while any run differs")
     inputs = check_inputs(roots, q)
     if q["kind"] == "final_recheck" and (lost_first := recheck_lost_inputs(
             roots, {x["dir"]: x["pull_json_sha256"] for x in inputs.pulls})):
@@ -1941,7 +1939,7 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "final", "start_label": start["label"],
            "code_commit": code_commit, "quality_file": {"file": _rel(qpath, roots), "sha256": sha256_file(qpath)},
            "quality_status": q["status"], "input_cutoff_utc": q["input_cutoff_utc"], "inputs": inputs.pulls,
-           "declaration": declaration, "g2": g2, "g3": g3s, "risk_confirmation_at_final": risk, "grades": grades,
+           "declaration": declaration, "g4": {"runs": g4["runs"], "status": g4["status"]}, "g2": g2, "g3": g3s, "risk_confirmation_at_final": risk, "grades": grades,
            "promotion_order": ev.promotion_order(grades), "daily_vs_final_ledger": diffs,
            "intraday_drawdown_reference": intraday,
            "known_limits": {"ambiguities": [], "note": "the declaration lists no interpretation (알려진 한계 2)"},

@@ -487,8 +487,8 @@ def test_interrupted_batch_with_a_confirmation_restarts_cleanly(tmp_path, monkey
 
     def fake_apply(c, cur, q_, inputs, cal, record_date, rebuild=None):
         st = lf.state_from_doc(lf.state_to_doc(cur))
-        st.version += 1
-        return st, rec.CANCELLED_STOP, {"measure_time": "2026-06-11T01:00:00Z", "corrections": {}}
+        st.risk_check = "final"
+        return st, rec.DEFERRED_CHECK, {"measure_time": "2026-06-11T01:00:00Z"}
     monkeypatch.setattr(rec, "apply_confirmation", fake_apply)
     real_commit = rec.commit_run
 
@@ -649,3 +649,38 @@ def test_final_steps_wait_for_the_study_lock(tmp_path):
             rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
         with pytest.raises(rec.RecorderError, match="another record run"):
             rec.write_quality(ro, "final", now=CAL.j0 + 366 * DAY, cal=CAL)
+
+
+
+def test_a_cancel_writes_a_hold_and_stops_recording_the_candidate(tmp_path, monkeypatch):
+    # D18 (user's decision 2026-12-23): a confirmation that would cancel the stop is the user's procedure
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    q = {"kind": "weekly", "label": "x", "status": ev.PASS, "inputs": [],
+         "input_cutoff_utc": "2026-06-12T01:09:00+00:00"}
+    qpath = ro.study / "quality" / "x" / "weekly_20260612T010900000000Z.json"
+    qpath.parent.mkdir(parents=True)
+    qpath.write_bytes(rec._json_bytes(q))
+    monkeypatch.setattr(rec, "confirmation_check", lambda roots_, cur: (qpath, q) if cur.strategy == "A" else None)
+    monkeypatch.setattr(rec, "check_inputs", lambda *a: None)
+    monkeypatch.setattr(rec, "apply_confirmation", lambda c, cur, *a: (
+        cur, rec.CANCELLED_STOP, {"confirmation": {"exceeded": False}, "user_procedure": "user"}))
+    day_run(ro, CAL.j0 + DAY)
+    (h,) = rec.holds(ro, "A")
+    doc = json.loads(h.read_text(encoding="utf-8"))
+    assert doc["kind"] == rec.CANCEL_HOLD and doc["check_file"]["sha256"] == rec.sha256_file(qpath)
+    assert rec.recording_stopped(ro, "A") and not rec.recording_stopped(ro, "B")
+    cps = rec.cell_checkpoints(ro)
+    assert cps["A/E0"][1] == lf.utc_iso(CAL.j0) and cps["B/E0"][1] == lf.utc_iso(CAL.j0 + DAY)
+    assert rec._rel(h, ro) in rec._listed(ro)  # published by that run's hash file
+    day_run(ro, CAL.j0 + 2 * DAY)  # later runs leave A alone
+    assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(CAL.j0) and len(rec.holds(ro, "A")) == 1
+
+
+def test_final_report_needs_every_committed_run_to_replay(study, monkeypatch):
+    # review 9 MAJOR-3: full-period G4 before any grade
+    ro, _, _ = study
+    assert rec.replay_all(ro, "0" * 40, CAL.j0 + 364 * DAY)["status"] == "MATCH"
+    monkeypatch.setattr(rec, "replay_run", lambda *a, **k: ["cells"])
+    assert rec.replay_all(ro, "0" * 40, CAL.j0 + 364 * DAY)["mismatches"]

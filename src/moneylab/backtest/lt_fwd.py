@@ -755,8 +755,7 @@ def run_path(strategy: str, scenario: str, daily: BarSeries, hourly: BarSeries, 
     """D_0 .. J0 + 363 (or through signal day `until`) with every bar and no run time: the final-ledger
     calculation of one cell. `capital` and `fee_bps` select a sensitivity cell (costs and initial cash, D15);
     `until` stops before the exit for interim reports and the risk-stop confirmation (no virtual exit). `now`: the
-    run time every step sees (None: every bar is there and every fill search is over); the risk-stop
-    cancellation rebuild passes its check's input cutoff, so a fill search open then stays open (D9)."""
+    run time every step sees (None: every bar is there and every fill search is over), as in a record run (D9)."""
     last = cal.final if until is None else _midnight(until, "until")
     if not cal.d0 <= last <= cal.final:
         raise LtFwdError(f"until {utc_iso(last)} is outside D_0 .. J0 + 363")

@@ -352,43 +352,10 @@ def test_confirmation_pass_confirms_the_stop():
     assert cur.progress == lf.ACTIVE  # the input state is not changed
 
 
-def test_confirmation_pass_cancels_and_rewatches_after_the_window():
-    cur = _pending_state(CAL.j0 + 70 * DAY)
-    cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))  # pretend the check window ended before the crash
-    cur.deferred = "g1_missing_3_consecutive"
-    st, outcome, extra = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
-    assert outcome == rec.CANCELLED_STOP and st.version == cur.version + 1
-    # the corrected path crosses 30 % after the window: a new pending stop with the new first exceedance
-    assert st.risk == lf.RISK_STOP_PENDING and st.risk_exceed_time == cur.risk_exceed_time
-    assert st.deferred == "g1_missing_3_consecutive"  # still held: the new pending stop decides it
-    # corrections: the whole corrected version, J0 (signal day D_0) .. the last record date (review 2 MINOR-08)
-    assert min(extra["corrections"]) == lf.utc_iso(CAL.j0)
-    assert max(extra["corrections"]) == lf.utc_iso(CAL.j0 + 70 * DAY)
 
 
-def test_confirmation_cancel_without_a_new_exceedance_fixes_the_held_not_evaluable():
-    cur = _pending_state(CAL.j0 + 70 * DAY)
-    cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
-    cur.deferred = "g1_missing_3_consecutive"
-    st, outcome, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 40 * DAY)
-    assert outcome == rec.CANCELLED_STOP and st.risk == lf.RISK_NONE
-    assert st.progress == lf.NOT_EVALUABLE and st.not_evaluable["reason"] == "g1_missing_3_consecutive"
 
 
-def test_cancel_fixes_the_held_not_evaluable_when_the_g1_condition_came_first():
-    # review 1 MAJOR-04: the G1 condition (3rd consecutive missing date) arose before the corrected path's new
-    # exceedance (2022-11-25): the cancel fixes NOT_EVALUABLE and the later exceedance does not take its place
-    cur = _pending_state(CAL.j0 + 70 * DAY)
-    cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
-    cur.deferred = "g1_missing_3_consecutive"
-    cur.g1_missing = ["2022-11-01", "2022-11-02", "2022-11-03"]
-    st, outcome, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
-    assert outcome == rec.CANCELLED_STOP and st.progress == lf.NOT_EVALUABLE
-    assert (st.risk, st.risk_check, st.deferred) == (lf.RISK_NONE, None, None)
-    # the same condition after the new exceedance stays held for the new pending stop
-    cur.g1_missing = ["2022-11-26", "2022-11-27", "2022-11-28"]
-    st, _, _ = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
-    assert st.progress == lf.ACTIVE and st.risk == lf.RISK_STOP_PENDING and st.deferred == cur.deferred
 
 
 def test_g1_condition_time():
@@ -422,16 +389,12 @@ def test_interim_report_covers_m0_to_mt():
         ev.interim(D, H, CAL, 100)
 
 
-def test_cancel_rebuild_after_a_delayed_recovery_uses_the_run_time(monkeypatch):
-    # review 8 MAJOR-01: the check was made long before the dates being rebuilt (an interrupted run, recovered
-    # later): rebuilding at the check's cutoff cannot measure those dates; the confirming run's time can
+def test_confirmation_pass_below_the_limit_is_a_cancel_for_the_user():
+    # D18 (user's decision 2026-12-23): no automated corrected path; the state stays pending, unchanged
     cur = _pending_state(CAL.j0 + 70 * DAY)
     cur.risk_check = lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
-    early = _q("weekly", ev.PASS) | {"input_cutoff_utc": lf.utc_iso(_monday(CAL.j0 + 35 * DAY) + timedelta(hours=2))}
-    with pytest.raises(lf.LtFwdError):
-        rec.apply_confirmation("A", cur, early, _inputs(), CAL, CAL.j0 + 70 * DAY)
-    run_time = CAL.j0 + 71 * DAY + timedelta(hours=1, minutes=10)
-    st, outcome, extra = rec.apply_confirmation("A", cur, early, _inputs(), CAL, CAL.j0 + 70 * DAY,
-                                                rebuild=(_inputs(), run_time))
-    assert outcome == rec.CANCELLED_STOP and extra["rebuild"]["input_cutoff_utc"] == run_time.isoformat()
-    assert max(extra["corrections"]) == lf.utc_iso(CAL.j0 + 70 * DAY)
+    cur.deferred = "g1_missing_3_consecutive"
+    st, outcome, extra = rec.apply_confirmation("A", cur, _q("weekly", ev.PASS), _inputs(), CAL, CAL.j0 + 70 * DAY)
+    assert outcome == rec.CANCELLED_STOP and "user's procedure" in extra["user_procedure"]
+    assert lf.state_to_doc(st) == lf.state_to_doc(cur) and "corrections" not in extra
+    assert extra["confirmation"]["exceeded"] is False
