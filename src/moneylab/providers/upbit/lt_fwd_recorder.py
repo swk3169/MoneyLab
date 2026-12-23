@@ -632,6 +632,9 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
             raise RecorderError("a final recheck is allowed only once, after the one final re-collection, when the "
                                 "final check doubles as a risk confirmation and is INVALID with missing candles "
                                 "(prereg 데이터 품질)")
+    if kind == "final" and cal is not None and final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
+        raise RecorderError("refill pulls after the final-collection time exist that no done record accounts for "
+                            "(the study folder restored?): the user reconciles the evidence first (D17)")
     if kind in ("final", "final_recheck") and (lost := history_problems(roots)):
         raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
                             f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
@@ -720,7 +723,9 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
     until the user reconciles the evidence (D17)."""
     final = latest_quality(roots, "final", "final")
     if final is None:
-        return None
+        # a refill made after the final-collection time (only a final re-collection is) that no done record
+        # accounts for: the study folder lost the final check in a restore (review 12 MAJOR-01)
+        return FINAL_REFILL_UNRESOLVED if unaccounted_final_refills(roots, cal) else None
     if quality_files(roots, "final", "final_recheck"):
         return FINAL_FROZEN
     if quality_files(roots, "final", REFILL_DONE):
@@ -734,8 +739,8 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
         times = [_reserved_time(f) for f in [*reserved, *([slot] if slot.exists() else [])]]
         return FINAL_REFILL_UNRESOLVED if refill_pulls_after(roots, min(times)) else FINAL_FROZEN
     q = final[1]
-    if refill_pulls_after(roots, datetime.fromisoformat(q["input_cutoff_utc"])):
-        return FINAL_REFILL_UNRESOLVED  # a refill after the final check whose reservation is gone (review 11)
+    if unaccounted_final_refills(roots, cal):
+        return FINAL_REFILL_UNRESOLVED  # a final refill whose reservation is gone (review 11, 12)
     if q["status"] != ev.INVALID or not q["refillable"]:
         return FINAL_FROZEN
     cps = cell_checkpoints(roots)
@@ -756,6 +761,14 @@ def _reserved_time(f: Path) -> datetime:
     if m:
         return datetime.strptime(m.group(1), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
     return datetime.min.replace(tzinfo=UTC)
+
+
+def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
+    """Refill pulls created at or after J0 + 365 d 01:05 (the final-collection time; a refill then can only be
+    the final re-collection) that no done record lists. Anchored on the raw pulls, not on study files, so a
+    restore of the study folder cannot reopen the one final re-collection (review 11, 12)."""
+    listed = {x["dir"] for f in quality_files(roots, "final", REFILL_DONE) for x in _read_json(f).get("pulls", [])}
+    return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
 
 
 def refill_pulls_after(roots: Roots, t: datetime) -> list[str]:

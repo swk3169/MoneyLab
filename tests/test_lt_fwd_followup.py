@@ -324,7 +324,7 @@ DECL = {"peeked_before_j0": False, "user_stopped_after_quality_alert": False, "a
 
 def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_path, monkeypatch):
     ro, _, _ = study
-    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
@@ -371,17 +371,22 @@ def test_interrupted_final_refill_uses_the_exception(study, tmp_path, monkeypatc
     assert rec.latest_quality(other, "final", "final")[1]["kind"] == "final"  # exact kind match
 
 
-def test_final_check_ignores_refills_and_needs_coverage(tmp_path):
+def test_final_check_refuses_refills_after_the_final_time_and_needs_coverage(tmp_path):
     ro = roots(tmp_path)
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
     t = CAL.j0 + 365 * DAY + timedelta(hours=1, minutes=10)
     rec.collect(candle_client(t), ro, now=t, lookback=False, max_pages=5, utcnow=lambda: t,
                 refill=(CAL.j0 + 300 * DAY, CAL.j0 + 302 * DAY))
-    with pytest.raises(rec.RecorderError, match="quality-only collection"):  # a refill is not that collection
+    # a refill after the final-collection time is not the quality-only collection and no done record lists it
+    with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
         rec.write_quality(ro, "final", now=t + timedelta(minutes=5), cal=CAL)
+    clean = roots(tmp_path / "b")
+    rec.create_start(clean, R_DAY, now=R_DAY, code_commit="0" * 40)
+    with pytest.raises(rec.RecorderError, match="quality-only collection"):
+        rec.write_quality(clean, "final", now=t + timedelta(minutes=5), cal=CAL)
     t2 = t + timedelta(minutes=10)
-    rec.collect(candle_client(t2), ro, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2)
-    _, q = rec.write_quality(ro, "final", now=t2 + timedelta(minutes=5), cal=CAL)
+    rec.collect(candle_client(t2), clean, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2)
+    _, q = rec.write_quality(clean, "final", now=t2 + timedelta(minutes=5), cal=CAL)
     assert q["kind"] == "final"
 
 
@@ -566,10 +571,11 @@ def test_final_check_stops_on_lost_committed_evidence(study, tmp_path):
 
 def test_final_recheck_keeps_the_initial_final_inputs_and_one_reservation(study, tmp_path, monkeypatch):
     # review 6 MAJOR-01 and MINOR-02
-    ro, _, _ = study
-    other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
+    other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
-    pull = sorted(d for d in ro.candles.iterdir() if (d / "pull.json").is_file())[0]
+    t0 = CAL.j0 + 300 * DAY + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(t0), other, now=t0, lookback=False, max_pages=5, utcnow=lambda: t0)
+    pull = sorted(d for d in other.candles.iterdir() if (d / "pull.json").is_file())[0]
     first = {"dir": pull.name, "pull_json_sha256": rec.sha256_file(pull / "pull.json")}
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
@@ -723,6 +729,13 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
               other.study / "quality" / "final" / rec.REFILL_SLOT]:
         f.rename(gone / f.name)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED  # no second refill
+    with pytest.raises(rec.RecorderError, match="final check has started"):
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    # review 12 MAJOR-01: restored to before the initial final check too: no new final check, no refill
+    q.rename(gone / q.name)
+    assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
+    with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
+        rec.write_quality(other, "final", now=t + timedelta(minutes=5), cal=CAL)
     with pytest.raises(rec.RecorderError, match="final check has started"):
         rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
 
