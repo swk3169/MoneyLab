@@ -190,6 +190,14 @@ def test_hash_mirror_copies_and_detects_changes(study):
         assert any("differs" in p for p in rec.mirror_problems(ro, mirror))
     finally:
         victim.write_bytes(original)
+    extra = mirror / ro.study.name / "hashes" / "2099-01-01" / "published_20990101T011000000000Z.json"
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(b"{}")
+    try:  # review 4 MINOR-04: a rolled-back hashes/ (a file only the mirror has)
+        assert any("only in the mirror" in p for p in rec.mirror_problems(ro, mirror))
+    finally:
+        extra.unlink()
+        extra.parent.rmdir()
 
 
 def test_status_report_lists_alerts_without_performance(study):
@@ -485,3 +493,36 @@ def test_interrupted_batch_with_a_confirmation_restarts_cleanly(tmp_path, monkey
     t2 = t + timedelta(minutes=5)
     written = rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2)
     assert any(p.name.endswith("_confirm-A.json") for p in written)  # no integrity stop; applied again
+    # review 4 MAJOR-02: a restore that loses the confirmation's check record stops checkpoint loading
+    moved = qpath.with_name("lost.bak")
+    qpath.rename(moved)
+    with pytest.raises(rec.RecorderError, match="check record"):
+        rec.cell_checkpoints(ro)
+    moved.rename(qpath)
+    assert rec.cell_checkpoints(ro)
+
+
+def test_monday_quality_only_run_keeps_the_study_loadable(tmp_path):
+    # review 4 MAJOR-01: Monday 01:10 record, a second run after 02:00 writes only the weekly check, Tuesday record
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day = CAL.j0
+    while day <= MONDAY:
+        t_collect = day + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(t_collect), ro, now=t_collect, lookback=day == CAL.j0, max_pages=60,
+                    utcnow=lambda: t_collect)
+        t = day + timedelta(hours=1, minutes=10)
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+        day += DAY
+    t = MONDAY + timedelta(hours=2, minutes=10)
+    written = rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    marker = json.loads([w for w in written if w.name.startswith("published_")][0].read_text(encoding="utf-8"))
+    assert marker["runs"] == [] and marker["quality_only"] is True
+    assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(MONDAY)
+    t_collect = MONDAY + DAY + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(t_collect), ro, now=t_collect, lookback=False, max_pages=60, utcnow=lambda: t_collect)
+    t = MONDAY + DAY + timedelta(hours=1, minutes=10)
+    rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)
+    assert rec.cell_checkpoints(ro)["A/E0"][1] == lf.utc_iso(MONDAY + DAY)
+    last = sorted((ro.study / "records" / (MONDAY + DAY).strftime("%Y-%m-%d")).glob("run_*.json"))[-1]
+    assert rec.replay_run(ro, last, code_commit="0" * 40) == []

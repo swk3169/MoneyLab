@@ -55,7 +55,7 @@ from moneylab.providers.upbit.candle_store import (
 )
 from moneylab.providers.upbit.candles import UpbitCandleClient, pull_candles
 from moneylab.providers.upbit.endpoints import REST_BASE_URL
-from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file
+from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file, sha256_of
 
 SCHEMA = "moneylab.lt_fwd_01.recorder/1"
 MODES = ("trial", "study", "fixture")  # trial = DRY_RUN before R; study = from R; fixture = synthetic, offline
@@ -864,7 +864,8 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
         if doc.get("schema") != SCHEMA or doc.get("study") != lf.STUDY_ID or published is None \
                 or f.name[len("published_"):][:15] != published.strftime("%Y%m%dT%H%M%S") \
                 or f.parent.name != published.strftime("%Y-%m-%d") \
-                or not isinstance(runs, list) or not runs \
+                or not isinstance(runs, list) or (not runs and doc.get("quality_only") is not True) \
+                or (runs and "quality_only" in doc) \
                 or not all(isinstance(r, list) and len(r) == 2 for r in runs):
             raise RecorderError(f"integrity: commit marker {f.name} does not match its name, place or schema")
         man = _abs(doc.get("manifest", ""), roots)
@@ -904,6 +905,13 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
             if run.get("start_record_sha256") != start_sha:
                 raise RecorderError(f"integrity: {run_rel} was made under another start.json (the study clock "
                                     "is never restarted)")
+            if run.get("kind") == "risk_confirmation":  # its check record and that record's inputs (G4)
+                chk = run.get("check_file") or {}
+                qf = _abs(str(chk.get("file", "")), roots)
+                if not qf.is_file() or sha256_file(qf) != chk.get("sha256"):
+                    raise RecorderError(f"integrity: the check record of {run_rel} is missing or changed (a "
+                                        "restore without quality/?); the confirmation is not reproducible")
+                check_hashes(roots, _read_json(qf))
             out.append((doc, run, str(c["published_utc"]), end_path))
     _check_surviving_predecessors(roots, {_rel(r[3], roots) for r in out})
     return out
@@ -1330,14 +1338,21 @@ def mirror_hashes(roots: Roots, files: list[Path], mirror: Path) -> list[Path]:
 
 
 def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
-    """hashes/ files whose mirror copy is missing or differs (R5)."""
+    """hashes/ files whose mirror copy is missing or differs, and mirror copies whose hashes/ file is missing
+    (a rolled-back hashes/) (R5)."""
     out = []
-    for f in _files(roots.study / "hashes", "*.json"):
+    base = roots.study / "hashes"
+    for f in _files(base, "*.json"):
         m = mirror_path(roots, f, mirror)
         if not m.is_file():
             out.append(f"{_rel(f, roots)}: no mirror copy")
         elif m.read_bytes() != f.read_bytes():
             out.append(f"{_rel(f, roots)}: mirror copy differs")
+    mbase = mirror / roots.study.name / "hashes"
+    for m in _files(mbase, "*.json"):
+        if not (base / m.relative_to(mbase)).is_file():
+            out.append(f"{_rel(base / m.relative_to(mbase), roots)}: only in the mirror (hashes/ lost or rolled "
+                       "back)")
     return out
 
 
@@ -1378,6 +1393,8 @@ def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
     published = _now_utc(utcnow())
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "manifest": _rel(manifest, roots),
            "manifest_sha256": sha256_file(manifest), "runs": runs, "published_utc": utc_iso(published)}
+    if not runs:  # an execution that wrote only quality checks (e.g. Monday after 02:00): no run is committed
+        doc["quality_only"] = True
     return _create(roots.study / "hashes" / published.strftime("%Y-%m-%d") / f"published_{_stamp(published)}.json",
                    _json_bytes(doc))
 
@@ -1789,8 +1806,16 @@ def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: 
                 risk[c] = {k: v for k, v in conf.items() if k != "run"}
                 if conf["exceeded"]:
                     progress = lf.STOPPED_RISK
-                elif st.deferred:
-                    progress = lf.NOT_EVALUABLE  # cancelled: the held NOT_EVALUABLE is fixed
+                    risk[c] |= {"outcome": CONFIRMED, "version": st.version}
+                else:
+                    # cancelled at the final check (review 4 MINOR-05): the corrected version is the recomputed
+                    # path, persisted here with its version and record digest; the final ledger's judged cell is it
+                    corrected = [json.loads(_json_bytes(r)) for r in conf["run"].records]
+                    risk[c] |= {"outcome": CANCELLED_STOP, "version": st.version + 1,
+                                "corrected_records": corrected,
+                                "corrected_records_sha256": sha256_of(corrected)}
+                    if st.deferred:
+                        progress = lf.NOT_EVALUABLE  # cancelled: the held NOT_EVALUABLE is fixed
             else:
                 unresolved = True
                 risk[c] = {"check": q["status"], "outcome": "NOT_EVALUABLE (final check as confirmation)"}
