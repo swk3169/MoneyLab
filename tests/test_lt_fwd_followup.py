@@ -183,7 +183,9 @@ def test_readiness_check_uses_r_minus_200_days(study, tmp_path):
 def test_hash_mirror_copies_and_detects_changes(study):
     ro, mirror, _ = study
     assert rec.mirror_problems(ro, mirror) == []
-    copies = sorted(p for p in mirror.rglob("*.json"))
+    copies = sorted(p for p in (mirror / ro.study.name / "hashes").rglob("*.json"))
+    assert len(list(rec.intent_dir(ro, mirror).glob("intent_*.json"))) == len(
+        list((ro.study / "hashes").rglob("published_*.json")))  # one publication intent per commit marker
     assert len(copies) == len(list((ro.study / "hashes").rglob("*.json")))  # hash files and markers
     victim = copies[0]
     original = victim.read_bytes()
@@ -922,3 +924,65 @@ def test_status_does_not_advise_a_weekly_recheck_after_the_final_check(study, tm
                                    "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
     after = [a for a in rec.status_report(other, now=now)["alerts"] if a["kind"] == "QUALITY_INVALID"]
     assert after and "final check has started" in after[0]["detail"] and "lt-fwd-quality" not in after[0]["detail"]
+
+
+def test_study_records_need_the_hash_mirror(tmp_path):
+    # review 15 MAJOR-01: the study mode publishes only with evidence outside the study folder
+    st = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study")
+    rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40)
+    t = CAL.j0 + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="study records need the hash mirror"):
+        rec.record(st, now=t, code_commit="0" * 40, clean=True, utcnow=lambda: t)
+
+
+def test_publication_interrupted_before_its_mirror_copy_then_restored_is_refused(tmp_path, monkeypatch):
+    # review 15 MAJOR-01: local publication done, mirror copy not, then the study folder restored to the day before
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    backup = tmp_path / "backup"
+    day = CAL.j0
+    for i in range(3):
+        tc = day + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(tc), ro, now=tc, lookback=i == 0, max_pages=60, utcnow=lambda: tc)
+        t = day + timedelta(hours=1, minutes=10)
+        if i == 1:
+            shutil.copytree(ro.study, backup)  # the backup before day 2
+            with monkeypatch.context() as m:
+                m.setattr(rec, "mirror_hashes", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+                with pytest.raises(KeyboardInterrupt):
+                    rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+            assert list((ro.study / "hashes" / day.strftime("%Y-%m-%d")).glob("published_*.json"))  # published
+            later = tmp_path / "later"
+            ro.study.rename(later)
+            shutil.copytree(backup, ro.study)  # the restore; no mirror copy of day 2 exists
+            assert not any("only in the mirror" in x for x in rec.mirror_problems(ro, mir))
+        else:
+            rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+            day += DAY
+            continue
+        day += DAY
+        tc = day + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(tc), ro, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)
+        t = day + timedelta(hours=1, minutes=10)
+        assert any("publication intent" in x for x in rec.rollback_evidence(ro, mir))
+        with pytest.raises(rec.RecorderError, match="restored on its own"):
+            rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+        assert not (ro.study / "records" / (day - DAY).strftime("%Y-%m-%d")).exists()  # day 2 not recovered
+        break
+
+
+def test_run_stopped_before_its_marker_is_not_a_rollback(tmp_path, monkeypatch):
+    # an intent whose hash file the study still holds: the run stopped before publishing (D14); the next run goes on
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    tc = CAL.j0 + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(tc), ro, now=tc, lookback=True, max_pages=60, utcnow=lambda: tc)
+    t = CAL.j0 + timedelta(hours=1, minutes=10)
+    with monkeypatch.context() as m:
+        m.setattr(rec, "commit_run", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+    assert list(rec.intent_dir(ro, mir).glob("intent_*.json")) and rec.rollback_evidence(ro, mir) == []
+    t2 = t + timedelta(minutes=5)
+    written = rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2, hash_mirror=mir)
+    assert any(w.name.startswith("published_") for w in written) and rec.rollback_evidence(ro, mir) == []

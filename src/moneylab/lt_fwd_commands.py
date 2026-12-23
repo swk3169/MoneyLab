@@ -161,7 +161,8 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
             f"  inputs: every verified pull under {roots.candles}", f"  code: {commit} clean={clean}",
             f"  writes: {roots.study}/records/<date>/ and hashes/{now.strftime('%Y-%m-%d')}/ (create-new)",
             f"  due weekly quality checks: {roots.study}/quality/<Monday>/ (create-new)",
-            f"  hash mirror: {_mirror(args) or 'none (set --hash-mirror or ' + HASH_MIRROR_ENV + ')'}"]
+            f"  hash mirror: {_mirror(args) or 'none (set --hash-mirror or ' + HASH_MIRROR_ENV + ')'}"
+            f"{' - REQUIRED in study mode (publication intent before the commit marker, D22)' if args.mode == 'study' else ''}"]
     if args.dry_run:
         _print(plan + ["  dry run: no file"])
         return 0

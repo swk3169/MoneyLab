@@ -1421,6 +1421,9 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     now = _now_utc(now)
     if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
         raise RecorderError("records are made only from committed code (a clean worktree, known commit)")
+    if roots.mode == "study" and hash_mirror is None:
+        raise RecorderError("study records need the hash mirror (--hash-mirror or $MONEYLAB_LT_FWD_HASH_MIRROR): its "
+                            "publication intents and copies are the evidence outside the study folder (D22)")
     start_doc, cal = load_start(roots)
     today = _day0(now)
     if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
@@ -1527,11 +1530,46 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
             last = max(done[k] for k in stepping()) if stepping() else max(done.values())
             raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(last)}")
         manifest = write_daily_hashes(roots, utcnow=utcnow)
+        if hash_mirror is not None:  # outside the study folder before the local publication (review 15)
+            written.append(write_publication_intent(roots, manifest, runs, hash_mirror, utcnow=utcnow))
         marker = commit_run(roots, manifest, runs, utcnow=utcnow)
         written += [manifest, marker]
     if hash_mirror is not None:
         written += mirror_hashes(roots, [manifest, marker], hash_mirror)
     return written
+
+
+def intent_dir(roots: Roots, mirror: Path) -> Path:
+    return mirror / roots.study.name / "intents"
+
+
+def write_publication_intent(roots: Roots, manifest: Path, runs: list[list[str]], mirror: Path, *,
+                             utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+    """Create-new, in the hash mirror, after the day's hash file and before the commit marker (D22, review 15):
+    the hash file this run is about to publish (path, SHA-256) and its runs. A publication the study folder later
+    lacks is then visible even if the run stopped before its mirror copies."""
+    t = _now_utc(utcnow())
+    return _create(intent_dir(roots, mirror) / f"intent_{_stamp(t)}.json", _json_bytes(
+        {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "publication_intent", "manifest": _rel(manifest, roots),
+         "manifest_sha256": sha256_file(manifest), "runs": runs, "intent_utc": utc_iso(t)}))
+
+
+def intent_problems(roots: Roots, mirror: Path) -> list[str]:
+    """Publication intents whose hash file the study folder lacks or holds with other bytes. An intent whose hash
+    file is there unchanged is either published (a marker names it) or a run that stopped before its marker
+    (D14: its files are listed later, it never counts); neither is a problem. Unreadable intents are."""
+    out = []
+    for f in _files(intent_dir(roots, mirror), "intent_*.json"):
+        try:
+            doc = _read_json(f)
+            m = _abs(doc["manifest"], roots)
+            ok = m.is_file() and sha256_file(m) == doc["manifest_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            ok, doc = False, {"manifest": "?"}
+        if not ok:
+            out.append(f"{f.name}: the study folder lacks the hash file {doc.get('manifest')} this intent was about "
+                       "to publish, or it differs (publication intent)")
+    return out
 
 
 def mirror_path(roots: Roots, f: Path, mirror: Path) -> Path:
@@ -1563,8 +1601,8 @@ def _refuse_rollback(roots: Roots, mirror: Path | None) -> None:
 
 
 def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
-    """hashes/ files whose mirror copy is missing or differs, and mirror copies whose hashes/ file is missing
-    (a rolled-back hashes/) (R5)."""
+    """hashes/ files whose mirror copy is missing or differs, mirror copies whose hashes/ file is missing
+    (a rolled-back hashes/) (R5), and publication intents the study folder does not hold (D22)."""
     out = []
     base = roots.study / "hashes"
     for f in _files(base, "*.json"):
@@ -1578,7 +1616,7 @@ def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
         if not (base / m.relative_to(mbase)).is_file():
             out.append(f"{_rel(base / m.relative_to(mbase), roots)}: only in the mirror (hashes/ lost or rolled "
                        "back)")
-    return out
+    return out + intent_problems(roots, mirror)
 
 
 def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, before: lf.CellState,
