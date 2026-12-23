@@ -345,11 +345,15 @@ def guarded_candle_client(timeout: float, user_agent: str,
 
 
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
-            utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None) -> list[dict[str, Any]]:
+            utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None,
+            hash_mirror: Path | None = None) -> list[dict[str, Any]]:
     """Daily collection (or one --refill). A refill after the final check runs under the study lock from the
     state check to its done record, so the final recheck and the final report cannot run while it is open
     (review 7 MINOR-03); ordinary collection does not take the lock."""
     check_collect_time(now, lookback=lookback or refill is not None)
+    if (roots.study / "start.json").is_file() and now >= load_start(roots)[1].j0 + FINAL_AFTER \
+            and (problem := boundary_problem(roots, hash_mirror)):
+        raise RecorderError(problem)
     if refill is not None and (roots.study / "start.json").is_file() \
             and latest_quality(roots, "final", "final") is not None:
         with StudyLock(roots):
@@ -572,24 +576,29 @@ def latest_quality(roots: Roots, label: str, kind: str) -> tuple[Path, dict[str,
 
 def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
                   r_day: datetime | None = None, monday: datetime | None = None,
-                  code_commit: str = "unknown", clean: bool = False) -> tuple[Path, dict[str, Any]]:
+                  code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
+                  ) -> tuple[Path, dict[str, Any]]:
     """See _write_quality. The final checks hold the study lock (they cannot overlap a final refill or the
     final report, review 7 MINOR-03); the weekly and recheck kinds run inside or beside a record run as before."""
     if kind in ("final", "final_recheck"):
         with StudyLock(roots):
             return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
-                                  code_commit=code_commit, clean=clean)
+                                  code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
     return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday, code_commit=code_commit,
                           clean=clean)
 
 
 def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
                    r_day: datetime | None = None, monday: datetime | None = None,
-                   code_commit: str = "unknown", clean: bool = False) -> tuple[Path, dict[str, Any]]:
+                   code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
+                   ) -> tuple[Path, dict[str, Any]]:
     """One quality check record (create-new) under <study>/quality/<label>/<kind>_<stamp>.json with its data set
     (every complete pull finished before `now`), the window and Q1 - Q7. A recheck follows a weekly check of the
     same Monday (stop rule 1: re-collect once, check once more); final_recheck follows the final check once."""
     now = _now_utc(now)
+    if kind == "recheck" and latest_quality(roots, "final", "final") is not None:
+        raise RecorderError("the final check has started: no weekly recheck after it (D17); a confirmation still "
+                            "open is decided by the final check")
     if kind not in QUALITY_KINDS:
         raise RecorderError(f"quality kind must be one of {QUALITY_KINDS}")
     if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
@@ -657,6 +666,14 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
         if extra_refills:  # only the one authorized refill joins the initial data set
             raise RecorderError(f"integrity: refill pulls not of the recorded final re-collection: "
                                 f"{sorted(extra_refills)}")
+    if kind == "final":  # the boundary outside the study folder first (user's decision 2026-12-23)
+        if hash_mirror is None:
+            raise RecorderError(str(boundary_problem(roots, None)))
+        write_final_boundary(roots, hash_mirror, now)
+    if kind == "final_recheck" and (problem := boundary_problem(roots, hash_mirror)):
+        raise RecorderError(problem)
+    if kind == "final_recheck" and hash_mirror is not None and read_boundary(roots, hash_mirror) is None:
+        raise RecorderError("the final-check boundary is missing from the hash mirror: the user reconciles (D17)")
     res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
            "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
@@ -761,6 +778,50 @@ def _reserved_time(f: Path) -> datetime:
     if m:
         return datetime.strptime(m.group(1), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
     return datetime.min.replace(tzinfo=UTC)
+
+
+FINAL_BOUNDARY = "final_boundary.json"
+
+
+def boundary_path(roots: Roots, mirror: Path) -> Path:
+    """The final-check boundary in the hash mirror (R5 folder, outside the study folder; user's decision
+    2026-12-23 after review 13): one create-new file per study."""
+    return mirror / roots.study.name / "final" / FINAL_BOUNDARY
+
+
+def read_boundary(roots: Roots, mirror: Path) -> dict[str, Any] | None:
+    f = boundary_path(roots, mirror)
+    return _read_json(f) if f.is_file() else None
+
+
+def write_final_boundary(roots: Roots, mirror: Path, cutoff: datetime) -> Path:
+    """Written before the initial final check is evaluated: the study, its start record and the check's input
+    cutoff. A study folder restored to before the final check cannot then collect or check again."""
+    try:
+        return _create(boundary_path(roots, mirror), _json_bytes(
+            {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "final_boundary",
+             "start_record_sha256": sha256_file(roots.study / "start.json"), "input_cutoff_utc": cutoff.isoformat()}))
+    except FileExistsError as exc:
+        raise RecorderError("the final check has started (its boundary is in the hash mirror); the study folder "
+                            "lacks it or it ran before: the user reconciles the evidence (D17)") from exc
+
+
+def boundary_problem(roots: Roots, mirror: Path | None) -> str | None:
+    """After the final-collection time: the hash mirror is required, and a boundary there whose final check
+    the study folder lacks (the folder restored on its own) stops collection, a new final check and reports."""
+    if mirror is None:
+        return (f"after J0 + 365 d 01:05 the hash mirror is required (--hash-mirror or ${'MONEYLAB_LT_FWD_HASH_MIRROR'})"
+                " for the final-check boundary")
+    b = read_boundary(roots, mirror)
+    if b is None:
+        return None
+    if b.get("study") != lf.STUDY_ID or b.get("start_record_sha256") != sha256_file(roots.study / "start.json"):
+        return "the final-check boundary in the hash mirror belongs to another study or start record"
+    first = latest_quality(roots, "final", "final")
+    if first is None or first[1].get("input_cutoff_utc") != b.get("input_cutoff_utc"):
+        return ("the final check has started (its boundary is in the hash mirror) but the study folder lacks that "
+                "final check (restored on its own?): the user reconciles the evidence (D17)")
+    return None
 
 
 def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
@@ -1860,6 +1921,7 @@ def bucket_arrivals(roots: Roots, before: datetime) -> dict[tuple[str, datetime]
     return out
 
 
+LEDGER_METADATA = frozenset({"recorded_utc", "run_utc", "recovered", "recovery_run_date"})
 LOOKBACK_FOR = {"A": 200, "B": 61}  # daily closes a decision reads (prereg: 200 / 61 consecutive closes)
 
 
@@ -1875,11 +1937,16 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
     first-decision check D12). These are candidates for a cause, not a verified one."""
     timed = bool(daily) and isinstance(next(iter(daily.values())), tuple)
     def view(r: dict[str, Any]) -> dict[str, Any]:
-        d, f, m = r.get("decision", {}), r.get("e0_fill", r.get("fill", {})), r.get("measure", {})
-        fill = f.get("fill") or {}
-        return {"decision": [d.get("result"), d.get("new"), d.get("target")],
-                "e0_fill": [f.get("status"), fill.get("fill_bar_start"), fill.get("exec_price")],
-                "equity": m.get("equity")}
+        # every field of the decision, the E0 fill and the measurement (review 13 MINOR-01), without the
+        # operational metadata of when and by which run a record was made (LEDGER_METADATA)
+        def strip(x: Any) -> Any:
+            if isinstance(x, dict):
+                return {k: strip(v) for k, v in x.items() if k not in LEDGER_METADATA}
+            if isinstance(x, list):
+                return [strip(v) for v in x]
+            return x
+        return {"decision": strip(r.get("decision", {})), "e0_fill": strip(r.get("e0_fill", r.get("fill", {}))),
+                "measure": strip(r.get("measure", {}))}
     out: list[dict[str, Any]] = []
     first_diff: str | None = None
     for r in final:
@@ -1911,14 +1978,16 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
 
 
 def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
-                       declaration: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+                       declaration: dict[str, Any], hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
     """See _write_final_report; under the study lock, so it cannot run during a final refill or check."""
     with StudyLock(roots):
-        return _write_final_report(roots, now=now, code_commit=code_commit, clean=clean, declaration=declaration)
+        return _write_final_report(roots, now=now, code_commit=code_commit, clean=clean, declaration=declaration,
+                                   hash_mirror=hash_mirror)
 
 
 def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
-                       declaration: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+                        declaration: dict[str, Any], hash_mirror: Path | None = None
+                        ) -> tuple[Path, dict[str, Any]]:
     """The final judgment (once): the final ledger on the final check's data set (verified pull hashes), metrics
     of every cell, B5, f*, G2, G3, P1 - P4, NOT_EVALUABLE conditions and grades. Refused until the candidates'
     records reach J0 + 364 (missed dates recovered), while a weekly risk confirmation is unresolved, and while
@@ -1961,6 +2030,9 @@ def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean:
         raise RecorderError(f"G4: committed runs do not replay ({len(g4['mismatches'])}: "
                             f"{g4['mismatches'][:3]}); the final report runs from the study's code commit and "
                             "grades nothing while any run differs")
+    if (problem := boundary_problem(roots, hash_mirror)) or read_boundary(roots, hash_mirror) is None:  # type: ignore[arg-type]
+        raise RecorderError(problem or "the final-check boundary is missing from the hash mirror: the user "
+                            "reconciles the evidence first (D17)")
     inputs = check_inputs(roots, q)
     if q["kind"] == "final_recheck" and (lost_first := recheck_lost_inputs(
             roots, {x["dir"]: x["pull_json_sha256"] for x in inputs.pulls})):

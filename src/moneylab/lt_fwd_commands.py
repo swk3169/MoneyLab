@@ -141,7 +141,8 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
     client: UpbitCandleClient = rec.fixture_candle_client(now) if fixture else rec.guarded_candle_client(
         settings.http_timeout, settings.user_agent)
     for r in rec.collect(client, roots, now=now, lookback=args.lookback, max_pages=args.max_pages,
-                         utcnow=lambda: datetime.now(UTC), refill=refill):  # type: ignore[arg-type]
+                         utcnow=lambda: datetime.now(UTC), refill=refill,  # type: ignore[arg-type]
+                         hash_mirror=_mirror(args)):
         print(f"  {r['interval']}: {r['candles']} candles in {r['dir']}")
     return 0
 
@@ -176,7 +177,8 @@ def cmd_quality(args: argparse.Namespace, settings: Any) -> int:
     commit, clean = _git_state()
     cal = None if args.kind == "readiness" else rec.load_start(roots)[1]
     path, doc = rec.write_quality(roots, args.kind, now=now, cal=cal, r_day=_day(args.r_day),
-                                  monday=_day(args.monday), code_commit=commit, clean=clean)
+                                  monday=_day(args.monday), code_commit=commit, clean=clean,
+                                  hash_mirror=_mirror(args))
     print(f"{lf.STUDY_ID} quality {args.kind} {doc['label']} window {doc['window'][0]} .. {doc['window'][1]}: "
           f"{doc['status']} (failed {doc['failed'] or 'none'}, refillable {doc['refillable']})")
     for k in ("Q1", "Q2", "Q3", "Q4", "Q6", "Q7"):
@@ -226,7 +228,8 @@ def cmd_report(args: argparse.Namespace, settings: Any) -> int:
         ambiguities = json.loads(args.ambiguities.read_text(encoding="utf-8")) if args.ambiguities else []
         declaration = {"peeked_before_j0": args.peeked_before_j0 == "yes",
                        "user_stopped_after_quality_alert": args.user_stopped == "yes", "ambiguities": ambiguities}
-        path, doc = rec.write_final_report(roots, now=now, code_commit=commit, clean=clean, declaration=declaration)
+        path, doc = rec.write_final_report(roots, now=now, code_commit=commit, clean=clean, declaration=declaration,
+                                           hash_mirror=_mirror(args))
         print(f"{lf.STUDY_ID} final report: {path}")
         for c, g in doc["grades"].items():
             print(f"  {c}: {g['grade']}" + (f" ({g['grade_reason']})" if g["grade_reason"] else ""))
@@ -262,6 +265,7 @@ def register(sub: Any) -> None:
     p.add_argument("--refill-end", default=None, help="YYYY-MM-DD (exclusive)")
     p.add_argument("--dry-run", action="store_true")
     roots_args(p)
+    p.add_argument("--hash-mirror", default=None, help=f"the hash mirror with the final-check boundary (default: ${HASH_MIRROR_ENV})")
     p.set_defaults(func=cmd_collect)
     p = sub.add_parser("lt-fwd-record", help="LT-FWD-01: daily records, end state and hash file (offline)")
     p.add_argument("--mode", choices=rec.MODES, required=True)
@@ -275,6 +279,7 @@ def register(sub: Any) -> None:
     p.add_argument("--monday", default=None, help="weekly / recheck: the Monday YYYY-MM-DD")
     p.add_argument("--r-day", default=None, help="readiness: R as YYYY-MM-DD")
     roots_args(p)
+    p.add_argument("--hash-mirror", default=None, help=f"the hash mirror with the final-check boundary (default: ${HASH_MIRROR_ENV})")
     p.set_defaults(func=cmd_quality)
     p = sub.add_parser("lt-fwd-status", help="LT-FWD-01: alerts to report now (offline, read-only)")
     p.add_argument("--mode", choices=rec.MODES, required=True)
@@ -301,4 +306,5 @@ def register(sub: Any) -> None:
     p.add_argument("--ambiguities", type=Path, default=None,
                    help="final: the interpretation list of 알려진 한계 2 (JSON list); a non-empty list is refused")
     roots_args(p)
+    p.add_argument("--hash-mirror", default=None, help=f"the hash mirror with the final-check boundary (default: ${HASH_MIRROR_ENV})")
     p.set_defaults(func=cmd_report)

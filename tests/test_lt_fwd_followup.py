@@ -292,17 +292,18 @@ def test_interim_report_waits_for_mt_and_is_written_once(study, tmp_path, monkey
 
 
 def test_final_report_needs_the_final_check_and_a_recheck_after_missing_candles(study, tmp_path):
+    mir = tmp_path / "mirror"  # the hash mirror with the final-check boundary
     ro, _, _ = study
     other = rec.Roots(ro.raw, tmp_path / "p", "fixture")
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     now = CAL.j0 + 366 * DAY
     kw = {"now": now, "code_commit": "0" * 40, "clean": False}
     with pytest.raises(rec.RecorderError, match="declaration"):
-        rec.write_final_report(other, declaration={"peeked_before_j0": False}, **kw)
+        rec.write_final_report(other, declaration={"peeked_before_j0": False}, **kw, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="interpretation list"):
-        rec.write_final_report(other, declaration=DECL | {"ambiguities": [{"section": "x"}]}, **kw)
+        rec.write_final_report(other, declaration=DECL | {"ambiguities": [{"section": "x"}]}, **kw, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="no final quality check"):
-        rec.write_final_report(other, declaration=DECL, **kw)
+        rec.write_final_report(other, declaration=DECL, **kw, hash_mirror=mir)
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
     q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
@@ -310,19 +311,20 @@ def test_final_report_needs_the_final_check_and_a_recheck_after_missing_candles(
     # no candidate's risk confirmation is the final check: the final data are frozen, no re-collection
     assert rec.final_collection_state(other, CAL) == rec.FINAL_FROZEN
     with pytest.raises(rec.RecorderError, match="allowed only once"):
-        rec.write_quality(other, "final_recheck", now=now, cal=CAL)
+        rec.write_quality(other, "final_recheck", now=now, cal=CAL, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="no committed record"):
-        rec.write_final_report(other, declaration=DECL, **kw)
+        rec.write_final_report(other, declaration=DECL, **kw, hash_mirror=mir)
     assert rec.final_quality(other)[0] == q
     t = datetime(2027, 6, 12, 1, 10, tzinfo=UTC)
     with pytest.raises(rec.RecorderError, match="final check has started"):
-        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, hash_mirror=mir)
 
 
 DECL = {"peeked_before_j0": False, "user_stopped_after_quality_alert": False, "ambiguities": []}
 
 
 def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_path, monkeypatch):
+    mir = tmp_path / "mirror"  # the hash mirror with the final-check boundary
     ro, _, _ = study
     other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
@@ -330,27 +332,28 @@ def test_final_refill_is_open_only_for_a_pending_final_confirmation(study, tmp_p
     q.parent.mkdir(parents=True)
     q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [],
                                    "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    rec.write_final_boundary(other, mir, datetime(2027, 6, 12, 2, tzinfo=UTC))  # as the final check does
     pending = lf.state_to_doc(lf.CellState.initial("A", "E0")) | {"risk": lf.RISK_STOP_PENDING,
                                                                     "risk_check": "final"}
     monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_OPEN
     t = datetime(2027, 6, 12, 1, 10, tzinfo=UTC)
     with pytest.raises(rec.RecorderError, match="final check has started"):  # only a --refill
-        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="re-collect once"):
-        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="after the one final re-collection"):  # no recheck before it
-        rec.write_quality(other, "final_recheck", now=t, cal=CAL)
+        rec.write_quality(other, "final_recheck", now=t, cal=CAL, hash_mirror=mir)
     rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
-    rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
     with pytest.raises(rec.RecorderError, match="re-collect once"):  # review 3 MAJOR-01: recheck first
-        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL, hash_mirror=mir)
     assert not (other.study / "reports").exists()
     t2 = t + timedelta(minutes=10)
     with pytest.raises(rec.RecorderError, match="final check has started"):  # the refill is used
-        rec.collect(candle_client(t2), other, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, refill=rng)
-    rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
+        rec.collect(candle_client(t2), other, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, refill=rng, hash_mirror=mir)
+    rec.write_quality(other, "final_recheck", now=t2, cal=CAL, hash_mirror=mir)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_FROZEN  # once only
 
 
@@ -372,21 +375,22 @@ def test_interrupted_final_refill_uses_the_exception(study, tmp_path, monkeypatc
 
 
 def test_final_check_refuses_refills_after_the_final_time_and_needs_coverage(tmp_path):
+    mir = tmp_path / "mirror"  # the hash mirror with the final-check boundary
     ro = roots(tmp_path)
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
     t = CAL.j0 + 365 * DAY + timedelta(hours=1, minutes=10)
     rec.collect(candle_client(t), ro, now=t, lookback=False, max_pages=5, utcnow=lambda: t,
-                refill=(CAL.j0 + 300 * DAY, CAL.j0 + 302 * DAY))
+                refill=(CAL.j0 + 300 * DAY, CAL.j0 + 302 * DAY), hash_mirror=mir)
     # a refill after the final-collection time is not the quality-only collection and no done record lists it
     with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
-        rec.write_quality(ro, "final", now=t + timedelta(minutes=5), cal=CAL)
+        rec.write_quality(ro, "final", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir)
     clean = roots(tmp_path / "b")
     rec.create_start(clean, R_DAY, now=R_DAY, code_commit="0" * 40)
     with pytest.raises(rec.RecorderError, match="quality-only collection"):
-        rec.write_quality(clean, "final", now=t + timedelta(minutes=5), cal=CAL)
+        rec.write_quality(clean, "final", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir / "b")
     t2 = t + timedelta(minutes=10)
-    rec.collect(candle_client(t2), clean, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2)
-    _, q = rec.write_quality(clean, "final", now=t2 + timedelta(minutes=5), cal=CAL)
+    rec.collect(candle_client(t2), clean, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, hash_mirror=mir / "b")
+    _, q = rec.write_quality(clean, "final", now=t2 + timedelta(minutes=5), cal=CAL, hash_mirror=mir / "b")
     assert q["kind"] == "final"
 
 
@@ -570,17 +574,19 @@ def test_final_check_stops_on_lost_committed_evidence(study, tmp_path):
 
 
 def test_final_recheck_keeps_the_initial_final_inputs_and_one_reservation(study, tmp_path, monkeypatch):
+    mir = tmp_path / "mirror"  # the hash mirror with the final-check boundary
     # review 6 MAJOR-01 and MINOR-02
     other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
     rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
     t0 = CAL.j0 + 300 * DAY + timedelta(hours=1, minutes=6)
-    rec.collect(candle_client(t0), other, now=t0, lookback=False, max_pages=5, utcnow=lambda: t0)
+    rec.collect(candle_client(t0), other, now=t0, lookback=False, max_pages=5, utcnow=lambda: t0, hash_mirror=mir)
     pull = sorted(d for d in other.candles.iterdir() if (d / "pull.json").is_file())[0]
     first = {"dir": pull.name, "pull_json_sha256": rec.sha256_file(pull / "pull.json")}
     q = other.study / "quality" / "final" / "final_20270612T020000000000Z.json"
     q.parent.mkdir(parents=True)
     q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.INVALID, "refillable": True, "inputs": [first],
                                    "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    rec.write_final_boundary(other, mir, datetime(2027, 6, 12, 2, tzinfo=UTC))  # as the final check does
     pending = lf.state_to_doc(lf.CellState.initial("A", "E0")) | {"risk": lf.RISK_STOP_PENDING,
                                                                     "risk_check": "final"}
     monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
@@ -588,19 +594,19 @@ def test_final_recheck_keeps_the_initial_final_inputs_and_one_reservation(study,
     rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
     with monkeypatch.context() as m:  # two overlapping invocations that both saw the exception open
         m.setattr(rec, "final_collection_state", lambda *a: rec.FINAL_REFILL_OPEN)
-        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
         with pytest.raises(rec.RecorderError, match="already reserved"):
-            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
     t2 = t + timedelta(minutes=10)
     moved = tmp_path / "moved"
     pull.rename(moved)
     try:
         with pytest.raises(rec.RecorderError, match="initial final check"):
-            rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
+            rec.write_quality(other, "final_recheck", now=t2, cal=CAL, hash_mirror=mir)
     finally:
         moved.rename(pull)
-    _, rq = rec.write_quality(other, "final_recheck", now=t2, cal=CAL)
+    _, rq = rec.write_quality(other, "final_recheck", now=t2, cal=CAL, hash_mirror=mir)
     assert first["dir"] in {x["dir"] for x in rq["inputs"]}
 
 
@@ -694,6 +700,7 @@ def test_final_report_needs_every_committed_run_to_replay(study, monkeypatch):
 
 
 def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_path, monkeypatch):
+    mir = tmp_path / "mirror"  # the hash mirror with the final-check boundary
     # review 10 MAJOR-01: reserved, refill pulls exist, done record gone (stopped mid-refill or a partial restore)
     ro, _, _ = study
     other = rec.Roots(tmp_path / "own", tmp_path / "p", "fixture")  # no refill pulls of other tests
@@ -707,18 +714,18 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
     monkeypatch.setattr(rec, "cell_checkpoints", lambda roots_, *a: {"A/E0": (None, "x", pending)})
     t = datetime(2027, 6, 14, 1, 10, tzinfo=UTC)  # a pull time no other test of the shared study uses
     rng = (datetime(2027, 6, 1, tzinfo=UTC), datetime(2027, 6, 3, tzinfo=UTC))
-    rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+    rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     (done,) = rec.quality_files(other, "final", rec.REFILL_DONE)
     kept = tmp_path / "done.bak"
     done.rename(kept)
     try:
         assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
         with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
-            rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL)
+            rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL, hash_mirror=mir)
         with pytest.raises(rec.RecorderError, match="after the one final re-collection"):
-            rec.write_quality(other, "final_recheck", now=t + timedelta(minutes=5), cal=CAL)
+            rec.write_quality(other, "final_recheck", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir)
         with pytest.raises(rec.RecorderError, match="final check has started"):
-            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+            rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     finally:
         kept.rename(done)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
@@ -730,14 +737,14 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
         f.rename(gone / f.name)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED  # no second refill
     with pytest.raises(rec.RecorderError, match="final check has started"):
-        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     # review 12 MAJOR-01: restored to before the initial final check too: no new final check, no refill
     q.rename(gone / q.name)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
     with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
-        rec.write_quality(other, "final", now=t + timedelta(minutes=5), cal=CAL)
+        rec.write_quality(other, "final", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="final check has started"):
-        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng)
+        rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
 
 
 def test_final_report_gate_refuses_on_a_g4_mismatch(tmp_path, monkeypatch):
@@ -790,3 +797,53 @@ def test_cancel_hold_survives_an_interrupted_run(tmp_path, monkeypatch):
     assert any(a["kind"] == "HOLD" for a in rec.status_report(ro, now=t + timedelta(hours=1))["alerts"])
     with pytest.raises(rec.RecorderError, match="hold exists"):
         rec.write_final_report(ro, now=CAL.j0 + 366 * DAY, code_commit="0" * 40, clean=False, declaration=DECL)
+
+
+def test_final_boundary_stops_a_study_restored_to_before_the_final_check(tmp_path):
+    # review 13 MAJOR-01: no refill and no pending confirmation; the study folder restored on its own
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    t = CAL.j0 + 365 * DAY + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="hash mirror is required"):
+        rec.collect(candle_client(t), ro, now=t, lookback=False, max_pages=5, utcnow=lambda: t)
+    rec.collect(candle_client(t), ro, now=t, lookback=False, max_pages=5, utcnow=lambda: t, hash_mirror=mir)
+    with pytest.raises(rec.RecorderError, match="hash mirror is required"):
+        rec.write_quality(ro, "final", now=t + timedelta(minutes=5), cal=CAL)
+    path, q = rec.write_quality(ro, "final", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir)
+    boundary = rec.read_boundary(ro, mir)
+    assert boundary is not None and boundary["input_cutoff_utc"] == q["input_cutoff_utc"]
+    assert rec.boundary_problem(ro, mir) is None
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    path.rename(gone / path.name)  # the restore: the final check is gone, the raw pulls and the mirror stay
+    t2 = t + timedelta(minutes=20)
+    with pytest.raises(rec.RecorderError, match="final check has started"):
+        rec.collect(candle_client(t2), ro, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, hash_mirror=mir)
+    with pytest.raises(rec.RecorderError, match="final check has started"):
+        rec.write_quality(ro, "final", now=t2, cal=CAL, hash_mirror=mir)
+    with pytest.raises(rec.RecorderError):
+        rec.write_final_report(ro, now=t2, code_commit="0" * 40, clean=False, declaration=DECL, hash_mirror=mir)
+    assert sorted(f.name for f in (ro.study / "quality" / "final").iterdir()) == []
+
+
+def test_weekly_recheck_is_refused_after_the_final_check(tmp_path):
+    # review 13 MINOR-02 (D17)
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    q = ro.study / "quality" / "final" / "final_20270612T020000000000Z.json"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(rec._json_bytes({"kind": "final", "status": ev.PASS, "refillable": False, "inputs": [],
+                                   "input_cutoff_utc": "2027-06-12T02:00:00+00:00"}))
+    with pytest.raises(rec.RecorderError, match="no weekly recheck after it"):
+        rec.write_quality(ro, "recheck", now=datetime(2027, 6, 12, 3, tzinfo=UTC), cal=CAL, monday=MONDAY)
+
+
+def test_ledger_differences_report_every_decision_field_but_not_run_metadata():
+    # review 13 MINOR-01: the same target with another signal value is a difference
+    day = "2027-01-04T00:00:00Z"
+    base = {"record_date": day, "decision": {"result": "HOLD", "new": None, "target": 1.0, "signal": 0.5},
+            "e0_fill": {"status": "NONE", "fill": None}, "measure": {"equity": 1.0}}
+    other = base | {"decision": base["decision"] | {"signal": 0.6}}
+    assert [d["fields"] for d in rec.ledger_differences({day: base}, [other])] == [["decision"]]
+    late = base | {"recorded_utc": "2027-01-05T01:10:00Z", "decision": base["decision"] | {"run_utc": "x"}}
+    assert rec.ledger_differences({day: base}, [late]) == []
