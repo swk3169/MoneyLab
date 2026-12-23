@@ -359,27 +359,32 @@ def _monthly(rows: Sequence[Any], r: Sequence[float]) -> dict[str, float]:
 
 
 def intraday_drawdown(run: CellRun, hourly: BarSeries) -> dict[str, Any]:
-    """Report only ("지표": 장중 낙폭): the largest fall from the running peak of measured equity to the value of
-    the held quantity at the lowest hourly low between two measurements (cash plus quantity x low)."""
+    """Report only ("지표": 장중 낙폭): the largest fall from the running peak of measured equity to cash plus BTC at
+    an hourly low. Holdings are those in effect at each hourly bar's start: a fill whose time is at or before
+    the bar start counts, a fill inside the bar counts from the next bar (review 2 MINOR-09)."""
     levels = equity_levels(run)
+    rows = run.ledger.daily
+    trades = sorted((t for t in run.ledger.trades if not t.virtual), key=lambda t: t.fill_time)
+    if not rows:
+        return {"intraday_mdd": None, "measure_time": None, "basis": "no measurement"}
     peak, worst, at = levels[0], 0.0, None
-    prev_t = None
-    for d, level in zip(run.ledger.daily, levels[1:]):
-        if prev_t is not None and d.quantity > 0:
-            t = prev_t
-            lows = []
-            while t < d.ref_time:
-                b = hourly.at_start(t)
-                if b is not None:
-                    lows.append(b.low)
-                t += HOUR
-            if lows:
-                low = float(d.cash + d.quantity * min(lows))
-                if peak > 0 and 1 - low / peak > worst:
-                    worst, at = 1 - low / peak, utc_iso(d.ref_time)
+    cash, qty = run.capital, Decimal(0)
+    ti = 0
+    t = rows[0].ref_time - DAY
+    for d, level in zip(rows, levels[1:]):
+        while t < d.ref_time:
+            while ti < len(trades) and trades[ti].fill_time <= t:
+                cash, qty = trades[ti].cash_after, trades[ti].qty_after
+                ti += 1
+            b = hourly.at_start(t)
+            if b is not None and qty > 0 and peak > 0:
+                v = float(cash + qty * b.low)
+                if 1 - v / peak > worst:
+                    worst, at = 1 - v / peak, utc_iso(t)
+            t += HOUR
         peak = max(peak, level)
-        prev_t = d.ref_time
-    return {"intraday_mdd": worst, "measure_time": at, "basis": "hourly low of held days, reference only"}
+    return {"intraday_mdd": worst, "bar_start": at, "basis": "hourly low with holdings at the bar start, "
+            "reference only"}
 
 
 def mdd_path(run: CellRun) -> list[tuple[datetime, float]]:

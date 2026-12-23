@@ -878,7 +878,7 @@ def test_cli_registration_econ_fwd_commands():
                 # added later by LT-FWD-01 (lt_fwd_commands.register)
                 "lt-fwd-init", "lt-fwd-snapshot", "lt-fwd-collect", "lt-fwd-record",
                 # added by the LT-FWD-01 follow-up (quality checks, alerts, reports)
-                "lt-fwd-quality", "lt-fwd-status", "lt-fwd-report"}
+                "lt-fwd-quality", "lt-fwd-status", "lt-fwd-report", "lt-fwd-hold"}
     assert set(sub.choices) == existing | names  # the earlier command list is unchanged; only the 8 are added
 
 

@@ -359,8 +359,8 @@ def test_confirmation_pass_cancels_and_rewatches_after_the_window():
     # the corrected path crosses 30 % after the window: a new pending stop with the new first exceedance
     assert st.risk == lf.RISK_STOP_PENDING and st.risk_exceed_time == cur.risk_exceed_time
     assert st.deferred == "g1_missing_3_consecutive"  # still held: the new pending stop decides it
-    # corrections: the dates after the window's last signal day (check end - 2 d), i.e. record dates >= the Monday
-    assert min(extra["corrections"]) == lf.utc_iso(_monday(CAL.j0 + 35 * DAY))
+    # corrections: the whole corrected version, J0 (signal day D_0) .. the last record date (review 2 MINOR-08)
+    assert min(extra["corrections"]) == lf.utc_iso(CAL.j0)
     assert max(extra["corrections"]) == lf.utc_iso(CAL.j0 + 70 * DAY)
 
 

@@ -7,6 +7,7 @@
     lt-fwd-quality   --mode M --kind readiness|weekly|recheck|final|final_recheck [--monday | --r-day]
     lt-fwd-status    --mode M [--hash-mirror DIR] [--json]           alerts; exit 2 when there is one
     lt-fwd-report    --mode M (--interim 90|180|270 | --final)       reports (offline, create-new)
+    lt-fwd-hold      --mode M --candidate A|B --reason TEXT --interpretations FILE   user hold (D18)
 
 --dry-run prints what the step would request or write and does neither. A live step sends only GET requests to
 the public endpoints /v1/orderbook and /v1/candles/*; there is no key, order or account call anywhere here.
@@ -203,6 +204,16 @@ def cmd_status(args: argparse.Namespace, settings: Any) -> int:
     return 2 if rep_["alerts"] else 0
 
 
+def cmd_hold(args: argparse.Namespace, settings: Any) -> int:
+    roots = _roots(args, settings, args.mode)
+    commit, clean = _git_state()
+    path = rec.write_hold(roots, args.candidate, reason=args.reason, interpretations=args.interpretations,
+                          now=datetime.now(UTC), code_commit=commit, clean=clean)
+    print(f"{lf.STUDY_ID} hold for {args.candidate}: {path} (its risk confirmation is not applied while held; the "
+          "final report refuses until the user's interpretation procedure)")
+    return 0
+
+
 def cmd_report(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     now = datetime.now(UTC)
@@ -271,6 +282,13 @@ def register(sub: Any) -> None:
     p.add_argument("--json", action="store_true")
     roots_args(p)
     p.set_defaults(func=cmd_status)
+    p = sub.add_parser("lt-fwd-hold", help="LT-FWD-01: user hold of a disputed risk confirmation (create-new)")
+    p.add_argument("--mode", choices=rec.MODES, required=True)
+    p.add_argument("--candidate", choices=lf.CANDIDATES, required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--interpretations", type=Path, required=True, help="JSON list of the interpretations")
+    roots_args(p)
+    p.set_defaults(func=cmd_hold)
     p = sub.add_parser("lt-fwd-report", help="LT-FWD-01: interim or final report (offline, create-new)")
     p.add_argument("--mode", choices=rec.MODES, required=True)
     g = p.add_mutually_exclusive_group(required=True)
