@@ -1137,3 +1137,65 @@ def test_start_record_is_journaled_and_needs_the_mirror_in_study_mode(tmp_path):
     start.unlink()  # a restore to before the start record
     with pytest.raises(rec.RecorderError, match="restored on its own"):
         rec.create_start(st, R_DAY + DAY, now=R_DAY + DAY, code_commit="0" * 40, hash_mirror=mir)
+
+
+def test_unreadable_pull_json_refuses_the_recheck_instead_of_excluding_it(tmp_path, monkeypatch):
+    # review 18 MAJOR-01: a transient read error must not consume the one recheck
+    other = rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    now = MONDAY + DAY + timedelta(hours=3)
+    _, weekly = rec.write_quality(other, "weekly", now=now, cal=CAL, monday=MONDAY)
+    assert weekly["status"] == ev.INVALID
+    tc = MONDAY + DAY + timedelta(hours=2, minutes=10)  # the refill (an ordinary collection here)
+    (pulled,) = rec.collect(candle_client(tc), other, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)[:1]
+    real = Path.read_text
+
+    def held(self, *a, **k):
+        if self.name == "pull.json" and self.parent.name == pulled["dir"]:
+            raise PermissionError(13, "held by another process", str(self))
+        return real(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", held)
+        with pytest.raises(rec.RecorderError, match="cannot read pull.json"):
+            rec.write_quality(other, "recheck", now=now + timedelta(seconds=1), cal=CAL, monday=MONDAY)
+    assert rec.latest_quality(other, MONDAY.strftime("%Y-%m-%d"), "recheck") is None  # no recheck consumed
+    _, recheck = rec.write_quality(other, "recheck", now=now + timedelta(seconds=2), cal=CAL, monday=MONDAY)
+    assert pulled["dir"] in {x["dir"] for x in recheck["inputs"]}  # the refill is in the one recheck
+
+
+def test_journal_scan_ignores_unpublished_temp_files_and_stops_on_unlistable_folders(tmp_path, monkeypatch):
+    # review 18 MINOR-01 and MINOR-02
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    temp = rec.journal_dir(ro, mir) / "holds" / ".hold_A_20260611T030000000000Z.json.abcd.tmp"
+    temp.parent.mkdir(parents=True)
+    temp.write_bytes(b"{")  # killed while writing the journal copy, before its link
+    assert rec.journal_problems(ro, mir) == []
+    real = rec.os.walk
+
+    def walk(top, *a, onerror=None, **k):
+        if onerror is not None:
+            onerror(PermissionError(13, "cannot list", str(temp.parent)))
+        return real(top, *a, **k)
+
+    monkeypatch.setattr(rec.os, "walk", walk)
+    with pytest.raises(rec.RecorderError, match="cannot list"):
+        rec.journal_problems(ro, mir)
+
+
+def test_unreadable_pull_json_stops_the_daily_inputs_too(tmp_path, monkeypatch):
+    # review 18 MAJOR-01, the same rule for a record run's inputs: no silent exclusion of a completed pull
+    other = rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
+    tc = CAL.j0 + timedelta(hours=1, minutes=6)
+    (pulled,) = rec.collect(candle_client(tc), other, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)[:1]
+    real = Path.read_text
+
+    def held(self, *a, **k):
+        if self.name == "pull.json" and self.parent.name == pulled["dir"]:
+            raise PermissionError(13, "held by another process", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", held)
+    with pytest.raises(rec.RecorderError, match="cannot read pull.json"):
+        rec.load_inputs(other, before=tc + timedelta(hours=1))

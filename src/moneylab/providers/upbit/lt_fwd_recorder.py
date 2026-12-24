@@ -57,7 +57,7 @@ from moneylab.providers.upbit.candle_store import (
 )
 from moneylab.providers.upbit.candles import UpbitCandleClient, pull_candles
 from moneylab.providers.upbit.endpoints import REST_BASE_URL
-from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file, sha256_of
+from moneylab.storage.atomic import TMP_SUFFIX, CreateNewError, atomic_create_new_bytes, sha256_file, sha256_of
 
 SCHEMA = "moneylab.lt_fwd_01.recorder/1"
 MODES = ("trial", "study", "fixture")  # trial = DRY_RUN before R; study = from R; fixture = synthetic, offline
@@ -406,7 +406,9 @@ def journal_problems(roots: Roots, mirror: Path) -> list[str]:
     on its own (or a run was killed between the two writes; the user reconciles either way)."""
     base = journal_dir(roots, mirror)
     out = []
-    for m in sorted(p for p in base.rglob("*") if p.is_file()) if base.is_dir() else []:
+    for m in _files(base):  # strict: a directory that cannot be listed stops the command (review 18)
+        if m.name.startswith(".") and m.name.endswith(TMP_SUFFIX):
+            continue  # an unpublished temp file of the atomic writer (killed mid-write), not a journal record
         f = roots.study / m.relative_to(base)
         if not f.is_file():
             out.append(f"{_rel(f, roots)}: in the journal, not in the study folder (journal)")
@@ -529,14 +531,20 @@ def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None)
     for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
         if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
-        if not (d / PULL_FILE).exists():
+        try:
+            os.stat(d / PULL_FILE)
+        except FileNotFoundError:
             excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
             continue
+        except OSError as exc:
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable, D17)") from exc
         try:
             head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            excluded.append({"dir": d.name, "reason": f"unreadable pull.json: {exc}"})
-            continue
+        except (OSError, ValueError) as exc:  # review 18: never a silent exclusion that could consume a recheck
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable; the user checks a damaged "
+                                "file, D17)") from exc
         finished = head.get("finished_utc")
         if head.get("status") != "complete" or not finished:
             excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
@@ -585,14 +593,20 @@ def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
     for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
         if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
-        if not (d / PULL_FILE).exists():
+        try:
+            os.stat(d / PULL_FILE)
+        except FileNotFoundError:
             excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
             continue
+        except OSError as exc:
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable, D17)") from exc
         try:
             head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            excluded.append({"dir": d.name, "reason": f"unreadable pull.json: {exc}"})
-            continue
+        except (OSError, ValueError) as exc:  # review 18: never a silent exclusion that could consume a recheck
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable; the user checks a damaged "
+                                "file, D17)") from exc
         finished = head.get("finished_utc")
         if head.get("status") != "complete" or not finished:
             excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
