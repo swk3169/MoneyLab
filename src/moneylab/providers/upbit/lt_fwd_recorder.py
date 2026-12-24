@@ -27,7 +27,10 @@ import fnmatch
 import json
 import os
 import re
+import stat as _stat
+import functools
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -39,8 +42,10 @@ import requests
 from requests.structures import CaseInsensitiveDict
 
 from moneylab.backtest import lt_fwd as lf
-from moneylab.backtest.data import BarSeries, provenance_for
+from moneylab.backtest import lt_fwd_eval as ev
+from moneylab.backtest.data import CONFIRM_DELAY, BarSeries, provenance_for
 from moneylab.backtest.econ_fwd import in_forbidden_window
+from moneylab.core.exceptions import NetworkError
 from moneylab.core.http import HttpClient
 from moneylab.domain.bars import Bar, utc_iso
 from moneylab.providers.upbit.bar_export import candle_to_bar
@@ -53,7 +58,7 @@ from moneylab.providers.upbit.candle_store import (
 )
 from moneylab.providers.upbit.candles import UpbitCandleClient, pull_candles
 from moneylab.providers.upbit.endpoints import REST_BASE_URL
-from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes, sha256_file
+from moneylab.storage.atomic import TMP_SUFFIX, CreateNewError, atomic_create_new_bytes, sha256_file, sha256_of
 
 SCHEMA = "moneylab.lt_fwd_01.recorder/1"
 MODES = ("trial", "study", "fixture")  # trial = DRY_RUN before R; study = from R; fixture = synthetic, offline
@@ -81,9 +86,37 @@ def _stamp(t: datetime) -> str:
     return t.strftime(STAMP)
 
 
+# the evidence journal (D22, user's decision after review 16): while a study command runs with a hash mirror, every
+# create-once file of the study folder is first written, byte for byte, to <mirror>/<study>/journal/<same path>
+_JOURNAL: ContextVar[tuple[Path, Path] | None] = ContextVar("lt_fwd_journal", default=None)
+_NOT_JOURNALED = frozenset({"record.lock"})  # the run lock is removed when the run ends
+
+
 def _create(path: Path, data: bytes) -> Path:
     """Create-new (never overwrites); the parent directory is made first. An existing file raises
-    FileExistsError."""
+    FileExistsError. Inside a journaled command, a study file goes to the journal first (D22)."""
+    j = _JOURNAL.get()
+    if j is not None and path.name not in _NOT_JOURNALED and path.is_relative_to(j[0]):
+        if _exists(path):
+            raise FileExistsError(str(path))
+        copy = _create_plain(j[1] / path.relative_to(j[0]), data)
+        try:
+            return _create_plain(path, data)
+        except Exception as exc:
+            # the copy goes only when the study file is known not to exist; a failure after the file was made
+            # (CreateNewError.final_created: its temp file could not be removed) keeps the evidence (review 17)
+            made = isinstance(exc, CreateNewError) and exc.final_created
+            try:
+                there = made or _exists(path)
+            except RecorderError:
+                there = True  # unknown: keep the evidence
+            if not there:
+                copy.unlink(missing_ok=True)
+            raise
+    return _create_plain(path, data)
+
+
+def _create_plain(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         return atomic_create_new_bytes(path, data)
@@ -156,7 +189,7 @@ class FixtureBookSession(requests.Session):
 
 # --- start record ---------------------------------------------------------------------------------------------
 
-def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
+def _create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
     """start.json (create-new): the mode and R; the first record date is R + 1. trial records are DRY_RUN."""
     if roots.mode not in MODES:
         raise RecorderError(f"mode must be one of {MODES}")
@@ -211,17 +244,27 @@ def snapshot_valid(server_ms: int, date: datetime) -> bool:
 
 
 def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime]) -> tuple[Path, dict[str, Any]]:
-    """One GET /v1/orderbook?markets=KRW-BTC; the body and its meta are written whatever the outcome."""
+    """One GET /v1/orderbook?markets=KRW-BTC; the body and its meta are written whatever the outcome. A transport
+    failure (timeout, connection; no HTTP status) is written as a meta record with `transport_error` and no body
+    file (R2): it is not retried in the same slot, and snapshot_window moves on to the next slot."""
     sent = _now_utc(utcnow())
-    resp = client.request("GET", ORDERBOOK_PATH, params={"markets": lf.MARKET})
-    received = _now_utc(utcnow())
-    body = bytes(resp.content or b"")
     meta: dict[str, Any] = {"schema": SCHEMA, "kind": "orderbook_snapshot", "mode": roots.mode,
                             "url": ORDERBOOK_PATH, "params": {"markets": lf.MARKET}, "sent_utc": utc_iso(sent),
-                            "received_utc": utc_iso(received), "status_code": resp.status_code,
-                            "server_date": resp.headers.get("Date"), "body_sha256": None, "parsed": None,
-                            "parse_error": None, "valid": False,
+                            "body_sha256": None, "parsed": None, "parse_error": None, "valid": False,
                             "structure": "UNVERIFIED (documentation and WebSocket message; no stored REST capture)"}
+    try:
+        resp = client.request("GET", ORDERBOOK_PATH, params={"markets": lf.MARKET})
+    except NetworkError as exc:
+        received = _now_utc(utcnow())
+        meta |= {"received_utc": utc_iso(received), "status_code": None, "server_date": None,
+                 "transport_error": str(exc)}
+        path = _create(roots.orderbook / received.strftime("%Y-%m-%d") / f"{_stamp(received)}.json",
+                       _json_bytes(meta))
+        return path, meta
+    received = _now_utc(utcnow())
+    body = bytes(resp.content or b"")
+    meta |= {"received_utc": utc_iso(received), "status_code": resp.status_code,
+             "server_date": resp.headers.get("Date")}
     day_dir = roots.orderbook / received.strftime("%Y-%m-%d")
     stamp = _stamp(received)
     body_path = _create(day_dir / f"{stamp}.body", body)
@@ -239,22 +282,29 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
 def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime],
                     sleep: Callable[[float], None], attempts_at: tuple[int, ...] = (2, 20, 40)) -> list[dict[str, Any]]:
     """Attempts at 00:59:02, :20 and :40 UTC (local clock) until one is valid. Refuses outside 00:58-00:59.
-    At most one request per slot: a slot is skipped when the next slot has also passed (a late start or a slow
-    response), so a late run makes one catch-up request for the latest passed slot, never a burst."""
+    At most one request per slot. The slot is chosen again from the clock before every request, also after a
+    wait (R1): a wait that ends late (a slow sleep, a suspended PC) takes only the latest slot that has passed,
+    and nothing is requested once the minute 00:59 of that date is over. A transport failure is recorded and the
+    next slot is tried (R2); HTTP 401, 403 and 451 stop at once."""
     now = _now_utc(utcnow())
     if (now.hour, now.minute) not in ((0, 58), SNAPSHOT_MINUTE):
         raise RecorderError(f"snapshot runs at 00:58-00:59 UTC, not {utc_iso(now)}")
     base = now.replace(minute=59, second=0, microsecond=0)
+    slots = [base + timedelta(seconds=sec) for sec in attempts_at]
+    used: set[datetime] = set()
     out = []
-    for i, sec in enumerate(attempts_at):
-        later = attempts_at[i + 1:]
-        if later and _now_utc(utcnow()) >= base + timedelta(seconds=later[0]):
-            continue  # this slot and the next have passed: take the latest one only
-        wait = (base + timedelta(seconds=sec) - _now_utc(utcnow())).total_seconds()
-        if wait > 0:
-            sleep(wait)
-        if _now_utc(utcnow()) >= base + timedelta(minutes=1):
+    while True:
+        now = _now_utc(utcnow())
+        if now >= base + timedelta(minutes=1):
             break
+        passed = [t for t in slots if t <= now and t not in used]
+        if not passed:
+            ahead = [t for t in slots if t > now]
+            if not ahead:
+                break
+            sleep((ahead[0] - now).total_seconds())
+            continue  # re-check the clock after waking (R1)
+        used.update(t for t in slots if t <= max(passed))  # the latest passed slot only, never a burst
         out.append(take_snapshot(client, roots, utcnow=utcnow)[1])
         if out[-1]["status_code"] in STOP_STATUSES:
             raise RecorderError(f"HTTP {out[-1]['status_code']} from {ORDERBOOK_PATH}: stopped, not retried "
@@ -266,9 +316,21 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
 
 # --- candles --------------------------------------------------------------------------------------------------
 
-def collect_plan(now: datetime, *, lookback: bool) -> list[dict[str, Any]]:
-    """The two pulls of one collect run: confirmed daily and hourly buckets up to the current bucket."""
+def collect_plan(now: datetime, *, lookback: bool, refill: tuple[datetime, datetime] | None = None
+                 ) -> list[dict[str, Any]]:
+    """The two pulls of one collect run: confirmed daily and hourly buckets up to the current bucket. `refill`
+    [start, end) (whole UTC days): a re-collection of a period a weekly check found missing (stop rule 1),
+    both intervals over that period only."""
     now = _now_utc(now)
+    if refill is not None:
+        lo, hi = refill
+        if lo.tzinfo is None or hi.tzinfo is None or lo != lo.replace(hour=0, minute=0, second=0, microsecond=0) \
+                or hi != hi.replace(hour=0, minute=0, second=0, microsecond=0) or not lo < hi:
+            raise RecorderError("a refill range is whole UTC days with start < end")
+        hi = min(hi, now.replace(hour=0, minute=0, second=0, microsecond=0))
+        if not lo < hi:
+            raise RecorderError("the refill range has no completed day yet")
+        return [{"interval": "day", "start": lo, "end": hi}, {"interval": "hour", "start": lo, "end": hi}]
     day_end = now.replace(hour=0, minute=0, second=0, microsecond=0)
     hour_end = now.replace(minute=0, second=0, microsecond=0)
     days = LOOKBACK_DAYS if lookback else DAILY_RECENT_DAYS
@@ -313,20 +375,112 @@ def guarded_candle_client(timeout: float, user_agent: str,
                                         session=WindowGuardSession(utcnow)))
 
 
+def journal_dir(roots: Roots, mirror: Path) -> Path:
+    return mirror / roots.study.name / "journal"
+
+
+def _journaled(roots_at: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """A study command (D22): in study mode it needs the hash mirror; with a mirror it refuses on restore
+    evidence first, then journals every create-once study file it writes. A command called inside another
+    (the weekly check inside a record run) uses the outer journal."""
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def run(*args: Any, **kwargs: Any) -> Any:
+            if _JOURNAL.get() is not None:
+                return fn(*args, **kwargs)
+            roots: Roots = args[roots_at]
+            mirror = kwargs.get("hash_mirror")
+            if roots.mode == "study" and mirror is None:
+                raise RecorderError("study commands need the hash mirror (--hash-mirror or "
+                                    "$MONEYLAB_LT_FWD_HASH_MIRROR): its journal is the evidence outside the "
+                                    "study folder (D22)")
+            if mirror is None:
+                return fn(*args, **kwargs)
+            _refuse_rollback(roots, mirror)
+            token = _JOURNAL.set((roots.study, journal_dir(roots, mirror)))
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _JOURNAL.reset(token)
+        return run
+    return wrap
+
+
+def journal_problems(roots: Roots, mirror: Path) -> list[str]:
+    """Journal copies whose study file is missing or has other bytes: the study folder was restored or changed
+    on its own (or a run was killed between the two writes; the user reconciles either way)."""
+    base = journal_dir(roots, mirror)
+    out = []
+    for m in _files(base):  # strict: a directory that cannot be listed stops the command (review 18)
+        if m.name.startswith(".") and m.name.endswith(TMP_SUFFIX):
+            continue  # an unpublished temp file of the atomic writer (killed mid-write), not a journal record
+        f = roots.study / m.relative_to(base)
+        if not _is_file(f):
+            out.append(f"{_rel(f, roots)}: in the journal, not in the study folder (journal)")
+        elif f.read_bytes() != m.read_bytes():
+            out.append(f"{_rel(f, roots)}: differs from its journal copy (journal)")
+    return out
+
+
+@_journaled(0)
+def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str,
+                 hash_mirror: Path | None = None) -> Path:
+    """See _create_start; a study command (D22): in study mode it needs the hash mirror, refuses on restore
+    evidence (a journaled start.json the study folder lacks) and journals the start record (review 17)."""
+    return _create_start(roots, r_day, now=now, code_commit=code_commit)
+
+
+@_journaled(1)
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
-            utcnow: Callable[[], datetime]) -> list[dict[str, Any]]:
-    check_collect_time(now, lookback=lookback)
-    plans = collect_plan(now, lookback=lookback)
+            utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None,
+            hash_mirror: Path | None = None) -> list[dict[str, Any]]:
+    """Daily collection (or one --refill). A refill after the final check runs under the study lock from the
+    state check to its done record, so the final recheck and the final report cannot run while it is open
+    (review 7 MINOR-03); ordinary collection does not take the lock."""
+    check_collect_time(now, lookback=lookback or refill is not None)
+    if _is_file(roots.study / "start.json") and now >= load_start(roots)[1].j0 + FINAL_AFTER \
+            and (problem := boundary_problem(roots, hash_mirror)):
+        raise RecorderError(problem)
+    if refill is not None and _is_file(roots.study / "start.json") \
+            and latest_quality(roots, "final", "final") is not None:
+        with StudyLock(roots):
+            return _collect(client, roots, now=now, lookback=lookback, max_pages=max_pages, utcnow=utcnow,
+                            refill=refill)
+    return _collect(client, roots, now=now, lookback=lookback, max_pages=max_pages, utcnow=utcnow, refill=refill)
+
+
+def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
+             utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None) -> list[dict[str, Any]]:
+    state = final_collection_state(roots, load_start(roots)[1]) if _is_file(roots.study / "start.json") else None
+    if state is not None and (state != FINAL_REFILL_OPEN or refill is None):
+        raise RecorderError("the final check has started: nothing more is collected for this study (the one "
+                            "exception is a single --refill for a pending risk confirmation, not yet used)")
+    plans = collect_plan(now, lookback=lookback, refill=refill)
     short = [f"{p['interval']} needs {pages_needed(p)}" for p in plans if pages_needed(p) > max_pages]
     if short:
         raise RecorderError(f"--max-pages {max_pages} is too small ({', '.join(short)} pages); nothing requested")
     provenance = "fixture" if roots.mode == "fixture" else "real"
+    if state == FINAL_REFILL_OPEN:  # consume the one permitted final re-collection before any request
+        assert refill is not None
+        try:  # one fixed create-new name per study: two overlapping invocations cannot both reserve
+            _create(roots.study / "quality" / "final" / REFILL_SLOT, _json_bytes({"reserved_utc": utc_iso(now)}))
+        except FileExistsError as exc:
+            raise RecorderError("the final re-collection is already reserved (once only)") from exc
+        _create(roots.study / "quality" / "final" / f"{REFILL_RESERVED}_{_stamp(now)}.json", _json_bytes(
+            {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": REFILL_RESERVED, "reserved_utc": utc_iso(now),
+             "range": [utc_iso(refill[0]), utc_iso(refill[1])]}))
     out = []
     for p in plans:
         pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
-                                    provenance=provenance, origin=f"{lf.STUDY_ID} collect", max_pages=max_pages,
+                                    provenance=provenance,
+                                    origin=f"{lf.STUDY_ID} {'refill' if refill else 'collect'}", max_pages=max_pages,
                                     utcnow=utcnow)
         out.append({"interval": p["interval"], "dir": store.dir.name, "candles": len(pull.candles)})
+    if state == FINAL_REFILL_OPEN:
+        _create(roots.study / "quality" / "final" / f"{REFILL_DONE}_{_stamp(now)}.json", _json_bytes(
+            {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": REFILL_DONE, "pulls": [
+                {"dir": o["dir"], "interval": o["interval"],
+                 "pull_json_sha256": sha256_file(roots.candles / o["dir"] / PULL_FILE)} for o in out]}))
     return out
 
 
@@ -379,17 +533,23 @@ def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None)
     excluded: list[dict[str, Any]] = []
     conflicts = []
     want = "fixture" if roots.mode == "fixture" else "real"
-    for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
+    for d in _subdirs(roots.candles):
         if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
-        if not (d / PULL_FILE).exists():
+        try:
+            os.stat(d / PULL_FILE)
+        except FileNotFoundError:
             excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
             continue
+        except OSError as exc:
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable, D17)") from exc
         try:
             head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            excluded.append({"dir": d.name, "reason": f"unreadable pull.json: {exc}"})
-            continue
+        except (OSError, ValueError) as exc:  # review 18: never a silent exclusion that could consume a recheck
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable; the user checks a damaged "
+                                "file, D17)") from exc
         finished = head.get("finished_utc")
         if head.get("status") != "complete" or not finished:
             excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
@@ -421,6 +581,508 @@ def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None)
     return Inputs(series["day"], series["hour"], pulls, sorted(set(conflicts)), excluded)
 
 
+# --- quality checks ("데이터 품질") -------------------------------------------------------------------------------
+
+QUALITY_KINDS = ("readiness", "weekly", "recheck", "final", "final_recheck")
+QUALITY_AFTER = timedelta(hours=2)  # weekly checks run after Monday 02:00 UTC
+FINAL_AFTER = timedelta(days=lf.PERIOD_DAYS, hours=1, minutes=5)  # J0 + 365 d 01:05 UTC
+
+
+def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
+              ) -> tuple[list[ev.PullData], list[dict[str, Any]]]:
+    """The data set of a quality check: every complete pull finished before `before` with its candles-verify
+    result and bars (E1); failed or unfinished pulls are listed as excluded. `only`: exactly these pulls."""
+    want = "fixture" if roots.mode == "fixture" else "real"
+    out: list[ev.PullData] = []
+    excluded: list[dict[str, Any]] = []
+    for d in _subdirs(roots.candles):
+        if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
+            continue
+        try:
+            os.stat(d / PULL_FILE)
+        except FileNotFoundError:
+            excluded.append({"dir": d.name, "reason": "pull.json missing (stopped before its first write)"})
+            continue
+        except OSError as exc:
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable, D17)") from exc
+        try:
+            head = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:  # review 18: never a silent exclusion that could consume a recheck
+            raise RecorderError(f"{d.name}: cannot read pull.json ({exc}); its completion is unknown, so no "
+                                "check is made now (retry when the file is readable; the user checks a damaged "
+                                "file, D17)") from exc
+        finished = head.get("finished_utc")
+        if head.get("status") != "complete" or not finished:
+            excluded.append({"dir": d.name, "reason": f"status {head.get('status')!r}: {head.get('error')}"})
+            continue
+        if _parse(str(finished)) >= before:
+            continue
+        iv = d.name.split("_")[0]
+        if (head.get("provenance"), head.get("market"), head.get("interval")) != (want, lf.MARKET, iv):
+            raise RecorderError(f"{d.name}: provenance, market or interval does not match the {roots.mode} root")
+        sha = sha256_file(d / PULL_FILE)
+        rep = verify_candle_pull(d)
+        if rep.io_errors:  # review 19: a read error is not a failed verification (Q1); nothing is recorded now
+            raise RecorderError(f"{d.name}: cannot read the pull's files ({rep.io_errors[:3]}); no check is made "
+                                "now (retry when the files are readable, D17)")
+        if not rep.ok:
+            out.append(ev.PullData(d.name, iv, sha, False, (), tuple(str(x) for x in rep.problems)))
+            continue
+        _, bars, sha = read_pull(d)
+        out.append(ev.PullData(d.name, iv, sha, True, tuple(bars)))
+    if only is not None and {p.dir for p in out} != only:
+        raise RecorderError(f"recorded check inputs are not all usable: {sorted(only - {p.dir for p in out})}")
+    return out, excluded
+
+
+def check_hashes(roots: Roots, q: dict[str, Any]) -> None:
+    """Every input pull of a check record still has its recorded pull.json SHA-256 (any outcome, also a pull
+    that failed candles-verify: its bytes are evidence too)."""
+    bad = [i["dir"] for i in q["inputs"] if not _is_file(roots.candles / i["dir"] / PULL_FILE)
+           or sha256_file(roots.candles / i["dir"] / PULL_FILE) != i["pull_json_sha256"]]
+    if bad:
+        raise RecorderError(f"integrity: pulls of the check record are missing or changed: {bad}")
+
+
+def check_inputs(roots: Roots, q: dict[str, Any]) -> Inputs:
+    """The inputs of a quality check record, verified (MAJOR 6): the same pulls by name with the same pull.json
+    SHA-256, else the recorder stops (integrity)."""
+    check_hashes(roots, q)
+    want = {i["dir"]: i["pull_json_sha256"] for i in q["inputs"]}
+    inputs = load_inputs(roots, before=datetime.fromisoformat(q["input_cutoff_utc"]), only=set(want))
+    got = {i["dir"]: i["pull_json_sha256"] for i in inputs.pulls}
+    if got != want:
+        bad = sorted(k for k in want if got.get(k) != want[k])
+        raise RecorderError(f"integrity: pulls of the check record changed since the check: {bad}")
+    return inputs
+
+
+_QUALITY_NAME = re.compile(r"^(?P<kind>[a-z_]+)_\d{8}T\d{12}Z\.json$")
+
+
+def quality_files(roots: Roots, label: str, kind: str) -> list[Path]:
+    """Records of exactly this kind (`final` does not match `final_recheck_*` or the refill records)."""
+    out = []
+    for f in _files(roots.study / "quality" / label, f"{kind}_*.json"):
+        m = _QUALITY_NAME.match(f.name)
+        if m and m.group("kind") == kind:
+            out.append(f)
+    return out
+
+
+def latest_quality(roots: Roots, label: str, kind: str) -> tuple[Path, dict[str, Any]] | None:
+    files = quality_files(roots, label, kind)
+    return (files[-1], _read_json(files[-1])) if files else None
+
+
+@_journaled(0)
+def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
+                  r_day: datetime | None = None, monday: datetime | None = None,
+                  code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
+                  ) -> tuple[Path, dict[str, Any]]:
+    """See _write_quality. The final checks hold the study lock (they cannot overlap a final refill or the
+    final report, review 7 MINOR-03); the weekly and recheck kinds run inside or beside a record run as before."""
+    if kind in ("final", "final_recheck"):
+        with StudyLock(roots):
+            return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
+                                  code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
+    return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday, code_commit=code_commit,
+                          clean=clean, hash_mirror=hash_mirror)
+
+
+def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
+                   r_day: datetime | None = None, monday: datetime | None = None,
+                   code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
+                   ) -> tuple[Path, dict[str, Any]]:
+    """One quality check record (create-new) under <study>/quality/<label>/<kind>_<stamp>.json with its data set
+    (every complete pull finished before `now`), the window and Q1 - Q7. A recheck follows a weekly check of the
+    same Monday (stop rule 1: re-collect once, check once more); final_recheck follows the final check once."""
+    now = _now_utc(now)
+    if kind == "recheck" and latest_quality(roots, "final", "final") is not None:
+        raise RecorderError("the final check has started: no weekly recheck after it (D17); a confirmation still "
+                            "open is decided by the final check")
+    if kind in ("final", "final_recheck"):
+        _refuse_rollback(roots, hash_mirror)
+    if kind not in QUALITY_KINDS:
+        raise RecorderError(f"quality kind must be one of {QUALITY_KINDS}")
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("quality records are made only from committed code (a clean worktree, known commit)")
+    if kind == "readiness":
+        if r_day is None:
+            raise RecorderError("the readiness check needs R")
+        lo, hi = ev.readiness_window(lf.Calendar(r_day))
+        label = r_day.strftime("%Y-%m-%d")
+        if now < hi + CONFIRM_ALL:
+            raise RecorderError(f"the readiness window ends {utc_iso(hi)}; check after {utc_iso(hi + CONFIRM_ALL)}")
+    elif kind in ("weekly", "recheck"):
+        if cal is None or monday is None:
+            raise RecorderError("weekly checks need the study calendar and the Monday")
+        lo, hi = ev.weekly_window(cal, monday)
+        label = monday.strftime("%Y-%m-%d")
+        if now < monday + QUALITY_AFTER:
+            raise RecorderError(f"the weekly check of {label} runs after {utc_iso(monday + QUALITY_AFTER)}")
+        weekly = latest_quality(roots, label, "weekly")
+        if kind == "weekly" and weekly is not None:
+            raise RecorderError(f"the weekly check of {label} exists (one per Monday)")
+        if kind == "recheck" and weekly is None:
+            raise RecorderError(f"no weekly check of {label} to recheck")
+        if kind == "recheck" and weekly is not None and weekly[1]["status"] != ev.INVALID:
+            raise RecorderError(f"the weekly check of {label} is {weekly[1]['status']}: only an INVALID check is "
+                                "rechecked (stop rule 1)")
+        if kind == "recheck" and quality_files(roots, label, "recheck"):
+            raise RecorderError(f"the weekly check of {label} was already rechecked once")
+    else:
+        if cal is None:
+            raise RecorderError("the final check needs the study calendar")
+        lo, hi = ev.final_window(cal)
+        label = "final"
+        if now < cal.j0 + FINAL_AFTER:
+            raise RecorderError(f"the final check runs after {utc_iso(cal.j0 + FINAL_AFTER)} and the quality-only "
+                                "collection")
+        if quality_files(roots, label, kind):
+            raise RecorderError(f"the {kind} check exists (once only; no collection after the final check)")
+        if kind == "final_recheck" and final_collection_state(roots, cal) != FINAL_REFILL_DONE:
+            raise RecorderError("a final recheck is allowed only once, after the one final re-collection, when the "
+                                "final check doubles as a risk confirmation and is INVALID with missing candles "
+                                "(prereg 데이터 품질)")
+    if kind == "final" and cal is not None and final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
+        raise RecorderError("refill pulls after the final-collection time exist that no done record accounts for "
+                            "(the study folder restored?): the user reconciles the evidence first (D17)")
+    if kind in ("final", "final_recheck") and (lost := history_problems(roots)):
+        raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
+                            f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
+    pulls, excluded = pull_data(roots, before=now)
+    if kind == "final":
+        assert cal is not None
+        if missing := final_collection_problems(roots, pulls, cal):
+            raise RecorderError(f"the final check needs the quality-only collection: {missing}")
+    if kind == "final_recheck":
+        done = _read_json(quality_files(roots, "final", REFILL_DONE)[-1])
+        have = {p.dir: p.pull_json_sha256 for p in pulls}
+        if any(have.get(x["dir"]) != x["pull_json_sha256"] for x in done["pulls"]):
+            raise RecorderError("integrity: the final re-collection's pulls are missing or changed")
+        if lost := recheck_lost_inputs(roots, {d: x for d, x in have.items()}):
+            raise RecorderError(f"integrity: pulls of the initial final check are missing or changed: {lost}")
+        first = latest_quality(roots, "final", "final")
+        assert first is not None
+        extra_refills = set(refill_pulls_after(roots, datetime.fromisoformat(first[1]["input_cutoff_utc"]))) - {
+            x["dir"] for x in done["pulls"]}
+        if extra_refills:  # only the one authorized refill joins the initial data set
+            raise RecorderError(f"integrity: refill pulls not of the recorded final re-collection: "
+                                f"{sorted(extra_refills)}")
+    if kind == "final":  # the boundary outside the study folder first (user's decision 2026-12-23)
+        if hash_mirror is None:
+            raise RecorderError(str(boundary_problem(roots, None)))
+        write_final_boundary(roots, hash_mirror, now)
+    if kind == "final_recheck" and (problem := boundary_problem(roots, hash_mirror)):
+        raise RecorderError(problem)
+    if kind == "final_recheck" and hash_mirror is not None and read_boundary(roots, hash_mirror) is None:
+        raise RecorderError("the final-check boundary is missing from the hash mirror: the user reconciles (D17)")
+    res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
+           "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
+    return _create(roots.study / "quality" / label / f"{kind}_{_stamp(now)}.json", _json_bytes(doc)), doc
+
+
+CONFIRM_ALL = timedelta(hours=1, minutes=2)  # the last hourly bucket of a window is confirmed at end + 120 s
+
+
+def recheck_lost_inputs(roots: Roots, have: dict[str, str]) -> list[str]:
+    """Pulls of the initial final check that are not in `have` (dir -> pull.json SHA-256) with the same SHA-256
+    (review 6 MAJOR-01): the final recheck is the initial data set plus the one re-collection."""
+    first = latest_quality(roots, "final", "final")
+    if first is None:
+        return []
+    return sorted(x["dir"] for x in first[1]["inputs"] if have.get(x["dir"]) != x["pull_json_sha256"])
+
+
+def history_problems(roots: Roots) -> list[str]:
+    """Files some daily hash file lists (snapshots, pulls, records, quality, holds) that are no longer there with
+    the listed SHA-256 (review 5 MAJOR-01/02). Listed evidence is never changed or removed, so any entry is a
+    lost or edited file: the final check and the final report stop instead of grading on the rest."""
+    out = []
+    for rel, sha in _listed(roots).items():
+        f = _abs(rel, roots)
+        if not _is_file(f) or sha256_file(f) != sha:
+            out.append(rel)
+    return sorted(out)
+
+
+def final_collection_problems(roots: Roots, pulls: list[ev.PullData], cal: lf.Calendar) -> list[str]:
+    """The quality-only collection after J0 + 365 d 01:05 UTC (prereg 데이터 품질): a verified daily and a verified
+    hourly pull of a regular collect run (not a refill) created after that time whose requested range reaches
+    J0 + 365 d 00:00 UTC (the last daily bucket [J0 + 364 d, J0 + 365 d) and the last hourly bucket)."""
+    after, end = cal.j0 + FINAL_AFTER, cal.j0 + lf.PERIOD_DAYS * lf.DAY
+    found = set()
+    for p in pulls:
+        if not p.verify_ok or _pull_created(p.dir) < after:
+            continue
+        head = _read_json(roots.candles / p.dir / PULL_FILE)
+        lo, hi = _parse(head["requested_start"]), _parse(head["requested_end"])
+        last = end - (lf.DAY if p.interval == "day" else timedelta(hours=1))
+        if str(head.get("origin", "")).endswith(" collect") and lo <= last and hi >= end:
+            found.add(p.interval)
+    return [f"no {iv} pull covering {utc_iso(end)}" for iv in ("day", "hour") if iv not in found]
+
+
+FINAL_REFILL_OPEN, FINAL_REFILL_DONE, FINAL_FROZEN = "refill_open", "refill_done", "frozen"
+FINAL_REFILL_UNRESOLVED = "refill_unresolved"  # reserved, no done record, but refill pulls exist (review 10)
+REFILL_RESERVED, REFILL_DONE = "final_refill_reserved", "final_refill_done"
+REFILL_SLOT = "final_refill_slot.json"  # fixed name: the single reservation (review 6 MINOR-02)
+
+
+def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
+    """None before the final check. The one permitted final re-collection (prereg 데이터 품질, stop rule 1): when
+    the final check doubles as a pending risk confirmation (risk_check final) and is INVALID with only missing
+    candles, FINAL_REFILL_OPEN until a --refill reserves it (a create-new reservation written before any
+    request), then FINAL_REFILL_DONE once that refill finished (its pulls recorded) until the final recheck.
+    Else FINAL_FROZEN: nothing more is collected or rechecked. A reservation without a done record and without
+    any refill pull made after it (stopped before its first request) leaves FROZEN: the exception is used and
+    the initial final check stands. FINAL_REFILL_UNRESOLVED when refill pulls exist that no done record accounts
+    for: after a reservation without a done record (stopped mid-refill, or the done record lost), or after the
+    initial final check with no reservation at all (the reservation lost in a restore); the final steps refuse
+    until the user reconciles the evidence (D17)."""
+    final = latest_quality(roots, "final", "final")
+    if final is None:
+        # a refill made after the final-collection time (only a final re-collection is) that no done record
+        # accounts for: the study folder lost the final check in a restore (review 12 MAJOR-01)
+        return FINAL_REFILL_UNRESOLVED if unaccounted_final_refills(roots, cal) else None
+    if quality_files(roots, "final", "final_recheck"):
+        return FINAL_FROZEN
+    if quality_files(roots, "final", REFILL_DONE):
+        return FINAL_REFILL_DONE
+    reserved = quality_files(roots, "final", REFILL_RESERVED)
+    slot = roots.study / "quality" / "final" / REFILL_SLOT
+    if reserved or _exists(slot):
+        # an interruption before any request leaves the initial final check standing (FROZEN); a refill pull
+        # made after the reservation without the done record (stopped mid-refill, or the done record lost in a
+        # restore) cannot be told apart automatically: UNRESOLVED, the final steps refuse (review 10 MAJOR-01)
+        times = [_reserved_time(f) for f in [*reserved, *([slot] if _exists(slot) else [])]]
+        return FINAL_REFILL_UNRESOLVED if refill_pulls_after(roots, min(times)) else FINAL_FROZEN
+    q = final[1]
+    if unaccounted_final_refills(roots, cal):
+        return FINAL_REFILL_UNRESOLVED  # a final refill whose reservation is gone (review 11, 12)
+    if q["status"] != ev.INVALID or not q["refillable"]:
+        return FINAL_FROZEN
+    cps = cell_checkpoints(roots)
+    pending = [c for c in lf.CANDIDATES if f"{c}/{lf.SCENARIO_JUDGED}" in cps
+               and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk") == lf.RISK_STOP_PENDING
+               and cps[f"{c}/{lf.SCENARIO_JUDGED}"][2].get("risk_check") == "final"]
+    return FINAL_REFILL_OPEN if pending else FINAL_FROZEN
+
+
+def _reserved_time(f: Path) -> datetime:
+    """The reservation time: its `reserved_utc`, else the stamp in its name, else the earliest time (every refill
+    pull then counts: an unreadable reservation never lets the initial final check stand by itself)."""
+    try:
+        return _parse(str(_read_json(f)["reserved_utc"]))
+    except (KeyError, ValueError, RecorderError):
+        pass
+    m = re.search(r"_(\d{8}T\d{12})Z\.json$", f.name)
+    if m:
+        return datetime.strptime(m.group(1), "%Y%m%dT%H%M%S%f").replace(tzinfo=UTC)
+    return datetime.min.replace(tzinfo=UTC)
+
+
+FINAL_BOUNDARY = "final_boundary.json"
+
+
+def boundary_path(roots: Roots, mirror: Path) -> Path:
+    """The final-check boundary in the hash mirror (R5 folder, outside the study folder; user's decision
+    2026-12-23 after review 13): one create-new file per study."""
+    return mirror / roots.study.name / "final" / FINAL_BOUNDARY
+
+
+def read_boundary(roots: Roots, mirror: Path) -> dict[str, Any] | None:
+    f = boundary_path(roots, mirror)
+    return _read_json(f) if _is_file(f) else None
+
+
+def write_final_boundary(roots: Roots, mirror: Path, cutoff: datetime) -> Path:
+    """Written before the initial final check is evaluated: the study, its start record and the check's input
+    cutoff. A study folder restored to before the final check cannot then collect or check again."""
+    try:
+        return _create(boundary_path(roots, mirror), _json_bytes(
+            {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "final_boundary",
+             "start_record_sha256": sha256_file(roots.study / "start.json"), "input_cutoff_utc": cutoff.isoformat()}))
+    except FileExistsError as exc:
+        raise RecorderError("the final check has started (its boundary is in the hash mirror); the study folder "
+                            "lacks it or it ran before: the user reconciles the evidence (D17)") from exc
+
+
+def boundary_problem(roots: Roots, mirror: Path | None) -> str | None:
+    """After the final-collection time: the hash mirror is required, and a boundary there whose final check
+    the study folder lacks (the folder restored on its own) stops collection, a new final check and reports."""
+    if mirror is None:
+        return (f"after J0 + 365 d 01:05 the hash mirror is required (--hash-mirror or ${'MONEYLAB_LT_FWD_HASH_MIRROR'})"
+                " for the final-check boundary")
+    b = read_boundary(roots, mirror)
+    if b is None:
+        return None
+    if b.get("study") != lf.STUDY_ID or b.get("start_record_sha256") != sha256_file(roots.study / "start.json"):
+        return "the final-check boundary in the hash mirror belongs to another study or start record"
+    first = latest_quality(roots, "final", "final")
+    if first is None or first[1].get("input_cutoff_utc") != b.get("input_cutoff_utc"):
+        return ("the final check has started (its boundary is in the hash mirror) but the study folder lacks that "
+                "final check (restored on its own?): the user reconciles the evidence (D17)")
+    return None
+
+
+def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
+    """Refill pulls created at or after J0 + 365 d 01:05 (the final-collection time; a refill then can only be
+    the final re-collection) that no done record lists. Anchored on the raw pulls, not on study files, so a
+    restore of the study folder cannot reopen the one final re-collection (review 11, 12)."""
+    listed = {x["dir"] for f in quality_files(roots, "final", REFILL_DONE) for x in _read_json(f).get("pulls", [])}
+    return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
+
+
+def refill_pulls_after(roots: Roots, t: datetime) -> list[str]:
+    """Pull directories of this study's --refill (pull.json origin, complete or not) created at or after `t`."""
+    out = []
+    for d in _subdirs(roots.candles):
+        if _PULL_DIR.match(d.name) is None or _pull_created(d.name) < t:
+            continue
+        try:
+            origin = json.loads((d / PULL_FILE).read_text(encoding="utf-8")).get("origin")
+        except (OSError, ValueError):
+            origin = None
+        if origin is None or origin == f"{lf.STUDY_ID} refill":  # unreadable: it may be one, so it counts
+            out.append(d.name)
+    return out
+
+
+def weekly_mondays(cal: lf.Calendar, now: datetime) -> list[datetime]:
+    """Mondays J0 < m < J0 + 365 d whose weekly check is due (m + 2 h <= now)."""
+    out, m = [], cal.j0 + lf.DAY
+    while m.weekday() != 0:
+        m += lf.DAY
+    while m < cal.j0 + lf.PERIOD_DAYS * lf.DAY and m + QUALITY_AFTER <= now:
+        out.append(m)
+        m += 7 * lf.DAY
+    return out
+
+
+# --- risk-stop confirmation (stop rule 1) ----------------------------------------------------------------------
+
+CONFIRMED, CANCELLED_STOP, DEFERRED_CHECK, INVALID_TWICE = (
+    "risk_stop_confirmed", "risk_stop_cancelled", "risk_check_deferred", "risk_confirmation_invalid_after_recollection")
+
+
+def apply_confirmation(c: str, cur: lf.CellState, q: dict[str, Any], inputs: Inputs | None, cal: lf.Calendar,
+                       record_date: datetime) -> tuple[lf.CellState, str, dict[str, Any]] | None:
+    """The outcome of a RISK_STOP_PENDING candidate's confirmation check `q` (stop rule 1, R3), or None (wait):
+    PASS -> recompute D_0 .. the check window with the check's data: above 30 % confirms (STOPPED_RISK); else
+    the stop would be cancelled: CANCELLED_STOP with the state unchanged (still pending). The corrected path after
+    a cancel (version + 1, correction records, the re-watch and a held NOT_EVALUABLE) is not automated in this
+    implementation (D18, user's decision 2026-12-23): the recorder writes a cancel hold, stops recording that
+    candidate and leaves the rest to the user's procedure. INVALID on a recheck -> NOT_EVALUABLE; INVALID on the
+    first check -> wait for the recheck; NOT_EVALUATED -> the next weekly check (or the final check) becomes the
+    confirmation check. A settled outcome (confirmed, NOT_EVALUABLE) clears the pending state (risk NONE, no
+    check), so it is never decided again (prereg line 345, 368); the exceedance time stays as evidence."""
+    monday = _parse(str(cur.risk_check))
+    status = q["status"]
+    st = lf.state_from_doc(lf.state_to_doc(cur))  # a copy
+    extra: dict[str, Any] = {"check": {"kind": q["kind"], "label": q["label"], "status": status}}
+    if status == ev.PASS:
+        assert inputs is not None
+        conf = ev.confirm_risk(c, inputs.daily, inputs.hourly, cal, monday)
+        extra["confirmation"] = {k: v for k, v in conf.items() if k != "run"}
+        if conf["exceeded"]:
+            st.progress, st.deferred = lf.STOPPED_RISK, None
+            st.risk, st.risk_check = lf.RISK_NONE, None
+            extra["measure_time"] = conf["first_exceed_time"]
+            return st, CONFIRMED, extra
+        extra["measure_time"] = conf["last_measure"]
+        extra["window_last_signal_day"] = conf["last_signal_day"]
+        extra["user_procedure"] = ("risk stop cancelled by the confirmation; the corrected path, its version and "
+                                   "the re-watch are the user's procedure (D18)")
+        return st, CANCELLED_STOP, extra
+    if status == ev.INVALID:
+        if q["kind"] != "recheck":
+            return None  # re-collect what can be collected again, then `lt-fwd-quality --kind recheck`
+        st.progress, st.deferred = lf.NOT_EVALUABLE, None
+        st.risk, st.risk_check = lf.RISK_NONE, None
+        st.not_evaluable = {"reason": INVALID_TWICE, "record_date": utc_iso(record_date)}
+        extra["measure_time"] = utc_iso(record_date + timedelta(hours=1))
+        return st, INVALID_TWICE, extra
+    nxt = monday + 7 * lf.DAY
+    st.risk_check = "final" if nxt >= cal.j0 + lf.PERIOD_DAYS * lf.DAY else utc_iso(nxt)
+    extra["measure_time"] = utc_iso(record_date + timedelta(hours=1))
+    return st, DEFERRED_CHECK, extra
+
+
+def g1_condition_time(missing: list[str]) -> datetime | None:
+    """When the G1 NOT_EVALUABLE condition arose: the end of the UTC day of the 3rd consecutive or the 8th
+    missing date (prereg: a missing date is fixed when its day ends)."""
+    run, prev = 0, None
+    for i, d in enumerate(missing):
+        t = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=UTC)
+        run = run + 1 if prev is not None and t - prev == lf.DAY else 1
+        prev = t
+        if run >= 3 or i + 1 >= 8:
+            return t + lf.DAY
+    return None
+
+
+def confirmation_check(roots: Roots, cur: lf.CellState) -> tuple[Path, dict[str, Any]] | None:
+    """The check that decides a pending stop: the recheck of its Monday if there is one, else the weekly check.
+    An unsettled candidate (ACTIVE, or TERMINAL after its final record date) with a pending weekly check has
+    one; there is one weekly check per Monday and a recheck only after it was INVALID (write_quality)."""
+    if cur.progress not in (lf.ACTIVE, lf.TERMINAL) or cur.risk != lf.RISK_STOP_PENDING \
+            or cur.risk_check in (None, "final"):
+        return None
+    label = str(cur.risk_check)[:10]
+    return latest_quality(roots, label, "recheck") or latest_quality(roots, label, "weekly")
+
+
+def holds(roots: Roots, c: str) -> list[Path]:
+    return _files(roots.study / "holds", f"hold_{c}_*.json")
+
+
+CANCEL_HOLD = "cancelled_stop"
+
+
+def recording_stopped(roots: Roots, c: str) -> bool:
+    """A cancel hold (D18) exists for candidate `c`: the recorder no longer records it."""
+    return any(_read_json(h).get("kind") == CANCEL_HOLD for h in holds(roots, c))
+
+
+def write_cancel_hold(roots: Roots, c: str, qc: tuple[Path, dict[str, Any]], extra: dict[str, Any], *,
+                      record_date: datetime, now: datetime, code_commit: str) -> Path:
+    """The recorder's hold when a confirmation would cancel candidate `c`'s risk stop (D18, user's decision
+    2026-12-23): the check record (SHA-256), the recomputed values and the last record date, create-new; listed
+    by this run's hash file. From then on `c` is not recorded or confirmed again, lt-fwd-status shows HOLD and
+    the final report refuses: the corrected path and the rest of the study for `c` are the user's procedure."""
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": CANCEL_HOLD, "candidate": c,
+           "created_utc": utc_iso(_now_utc(now)), "code_commit": code_commit,
+           "record_date": utc_iso(record_date),
+           "check_file": {"file": _rel(qc[0], roots), "sha256": sha256_file(qc[0])},
+           "confirmation": extra.get("confirmation"), "window_last_signal_day": extra.get("window_last_signal_day"),
+           "reason": extra.get("user_procedure")}
+    return _create(roots.study / "holds" / f"hold_{c}_{_stamp(_now_utc(now))}.json", _json_bytes(doc))
+
+
+@_journaled(0)
+def write_hold(roots: Roots, c: str, *, reason: str, interpretations: Path, now: datetime, code_commit: str,
+               clean: bool, hash_mirror: Path | None = None) -> Path:
+    """A user-operated hold (D18, prereg 알려진 한계 2 and stop rule 1): an ambiguity that decides whether the
+    candidate's risk stop is confirmed. While a hold exists the recorder does not apply that candidate's
+    confirmation; the stop stays pending and the candidate stays recorded. The interpretation list file is
+    hashed into the hold (create-new; listed by the next hash file). The final report refuses while a hold
+    exists: the per-interpretation procedure is the user's."""
+    if c not in lf.CANDIDATES:
+        raise RecorderError(f"hold: candidate must be one of {lf.CANDIDATES}")
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("holds are made only from committed code (a clean worktree, known commit)")
+    now = _now_utc(now)
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "hold", "candidate": c, "reason": reason,
+           "created_utc": utc_iso(now), "code_commit": code_commit,
+           "interpretations": {"file": str(interpretations.name), "sha256": sha256_file(interpretations),
+                               "list": json.loads(interpretations.read_text(encoding="utf-8"))}}
+    return _create(roots.study / "holds" / f"hold_{c}_{_stamp(now)}.json", _json_bytes(doc))
+
+
 # --- records --------------------------------------------------------------------------------------------------
 
 def _read_json(f: Path) -> dict[str, Any]:
@@ -431,6 +1093,43 @@ def _read_json(f: Path) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise RecorderError(f"{f} is not a JSON object")
     return doc
+
+
+def _probe(p: Path) -> os.stat_result | None:
+    """os.stat that tells absence (None) from an access error (RecorderError, review 20): evidence lookups never
+    read an unreadable path as a missing one (Path.exists / is_file / is_dir return False for both)."""
+    try:
+        return os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot inspect {p}: {exc} (nothing is decided now; retry when it is "
+                            "readable, D17)") from exc
+
+
+def _exists(p: Path) -> bool:
+    return _probe(p) is not None
+
+
+def _is_file(p: Path) -> bool:
+    st = _probe(p)
+    return st is not None and _stat.S_ISREG(st.st_mode)
+
+
+def _is_dir(p: Path) -> bool:
+    st = _probe(p)
+    return st is not None and _stat.S_ISDIR(st.st_mode)
+
+
+def _subdirs(base: Path) -> list[Path]:
+    """The directories directly under `base`, sorted; strict like _files (an unlistable base or entry stops)."""
+    if not _is_dir(base):
+        return []
+    try:
+        names = os.listdir(base)
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot list {base}: {exc} (retry when it is readable, D17)") from exc
+    return sorted(base / n for n in names if _is_dir(base / n))
 
 
 def _files(base: Path, pattern: str = "*") -> list[Path]:
@@ -478,7 +1177,7 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
     for rel, sha in listed.items():
         if rel.startswith(_rel(base, roots) + "/") and Path(rel).name.startswith("published_"):
             p = _abs(rel, roots)
-            if not p.is_file() or sha256_file(p) != sha:
+            if not _is_file(p) or sha256_file(p) != sha:
                 raise RecorderError(f"integrity: commit marker {rel} is missing or changed")
     out = []
     for f in _files(base, "published_*.json"):
@@ -493,11 +1192,12 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
         if doc.get("schema") != SCHEMA or doc.get("study") != lf.STUDY_ID or published is None \
                 or f.name[len("published_"):][:15] != published.strftime("%Y%m%dT%H%M%S") \
                 or f.parent.name != published.strftime("%Y-%m-%d") \
-                or not isinstance(runs, list) or not runs \
+                or not isinstance(runs, list) or (not runs and doc.get("quality_only") is not True) \
+                or (runs and "quality_only" in doc) \
                 or not all(isinstance(r, list) and len(r) == 2 for r in runs):
             raise RecorderError(f"integrity: commit marker {f.name} does not match its name, place or schema")
         man = _abs(doc.get("manifest", ""), roots)
-        if not man.is_file() or sha256_file(man) != doc.get("manifest_sha256"):
+        if not _is_file(man) or sha256_file(man) != doc.get("manifest_sha256"):
             raise RecorderError(f"integrity: the hash file named by {f.name} is missing or changed")
         files = {item["path"]: item["sha256"] for item in _read_json(man).get("files", [])}
         out.append((doc, files))
@@ -512,7 +1212,7 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
     restarted (prereg) and a changed R or start provenance is a G4 mismatch."""
     listed = _listed(roots)
     start = roots.study / "start.json"
-    start_sha = sha256_file(start) if start.is_file() else None
+    start_sha = sha256_file(start) if _is_file(start) else None
     start_rel = _rel(start, roots)
     if start_rel in listed and listed[start_rel] != start_sha:
         raise RecorderError("integrity: start.json differs from the bytes a hash file lists")
@@ -522,7 +1222,7 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
             end_path, run_path = _abs(end_rel, roots), _abs(run_rel, roots)
             for rel, p in ((end_rel, end_path), (run_rel, run_path)):
                 # listed in the hash file of this very commit, with the same bytes
-                if not p.is_file() or files.get(rel) != sha256_file(p):
+                if not _is_file(p) or files.get(rel) != sha256_file(p):
                     raise RecorderError(f"integrity: committed file {rel} is missing, not in its commit's hash "
                                         "file, or changed")
             doc, run = _read_json(end_path), _read_json(run_path)
@@ -533,6 +1233,13 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
             if run.get("start_record_sha256") != start_sha:
                 raise RecorderError(f"integrity: {run_rel} was made under another start.json (the study clock "
                                     "is never restarted)")
+            if run.get("kind") == "risk_confirmation":  # its check record and that record's inputs (G4)
+                chk = run.get("check_file") or {}
+                qf = _abs(str(chk.get("file", "")), roots)
+                if not _is_file(qf) or sha256_file(qf) != chk.get("sha256"):
+                    raise RecorderError(f"integrity: the check record of {run_rel} is missing or changed (a "
+                                        "restore without quality/?); the confirmation is not reproducible")
+                check_hashes(roots, _read_json(qf))
             out.append((doc, run, str(c["published_utc"]), end_path))
     _check_surviving_predecessors(roots, {_rel(r[3], roots) for r in out})
     return out
@@ -543,15 +1250,19 @@ def _check_surviving_predecessors(roots: Roots, committed_ends: set[str]) -> Non
     record whose start_states names an end state that is not committed now proves lost history: a restore
     without hashes/, or a stale hashes/ with newer records. The recorder stops instead of starting the cells
     again from J0 (D14). An interrupted first run (all start states null) or an unpublished batch that starts
-    from its own files is not such evidence."""
+    from its own files is not such evidence; its own files include the batch's risk-confirmation end states
+    (`end_state_<stamp>_confirm-<candidate>.json`, same stamp), when they exist (review 3 MAJOR-02)."""
     for run_path in _files(roots.study / "records", "run_*.json"):
         run = _read_json(run_path)
-        batch = run_path.name[len("run_"):]
+        stamp = run_path.name[len("run_"):-len(".json")].split("_confirm-")[0]
         for src in (run.get("start_states") or {}).values():
             if not src:
                 continue
             ref = str(src.get("file", ""))
-            if ref in committed_ends or Path(ref).name == f"end_state_{batch}":
+            name = Path(ref).name
+            own = name == f"end_state_{stamp}.json" or (
+                name in {f"end_state_{stamp}_confirm-{c}.json" for c in lf.CANDIDATES} and _is_file(_abs(ref, roots)))
+            if ref in committed_ends or own:
                 continue
             raise RecorderError(f"integrity: {_rel(run_path, roots)} started from {ref}, which is no longer a "
                                 "committed end state (a restore without its hash files?)")
@@ -562,7 +1273,7 @@ def _cell_good(key: str, run: dict[str, Any], published: str) -> bool:
     original's cell whose commit was published within the record date (prereg G1: the hash file made that day)
     and, for a judged candidate cell, whose candidate was recorded (or no longer required). Candidates are
     judged one by one (prereg G1 per candidate)."""
-    if run["recovered"]:
+    if run["recovered"] or run.get("kind") == "risk_confirmation":
         return True
     if published[:10] != run["record_date"][:10]:
         return False  # published after the record date
@@ -585,6 +1296,31 @@ def committed_inputs_problems(committed: list[tuple[dict[str, Any], dict[str, An
     return sorted(d for d, sha in used.items() if have.get(d) != sha)
 
 
+def _superseded(runs: list[tuple[dict[str, Any], dict[str, Any], str, Path]], roots: Roots) -> set[tuple[str, str]]:
+    """(end-state file, cell) pairs that a committed run of the same record date started from (a risk
+    confirmation's predecessor). Its successor governs the cell whatever the run clocks say (review 21b): the
+    order of same-date states is the committed start_states relation, not run_utc (D14)."""
+    ends = {_rel(r[3], roots): r[0]["record_date"] for r in runs}
+    out: set[tuple[str, str]] = set()
+    for doc, run, _, _ in runs:
+        for key, src in (run.get("start_states") or {}).items():
+            ref = str((src or {}).get("file", ""))
+            if ends.get(ref) == doc["record_date"]:
+                out.add((ref, key))
+    return out
+
+
+def clock_problem(committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]], now: datetime) -> str | None:
+    """A record run must be later than every committed run and commit (review 21b): after a backward clock
+    correction a new run would sort before evidence it builds on. The run waits until the clock passes them."""
+    times = [t for _, run, published, _ in committed for t in (run.get("run_utc"), published) if t]
+    latest = max((_parse(str(t)) for t in times), default=None)
+    if latest is not None and now <= latest:
+        return (f"the clock reads {utc_iso(now)}, not after the latest committed run or commit {utc_iso(latest)} "
+                "(a backward clock correction?): record again after that time (D14)")
+    return None
+
+
 def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]] | None = None
                      ) -> dict[str, tuple[Path, str, dict[str, Any]]]:
     """For every cell: (end-state file, record date, cell state) of its latest good committed end state (latest
@@ -594,9 +1330,10 @@ def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[st
     runs = sorted(_committed_runs(roots) if committed is None else committed,
                   key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
     out: dict[str, tuple[Path, str, dict[str, Any]]] = {}
+    gone = _superseded(runs, roots)
     for doc, run, published, path in runs:
         for key, cell in doc["cells"].items():
-            if key not in out and _cell_good(key, run, published):
+            if key not in out and _cell_good(key, run, published) and (_rel(path, roots), key) not in gone:
                 out[key] = (path, doc["record_date"], cell)
     return out
 
@@ -835,21 +1572,34 @@ def _parse(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+@_journaled(0)
 def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
-           utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> list[Path]:
+           utcnow: Callable[[], datetime] = lambda: datetime.now(UTC), hash_mirror: Path | None = None
+           ) -> list[Path]:
     """Records of every record date from each cell's checkpoint through today (UTC). Earlier dates are
     recovered (RECOVERED with today's date; G1 missing dates). Then the daily hash file, which lists every
     finished file of the study not listed before, and the commit marker that makes this run's records count
-    (D14). One run per study at a time (StudyLock)."""
+    (D14). One run per study at a time (StudyLock). Before the dates: the weekly quality checks that are due
+    (R4). Then the missed dates before today (recovered while a stop is still pending), then the confirmation
+    of a pending risk stop whose check is there (R3), then today; a candidate whose stop is confirmed is no
+    longer stepped (stop rule 1: its records stop). After the commit marker: copies of the hash
+    file and the marker under `hash_mirror` (R5)."""
     now = _now_utc(now)
     if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
         raise RecorderError("records are made only from committed code (a clean worktree, known commit)")
+    if roots.mode == "study" and hash_mirror is None:
+        raise RecorderError("study records need the hash mirror (--hash-mirror or $MONEYLAB_LT_FWD_HASH_MIRROR): its "
+                            "publication intents and copies are the evidence outside the study folder (D22)")
     start_doc, cal = load_start(roots)
     today = _day0(now)
     if not today + RECORD_NOT_BEFORE <= now < today + RECORD_NOT_AFTER:
         raise RecorderError(f"record runs between 01:05 and 23:50 UTC, not {utc_iso(now)}")
     with StudyLock(roots):
+        _refuse_rollback(roots, hash_mirror)
         committed = _committed_runs(roots)
+        late = clock_problem(committed, now)
+        if late is not None:
+            raise RecorderError(late)
         cps = cell_checkpoints(roots, committed)
         keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
         states: dict[str, lf.CellState] = {}
@@ -863,51 +1613,209 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
             else:
                 s, e = key.split("/")
                 states[key], done[key] = lf.CellState.initial(s, e), cal.j0 - lf.DAY
-        next_date = min(done.values()) + lf.DAY
+        written: list[Path] = []
+        runs: list[list[str]] = []
+        for monday in weekly_mondays(cal, now):  # R4: due weekly checks (create-new, once per Monday)
+            if not quality_files(roots, monday.strftime("%Y-%m-%d"), "weekly"):
+                written.append(write_quality(roots, "weekly", now=now, cal=cal, monday=monday,
+                                             code_commit=code_commit, clean=clean)[0])
         last_date = min(today, cal.final + lf.DAY)
-        if next_date > last_date:
-            raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(next_date - lf.DAY)}")
         inputs = load_inputs(roots, before=now)
         if lost := committed_inputs_problems(committed, inputs):
             raise RecorderError(f"integrity: pulls used by committed runs are missing or changed: {lost}")
         trial = roots.mode == "trial"
-        written: list[Path] = []
-        runs: list[list[str]] = []
-        date = next_date
-        while date <= last_date:
-            stepped = [k for k in keys if done[k] < date]  # cells whose own checkpoint is before this date
-            cells, new_states, g1, check = _compute_date({k: states[k] for k in stepped}, date, inputs, cal,
-                                                         now=now, today=today, trial=trial)
-            stamp = _stamp(now)
-            date_dir = roots.study / "records" / date.strftime("%Y-%m-%d")
-            recovered = date < today
-            run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"], "mode": roots.mode,
-                       "record_date": utc_iso(date), "signal_day": utc_iso(cal.day_of_record_date(date)),
-                       "run_utc": utc_iso(now), "recovered": recovered,
-                       "recovery_run_date": utc_iso(today) if recovered else None,
-                       "code_commit": code_commit, "start_record_sha256": sha256_file(roots.study / "start.json"),
-                       "start_states": {k: source.get(k) for k in stepped},  # None: the initial state
-                       # the exact cutoff (microseconds): pulls finished strictly before it are the inputs
-                       "input_cutoff_utc": now.isoformat(),
-                       "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
-                       "input_conflicts": inputs.conflicts, "first_decision_check": check,
-                       "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
-                       "decisions": list(lf.DECISIONS), "cells": cells}
-            run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
-            end_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "record_date": utc_iso(date),
-                       "run_utc": utc_iso(now), "run_file": _rel(run_file, roots),
-                       "run_sha256": sha256_file(run_file),
-                       "cells": {k: lf.state_to_doc(v) for k, v in new_states.items()}}
-            end_path = _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
+
+        def stepping() -> list[str]:  # a confirmed stop (stop rule 1) or a cancel hold (D18) ends the records
+            stopped = {c for c in lf.CANDIDATES if states[f"{c}/{lf.SCENARIO_JUDGED}"].progress == lf.STOPPED_RISK
+                       or recording_stopped(roots, c)}
+            return [k for k in keys if k.split("/")[0] not in stopped]
+
+        def step_dates(until: datetime) -> None:
+            cells_now = stepping()
+            if not cells_now:
+                return
+            date = min(done[k] for k in cells_now) + lf.DAY
+            while date <= until:
+                stepped = [k for k in cells_now if done[k] < date]  # cells whose own checkpoint is before it
+                cells, new_states, g1, check = _compute_date({k: states[k] for k in stepped}, date, inputs, cal,
+                                                             now=now, today=today, trial=trial)
+                stamp = _stamp(now)
+                date_dir = roots.study / "records" / date.strftime("%Y-%m-%d")
+                recovered = date < today
+                run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"],
+                           "mode": roots.mode, "record_date": utc_iso(date),
+                           "signal_day": utc_iso(cal.day_of_record_date(date)),
+                           "run_utc": utc_iso(now), "recovered": recovered,
+                           "recovery_run_date": utc_iso(today) if recovered else None,
+                           "code_commit": code_commit,
+                           "start_record_sha256": sha256_file(roots.study / "start.json"),
+                           "start_states": {k: source.get(k) for k in stepped},  # None: the initial state
+                           # the exact cutoff (microseconds): pulls finished strictly before it are the inputs
+                           "input_cutoff_utc": now.isoformat(),
+                           "inputs": inputs.pulls, "inputs_excluded": inputs.excluded,
+                           "input_conflicts": inputs.conflicts, "first_decision_check": check,
+                           "orderbook_snapshot": snapshot_record(roots, date), "g1": g1,
+                           "decisions": list(lf.DECISIONS), "cells": cells}
+                run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
+                end_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "record_date": utc_iso(date),
+                           "run_utc": utc_iso(now), "run_file": _rel(run_file, roots),
+                           "run_sha256": sha256_file(run_file),
+                           "cells": {k: lf.state_to_doc(v) for k, v in new_states.items()}}
+                end_path = _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
+                written.extend([run_file, end_path])
+                runs.append([_rel(end_path, roots), _rel(run_file, roots)])
+                end_ref = {"file": _rel(end_path, roots), "sha256": sha256_file(end_path)}
+                for key in stepped:
+                    states[key], done[key], source[key] = new_states[key], date, end_ref
+                date += lf.DAY
+
+        # review 7 MAJOR-01: the missed dates before today are recovered first, while a stop is still pending
+        # (their G1 entries count); then the confirmations that are due; then today's date
+        step_dates(min(today - lf.DAY, last_date))
+        for c in lf.CANDIDATES:  # R3: a pending stop whose confirmation check is there
+            key = f"{c}/{lf.SCENARIO_JUDGED}"
+            qc = confirmation_check(roots, states[key])
+            if qc is None or holds(roots, c):
+                continue  # a hold (D18) keeps the stop pending and the candidate recorded
+            check_hashes(roots, qc[1])
+            q_inputs = check_inputs(roots, qc[1]) if qc[1]["status"] == ev.PASS else None
+            out = apply_confirmation(c, states[key], qc[1], q_inputs, cal, done[key])
+            if out is None:
+                continue
+            new, outcome, extra = out
+            if outcome == CANCELLED_STOP:  # D18: a cancel hold; the candidate is no longer recorded from here
+                written.append(write_cancel_hold(roots, c, qc, extra, record_date=done[key], now=now,
+                                                 code_commit=code_commit))
+                continue
+            run_file, end_path = _write_confirmation(roots, start_doc, key, states[key], new, outcome, extra,
+                                                     qc, now=now, code_commit=code_commit, source=source.get(key),
+                                                     record_date=done[key])
             written += [run_file, end_path]
             runs.append([_rel(end_path, roots), _rel(run_file, roots)])
-            end_ref = {"file": _rel(end_path, roots), "sha256": sha256_file(end_path)}
-            for key in stepped:
-                states[key], done[key], source[key] = new_states[key], date, end_ref
-            date += lf.DAY
+            states[key], source[key] = new, {"file": _rel(end_path, roots), "sha256": sha256_file(end_path)}
+        step_dates(last_date)
+        held_new = [f for f in unlisted_files(roots) if f.is_relative_to(roots.study / "holds")]
+        if not written and not held_new:
+            last = max(done[k] for k in stepping()) if stepping() else max(done.values())
+            raise RecorderError(f"nothing to record: the checkpoint is for {utc_iso(last)}")
         manifest = write_daily_hashes(roots, utcnow=utcnow)
-        written += [manifest, commit_run(roots, manifest, runs, utcnow=utcnow)]
+        if hash_mirror is not None:  # outside the study folder before the local publication (review 15)
+            written.append(write_publication_intent(roots, manifest, runs, hash_mirror, utcnow=utcnow))
+        marker = commit_run(roots, manifest, runs, utcnow=utcnow)
+        written += [manifest, marker]
+    if hash_mirror is not None:
+        written += mirror_hashes(roots, [manifest, marker], hash_mirror)
     return written
+
+
+def intent_dir(roots: Roots, mirror: Path) -> Path:
+    return mirror / roots.study.name / "intents"
+
+
+def write_publication_intent(roots: Roots, manifest: Path, runs: list[list[str]], mirror: Path, *,
+                             utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+    """Create-new, in the hash mirror, after the day's hash file and before the commit marker (D22, review 15):
+    the hash file this run is about to publish (path, SHA-256) and its runs. A publication the study folder later
+    lacks is then visible even if the run stopped before its mirror copies."""
+    t = _now_utc(utcnow())
+    return _create(intent_dir(roots, mirror) / f"intent_{_stamp(t)}.json", _json_bytes(
+        {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "publication_intent", "manifest": _rel(manifest, roots),
+         "manifest_sha256": sha256_file(manifest), "runs": runs, "intent_utc": utc_iso(t)}))
+
+
+def intent_problems(roots: Roots, mirror: Path) -> list[str]:
+    """Publication intents whose hash file the study folder lacks or holds with other bytes. An intent whose hash
+    file is there unchanged is either published (a marker names it) or a run that stopped before its marker
+    (D14: its files are listed later, it never counts); neither is a problem. Unreadable intents are."""
+    out = []
+    for f in _files(intent_dir(roots, mirror), "intent_*.json"):
+        try:
+            doc = _read_json(f)
+            m = _abs(doc["manifest"], roots)
+            ok = _is_file(m) and sha256_file(m) == doc["manifest_sha256"]
+        except (OSError, ValueError, KeyError, TypeError):
+            ok, doc = False, {"manifest": "?"}
+        if not ok:
+            out.append(f"{f.name}: the study folder lacks the hash file {doc.get('manifest')} this intent was about "
+                       "to publish, or it differs (publication intent)")
+    return out
+
+
+def mirror_path(roots: Roots, f: Path, mirror: Path) -> Path:
+    return mirror / roots.study.name / f.relative_to(roots.study)
+
+
+def mirror_hashes(roots: Roots, files: list[Path], mirror: Path) -> list[Path]:
+    """R5: create-new copies of the day's hash file and commit marker under `mirror` (a second disk or folder),
+    written after the commit, so a lost or edited hashes/ can be detected (lt-fwd-status compares the bytes).
+    A copy that fails does not undo the committed run; the error is raised after the run is complete."""
+    out = []
+    for f in files:
+        out.append(_create(mirror_path(roots, f, mirror), f.read_bytes()))
+    return out
+
+
+def rollback_evidence(roots: Roots, mirror: Path) -> list[str]:
+    """mirror_problems without the missing mirror copies (a failed copy is allowed, D22): hash files that only
+    the mirror has or whose copy differs. They mean the study folder was restored or changed on its own; recording
+    and the final steps refuse then, and both histories stay for the user's reconciliation (review 14)."""
+    return [p for p in mirror_problems(roots, mirror) if not p.endswith(": no mirror copy")]
+
+
+def _refuse_rollback(roots: Roots, mirror: Path | None) -> None:
+    if mirror is not None and (bad := rollback_evidence(roots, mirror)):
+        raise RecorderError(f"the hash mirror holds publication evidence the study folder lacks or that differs "
+                            f"(the study folder restored on its own?): {bad[:3]}{' ...' if len(bad) > 3 else ''} "
+                            f"({len(bad)}); nothing is recorded or graded until the user reconciles both (D22)")
+
+
+def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
+    """hashes/ files whose mirror copy is missing or differs, mirror copies whose hashes/ file is missing
+    (a rolled-back hashes/) (R5), publication intents the study folder does not hold and journal copies whose
+    study file is missing or differs (D22)."""
+    out = []
+    base = roots.study / "hashes"
+    for f in _files(base, "*.json"):
+        m = mirror_path(roots, f, mirror)
+        if not _is_file(m):
+            out.append(f"{_rel(f, roots)}: no mirror copy")
+        elif m.read_bytes() != f.read_bytes():
+            out.append(f"{_rel(f, roots)}: mirror copy differs")
+    mbase = mirror / roots.study.name / "hashes"
+    for m in _files(mbase, "*.json"):
+        if not _is_file(base / m.relative_to(mbase)):
+            out.append(f"{_rel(base / m.relative_to(mbase), roots)}: only in the mirror (hashes/ lost or rolled "
+                       "back)")
+    return out + intent_problems(roots, mirror) + journal_problems(roots, mirror)
+
+
+def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, before: lf.CellState,
+                        new: lf.CellState, outcome: str, extra: dict[str, Any], qc: tuple[Path, dict[str, Any]], *,
+                        now: datetime, code_commit: str, source: dict[str, str] | None,
+                        record_date: datetime) -> tuple[Path, Path]:
+    """A risk-confirmation run (R3) for a confirmed stop, NOT_EVALUABLE or a deferred check: the outcome, the
+    check it used and the status change; its end state is the cell's checkpoint from then on. A cancel writes a
+    cancel hold instead (D18). The original records and their hashes stay as they are."""
+    status = lf.status_record(new)
+    status["change"] = {"from": {"progress": before.progress, "risk": before.risk}, "reason": outcome,
+                        "measure_time": extra.get("measure_time")}
+    stamp = f"{_stamp(now)}_confirm-{key.split('/')[0]}"  # both candidates can be confirmed in one run
+    date_dir = roots.study / "records" / record_date.strftime("%Y-%m-%d")
+    run_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "label": start_doc["label"], "mode": roots.mode,
+               "kind": "risk_confirmation", "record_date": utc_iso(record_date),
+               "signal_day": utc_iso(record_date - lf.DAY), "run_utc": utc_iso(now), "recovered": False,
+               "recovery_run_date": None, "code_commit": code_commit,
+               "start_record_sha256": sha256_file(roots.study / "start.json"), "start_states": {key: source},
+               "check_file": {"file": _rel(qc[0], roots), "sha256": sha256_file(qc[0])},
+               "input_cutoff_utc": qc[1]["input_cutoff_utc"], "inputs": qc[1]["inputs"], "outcome": outcome,
+               "confirmation": extra.get("confirmation"), "corrections": extra.get("corrections", {}),
+               "version": new.version, "g1": {}, "decisions": list(lf.DECISIONS),
+               "cells": {key: {"status": status}}}
+    run_file = _create(date_dir / f"run_{stamp}.json", _json_bytes(run_doc))
+    end_doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "kind": "risk_confirmation", "record_date": utc_iso(record_date),
+               "run_utc": utc_iso(now), "run_file": _rel(run_file, roots), "run_sha256": sha256_file(run_file),
+               "cells": {key: lf.state_to_doc(new)}}
+    return run_file, _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
 
 
 def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
@@ -918,6 +1826,8 @@ def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
     published = _now_utc(utcnow())
     doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "manifest": _rel(manifest, roots),
            "manifest_sha256": sha256_file(manifest), "runs": runs, "published_utc": utc_iso(published)}
+    if not runs:  # an execution that wrote only quality checks (e.g. Monday after 02:00): no run is committed
+        doc["quality_only"] = True
     return _create(roots.study / "hashes" / published.strftime("%Y-%m-%d") / f"published_{_stamp(published)}.json",
                    _json_bytes(doc))
 
@@ -933,6 +1843,8 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
     run = _read_json(run_file)
     end = _read_json(run_file.with_name(run_file.name.replace("run_", "end_state_", 1)))
     _, cal = load_start(roots)
+    if run.get("kind") == "risk_confirmation":
+        return _replay_confirmation(roots, run, end, cal, code_commit)
     diffs = []
     if code_commit != run["code_commit"]:
         diffs.append("code_commit")
@@ -946,7 +1858,7 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
             states[key] = lf.CellState.initial(s, e)
             continue
         f = _abs(src["file"], roots)
-        if not f.is_file() or sha256_file(f) != src["sha256"]:
+        if not _is_file(f) or sha256_file(f) != src["sha256"]:
             raise RecorderError(f"integrity: start state {src['file']} of {key} is missing or changed")
         doc = _read_json(f)
         if key not in doc["cells"] or _parse(doc["record_date"]) != date - lf.DAY:
@@ -970,12 +1882,57 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
     return diffs
 
 
+def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any], cal: lf.Calendar,
+                         code_commit: str) -> list[str]:
+    """G4 of a risk-confirmation run: the same start state, the same check record (SHA-256) and its inputs give
+    the same outcome, status, version and end state."""
+    diffs = []
+    if code_commit != run["code_commit"]:
+        diffs.append("code_commit")
+    if sha256_file(roots.study / "start.json") != run["start_record_sha256"]:
+        diffs.append("start_record")
+    (key, src), = run["start_states"].items()
+    f = _abs(src["file"], roots)
+    if not _is_file(f) or sha256_file(f) != src["sha256"]:
+        raise RecorderError(f"integrity: start state {src['file']} of {key} is missing or changed")
+    cur = lf.state_from_doc(_read_json(f)["cells"][key])
+    qf = _abs(run["check_file"]["file"], roots)
+    if not _is_file(qf) or sha256_file(qf) != run["check_file"]["sha256"]:
+        raise RecorderError(f"integrity: check record {run['check_file']['file']} is missing or changed")
+    q = _read_json(qf)
+    if q["inputs"] != run["inputs"] or q["input_cutoff_utc"] != run["input_cutoff_utc"]:
+        diffs.append("inputs")
+    check_hashes(roots, q)
+    inputs = check_inputs(roots, q) if q["status"] == ev.PASS else None
+    out = apply_confirmation(key.split("/")[0], cur, q, inputs, cal, _parse(run["record_date"]))
+    if out is None:
+        return diffs + ["outcome"]
+    new, outcome, extra = out
+    if outcome != run["outcome"]:
+        diffs.append("outcome")
+    for name in ("corrections", "confirmation"):
+        if json.loads(_json_bytes(extra.get(name, {} if name == "corrections" else None))) != run.get(name):
+            diffs.append(name)
+    status = lf.status_record(new)
+    status["change"] = {"from": {"progress": cur.progress, "risk": cur.risk}, "reason": outcome,
+                        "measure_time": extra.get("measure_time")}
+    if json.loads(_json_bytes(status)) != run["cells"][key]["status"]:
+        diffs.append("status")
+    if new.version != run["version"]:
+        diffs.append("version")
+    if lf.state_to_doc(new) != end["cells"][key]:
+        diffs.append("end state")
+    return diffs
+
+
 def _pull_finished(d: Path) -> bool:
     """A pull directory no longer changes: pull.json says complete or failed and has a finish time."""
     try:
         doc = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    except (FileNotFoundError, ValueError):
+        return False  # not written yet, or being written
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot read {d / PULL_FILE}: {exc} (retry when it is readable)") from exc
     return doc.get("status") in ("complete", "failed") and bool(doc.get("finished_utc"))
 
 
@@ -985,13 +1942,15 @@ def unlisted_files(roots: Roots) -> list[Path]:
     listed = _listed(roots)
     out: list[Path] = []
     out += _files(roots.orderbook)
-    if roots.candles.exists():
-        for d in roots.candles.iterdir():
-            if d.is_dir() and _pull_finished(d):
-                out += _files(d)
-    if (roots.study / "start.json").exists():
+    for d in _subdirs(roots.candles):
+        if _pull_finished(d):
+            out += _files(d)
+    if _exists(roots.study / "start.json"):
         out.append(roots.study / "start.json")
     out += _files(roots.study / "records", "*.json")
+    out += _files(roots.study / "quality", "*.json")  # quality check records (R4)
+    out += _files(roots.study / "holds", "*.json")  # user holds (D18)
+    out += _files(roots.study / "reports", "*.json")  # interim and final reports
     # earlier commit markers (each names its own hash file's SHA-256)
     out += _files(roots.study / "hashes", "published_*.json")
     return sorted(p for p in out if _rel(p, roots) not in listed)
@@ -1006,6 +1965,440 @@ def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda:
            "created_utc": utc_iso(now), "files": files}
     return _create(roots.study / "hashes" / now.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",
                    _json_bytes(doc))
+
+
+# --- interim and final reports ---------------------------------------------------------------------------------
+
+def _report_guard(roots: Roots, code_commit: str, clean: bool) -> None:
+    if roots.mode == "trial":
+        raise RecorderError("the DRY_RUN trial has no performance (D11): no report")
+    if roots.mode != "fixture" and (not clean or code_commit == "unknown"):
+        raise RecorderError("reports are made only from committed code (a clean worktree, known commit)")
+
+
+def _candidate_states(roots: Roots) -> dict[str, tuple[str, lf.CellState] | None]:
+    cps = cell_checkpoints(roots)
+    out: dict[str, tuple[str, lf.CellState] | None] = {}
+    for c in lf.CANDIDATES:
+        key = f"{c}/{lf.SCENARIO_JUDGED}"
+        out[c] = (cps[key][1], lf.state_from_doc(cps[key][2])) if key in cps else None
+    return out
+
+
+def _require_records_through(roots: Roots, through: datetime, what: str) -> dict[str, tuple[str, lf.CellState]]:
+    """Every candidate still recorded (ACTIVE) has committed records through `through`: missed dates are
+    recovered by lt-fwd-record first, so their G1 missing dates are counted (MAJOR 5)."""
+    states = _candidate_states(roots)
+    out = {}
+    for c, v in states.items():
+        if v is None:
+            raise RecorderError(f"{what}: candidate {c} has no committed record")
+        rdate, st = v
+        if st.progress == lf.ACTIVE and _parse(rdate) < through:
+            raise RecorderError(f"{what}: candidate {c} is recorded through {rdate[:10]}, not "
+                                f"{through.strftime('%Y-%m-%d')}; run lt-fwd-record first (missed dates are "
+                                "recovered and counted)")
+        out[c] = v
+    return out
+
+
+def snapshots_through(roots: Roots, cal: lf.Calendar, through: datetime) -> dict[str, dict[str, Any]]:
+    out, t = {}, cal.j0
+    while t <= through:
+        out[t.strftime("%Y-%m-%d")] = snapshot_record(roots, t)
+        t += lf.DAY
+    return out
+
+
+def day_cutoff(roots: Roots, record_date: datetime) -> str | None:
+    """The publication time of the recording execution of `record_date` (review 3 MINOR-04): the earliest
+    commit that has a run of that date for every candidate still recorded then (the latest of the candidates'
+    earliest such commits)."""
+    first: dict[str, str] = {}
+    for doc, run, published, _ in _committed_runs(roots):
+        if run.get("kind") == "risk_confirmation" or run["record_date"] != utc_iso(record_date):
+            continue
+        for c in lf.CANDIDATES:
+            key = f"{c}/{lf.SCENARIO_JUDGED}"
+            # only an eligible cell (review 11 MINOR-02): a late original is not the day's record, its recovery is
+            if key in doc["cells"] and _cell_good(key, run, published) and (c not in first or published < first[c]):
+                first[c] = published
+    return max(first.values()) if first else None
+
+
+def replay_all(roots: Roots, code_commit: str, through: datetime, published_by: str | None = None
+               ) -> dict[str, Any]:
+    """G4 over every committed run (dates, recoveries, confirmations) with record date <= `through` (and, with
+    `published_by`, published by then)."""
+    runs = sorted((r for r in _committed_runs(roots) if _parse(r[1]["record_date"]) <= through
+                   and (published_by is None or r[2] <= published_by)),
+                  key=lambda r: (r[1]["run_utc"], r[3].name))
+    out = []
+    for doc, _, _, _ in runs:
+        diffs = replay_run(roots, _abs(doc["run_file"], roots), code_commit=code_commit)
+        if diffs:
+            out.append({"run_file": doc["run_file"], "differences": diffs})
+    return {"runs": len(runs), "mismatches": out, "status": "MATCH" if runs and not out else (
+        "MISMATCH" if out else "NO_COMMITTED_RUN")}
+
+
+def states_at(roots: Roots, through: datetime, published_by: str | None = None) -> dict[str, lf.CellState]:
+    """The candidates' E0 states of the latest committed end state with record date <= `through` (published by
+    `published_by`)."""
+    runs = sorted((r for r in _committed_runs(roots) if _parse(r[0]["record_date"]) <= through
+                   and (published_by is None or r[2] <= published_by)),
+                  key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
+    out: dict[str, lf.CellState] = {}
+    gone = _superseded(runs, roots)
+    for doc, run, published, path in runs:
+        for c in lf.CANDIDATES:
+            key = f"{c}/{lf.SCENARIO_JUDGED}"
+            if c not in out and key in doc["cells"] and _cell_good(key, run, published) \
+                    and (_rel(path, roots), key) not in gone:
+                out[c] = lf.state_from_doc(doc["cells"][key])
+    return out
+
+
+def daily_fills(daily: dict[str, dict[str, Any]], through: datetime) -> list[dict[str, Any]]:
+    """Regular E0 fills on the scheduled bar booked in the (corrected) daily ledger through `through`."""
+    out = []
+    for rdate in sorted(daily):
+        if _parse(rdate) > through:
+            continue
+        for b in daily[rdate].get("fills_booked", []):
+            if b.get("kind") == "primary" and not b.get("virtual"):
+                out.append({"side": b["order"]["side"], "ref_price": Decimal(b["ref_price"]),
+                            "fill_time": b["fill_time"]})
+    return out
+
+
+@_journaled(0)
+def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool,
+                         hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
+    """Interim report t (E12), once per t, after that day's record run (prereg: 그날 기록 실행 뒤): the candidates'
+    committed records reach record date J0 + t (M_t). t = 90 adds the operational review from what was committed
+    by that day's recording run (D20): G1 per candidate from the states then, G2, a provisional G3 from the
+    corrected daily-ledger fills, and G4 replay of every committed run through J0 + t. Report only: it declares
+    no pass and changes no value or rule."""
+    now = _now_utc(now)
+    _report_guard(roots, code_commit, clean)
+    start, cal = load_start(roots)
+    after = cal.j0 + t * lf.DAY + RECORD_NOT_BEFORE
+    if now < after:
+        raise RecorderError(f"interim report {t} runs after {utc_iso(after)}")
+    if _files(roots.study / "reports", f"interim_{t:03d}_*.json"):
+        raise RecorderError(f"interim report {t} exists (once per point)")
+    _require_records_through(roots, cal.j0 + t * lf.DAY, f"interim report {t}")
+    cutoff = day_cutoff(roots, cal.j0 + t * lf.DAY)  # the data and records of that day's recording execution
+    inputs = load_inputs(roots, before=_parse(cutoff) if cutoff else now)
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "interim", "start_label": start["label"],
+           "input_cutoff_utc": cutoff or now.isoformat(), "inputs": inputs.pulls, "code_commit": code_commit,
+           "decisions": [d for d in ev.EVAL_DECISIONS if d.startswith(("E7 ", "E8 ", "E12 "))]
+           } | ev.interim(inputs.daily, inputs.hourly, cal, t)
+    if t == ev.INTERIM_DAYS[0]:  # 운영 점검: from the committed daily ledger through record date J0 + t
+        through = cal.j0 + t * lf.DAY
+        snaps = snapshots_through(roots, cal, through)
+        at = states_at(roots, through, cutoff)
+        doc["operational_review"] = {
+            "through_record_date": through.strftime("%Y-%m-%d"),
+            "g1": {c: {"missing_dates": list(st.g1_missing), "longest_consecutive": st.g1_longest,
+                       "progress": st.progress, "risk": st.risk} for c, st in at.items()},
+            "g2": ev.g2(snaps, cal, through),
+            "published_by": cutoff,
+            "g3_provisional": {c: ev.g3_pairs(daily_fills(daily_ledger_records(
+                roots, f"{c}/{lf.SCENARIO_JUDGED}", published_by=cutoff), through), snaps) for c in lf.CANDIDATES},
+            "g4": replay_all(roots, code_commit, through, cutoff)}
+    return _create(roots.study / "reports" / f"interim_{t:03d}_{_stamp(now)}.json", _json_bytes(doc)), doc
+
+
+def final_quality(roots: Roots) -> tuple[Path, dict[str, Any]] | None:
+    """The final data set: the final recheck if there is one (it exists only under the stop rule 1
+    exception and is then the final result for every candidate), else the final check."""
+    return latest_quality(roots, "final", "final_recheck") or latest_quality(roots, "final", "final")
+
+
+DECLARATION_KEYS = ("peeked_before_j0", "user_stopped_after_quality_alert", "ambiguities")
+
+
+def daily_ledger_records(roots: Roots, key: str, *, with_time: bool = False, published_by: str | None = None
+                         ) -> dict[str, Any]:
+    """The daily ledger of one cell by record date: committed run records, later runs and the corrected
+    version of risk confirmations replacing earlier ones (the latest version of each date), using only commits
+    published by `published_by` when given. `with_time`: (record, run_utc of the run that wrote it)."""
+    out: dict[str, Any] = {}
+    for _, run, published, _ in sorted(_committed_runs(roots), key=lambda r: (r[1]["run_utc"], r[3].name)):
+        if published_by is not None and published > published_by:
+            continue
+        if run.get("kind") == "risk_confirmation":
+            if key in run["cells"]:
+                out.update({k: (v, run["run_utc"]) for k, v in run.get("corrections", {}).items()})
+            continue
+        if key in run["cells"]:
+            out[run["record_date"]] = (run["cells"][key], run["run_utc"])
+    return out if with_time else {k: v[0] for k, v in out.items()}
+
+
+def bucket_arrivals(roots: Roots, before: datetime) -> dict[tuple[str, datetime], datetime]:
+    """(interval, bucket start) -> the creation time of the earliest complete pull that has it."""
+    out: dict[tuple[str, datetime], datetime] = {}
+    for pdat in pull_data(roots, before=before)[0]:
+        t = _pull_created(pdat.dir)
+        for b in pdat.bars:
+            k = (pdat.interval, b.start_utc)
+            if k not in out or t < out[k]:
+                out[k] = t
+    return out
+
+
+LEDGER_METADATA = frozenset({"recorded_utc", "run_utc", "recovered", "recovery_run_date"})
+LOOKBACK_FOR = {"A": 200, "B": 61}  # daily closes a decision reads (prereg: 200 / 61 consecutive closes)
+
+
+def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
+                       arrivals: dict[tuple[str, datetime], datetime] | None = None, strategy: str = "A"
+                       ) -> list[dict[str, Any]]:
+    """Dates whose decision, E0 fill or measured equity differ between the daily and the final ledger. With
+    `daily` from daily_ledger_records(with_time=True) and `arrivals`, each difference lists the buckets of its
+    windows (daily: the strategy's lookback of closes through the signal day; hourly: signal day - 1 d .. record
+    date + 2 d) that were confirmed by the daily run's time but collected only after it, as possible causes
+    (late or re-collected bars). A later difference without such a bucket names the first earlier difference
+    it may follow from (a changed position carries forward); otherwise the cause is another one (e.g. the
+    first-decision check D12). These are candidates for a cause, not a verified one."""
+    timed = bool(daily) and isinstance(next(iter(daily.values())), tuple)
+    def view(r: dict[str, Any]) -> dict[str, Any]:
+        # every field of the decision, the E0 fill and the measurement (review 13 MINOR-01), without the
+        # operational metadata of when and by which run a record was made (LEDGER_METADATA)
+        def strip(x: Any) -> Any:
+            if isinstance(x, dict):
+                return {k: strip(v) for k, v in x.items() if k not in LEDGER_METADATA}
+            if isinstance(x, list):
+                return [strip(v) for v in x]
+            return x
+        return {"decision": strip(r.get("decision", {})), "e0_fill": strip(r.get("e0_fill", r.get("fill", {}))),
+                "measure": strip(r.get("measure", {}))}
+    out: list[dict[str, Any]] = []
+    first_diff: str | None = None
+    for r in final:
+        got = daily.get(r["record_date"])
+        if got is None:
+            out.append({"record_date": r["record_date"], "fields": ["no daily record"]})
+            continue
+        dr, run_utc = got if timed else (got, None)
+        a, b = view(dr), view(json.loads(_json_bytes(r)))
+        diff = [k for k in a if a[k] != b[k]]
+        if diff:
+            item: dict[str, Any] = {"record_date": r["record_date"], "fields": diff,
+                                    "daily": {k: a[k] for k in diff}, "final": {k: b[k] for k in diff}}
+            if arrivals is not None and run_utc is not None:
+                sig, rd = _parse(r["signal_day"]), _parse(r["record_date"])
+                windows = {"day": (sig - (LOOKBACK_FOR.get(strategy, 1) - 1) * lf.DAY, rd + 2 * lf.DAY),
+                           "hour": (sig - lf.DAY, rd + 2 * lf.DAY)}
+                ran = _parse(run_utc)
+                # late = confirmed by the daily run's time (end + 120 s) but collected only after it
+                item["possible_late_buckets"] = sorted(
+                    f"{iv} {utc_iso(t)}" for (iv, t), arr in arrivals.items()
+                    if windows[iv][0] <= t < windows[iv][1] and arr > ran
+                    and t + (lf.DAY if iv == "day" else timedelta(hours=1)) + CONFIRM_DELAY <= ran)
+                if not item["possible_late_buckets"] and first_diff is not None:
+                    item["may_follow_from"] = first_diff
+            first_diff = first_diff or r["record_date"]
+            out.append(item)
+    return out
+
+
+@_journaled(0)
+def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
+                       declaration: dict[str, Any], hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
+    """See _write_final_report; under the study lock, so it cannot run during a final refill or check."""
+    with StudyLock(roots):
+        return _write_final_report(roots, now=now, code_commit=code_commit, clean=clean, declaration=declaration,
+                                   hash_mirror=hash_mirror)
+
+
+def _write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
+                        declaration: dict[str, Any], hash_mirror: Path | None = None
+                        ) -> tuple[Path, dict[str, Any]]:
+    """The final judgment (once): the final ledger on the final check's data set (verified pull hashes), metrics
+    of every cell, B5, f*, G2, G3, P1 - P4, NOT_EVALUABLE conditions and grades. Refused until the candidates'
+    records reach J0 + 364 (missed dates recovered), while a weekly risk confirmation is unresolved, and while
+    the one permitted final re-collection is open. A pending stop whose confirmation is the final check is
+    decided here (E11). `declaration` is the user's statement (DECLARATION_KEYS): judgment data before J0, a
+    stop after a quality alert, and the interpretation list of 알려진 한계 2 (a non-empty list is refused: the
+    interpretation grades are computed by the user's procedure, D18)."""
+    now = _now_utc(now)
+    _report_guard(roots, code_commit, clean)
+    if set(declaration) != set(DECLARATION_KEYS) or not all(
+            isinstance(declaration[k], bool) for k in DECLARATION_KEYS[:2]):
+        raise RecorderError(f"the final report needs the declaration {DECLARATION_KEYS}")
+    if declaration["ambiguities"] or any(holds(roots, c) for c in lf.CANDIDATES):
+        raise RecorderError("an interpretation list or a hold exists (알려진 한계 2): the per-interpretation grades "
+                            "are not automated; follow the D18 procedure and report to the user")
+    start, cal = load_start(roots)
+    if _files(roots.study / "reports", "final_*.json"):
+        raise RecorderError("the final report exists (the judgment is made once)")
+    fq = final_quality(roots)
+    if fq is None:
+        raise RecorderError("no final quality check (lt-fwd-quality --kind final)")
+    if (problem := boundary_problem(roots, hash_mirror)) or read_boundary(roots, hash_mirror) is None:  # type: ignore[arg-type]
+        raise RecorderError(problem or "the final-check boundary is missing from the hash mirror: the user "
+                            "reconciles the evidence first (D17)")
+    _refuse_rollback(roots, hash_mirror)
+    if final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
+        raise RecorderError("the final re-collection was reserved and refill pulls exist, but its done record is "
+                            "missing (stopped mid-refill or lost in a restore): the user reconciles the evidence "
+                            "first (D17); nothing is graded")
+    if final_collection_state(roots, cal) in (FINAL_REFILL_OPEN, FINAL_REFILL_DONE):
+        raise RecorderError("the final check is INVALID with missing candles and doubles as a risk confirmation: "
+                            "re-collect once (--refill) if not done, then lt-fwd-quality --kind final_recheck")
+    states = _require_records_through(roots, cal.j0 + 364 * lf.DAY, "final report")
+    for c, (_, st) in states.items():
+        if st.risk == lf.RISK_STOP_PENDING and st.risk_check != "final":
+            raise RecorderError(f"candidate {c}: the weekly risk confirmation {st.risk_check} is unresolved; "
+                                "run lt-fwd-record (and the recheck) first")
+    qpath, q = fq
+    if lost := history_problems(roots):
+        raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
+                            f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
+    g4 = replay_all(roots, code_commit, cal.j0 + 364 * lf.DAY)
+    if g4["mismatches"]:
+        raise RecorderError(f"G4: committed runs do not replay ({len(g4['mismatches'])}: "
+                            f"{g4['mismatches'][:3]}); the final report runs from the study's code commit and "
+                            "grades nothing while any run differs")
+    inputs = check_inputs(roots, q)
+    if q["kind"] == "final_recheck" and (lost_first := recheck_lost_inputs(
+            roots, {x["dir"]: x["pull_json_sha256"] for x in inputs.pulls})):
+        raise RecorderError(f"integrity: the final recheck lacks pulls of the initial final check: {lost_first}")
+    if lost_inputs := committed_inputs_problems(_committed_runs(roots), inputs):
+        raise RecorderError(f"integrity: pulls used by committed runs are not in the final data set: {lost_inputs}")
+    cells = ev.final_ledger(inputs.daily, inputs.hourly, cal)
+    snaps = snapshots_through(roots, cal, cal.j0 + 364 * lf.DAY)
+    g2 = ev.g2(snaps, cal, cal.j0 + 364 * lf.DAY)
+    grades, g3s, risk, diffs, intraday = {}, {}, {}, {}, {}
+    arrivals = bucket_arrivals(roots, datetime.fromisoformat(q["input_cutoff_utc"]))
+    for c, (_, st) in states.items():
+        progress, unresolved = st.progress, False
+        if st.risk == lf.RISK_STOP_PENDING:  # risk_check == "final"
+            if q["status"] == ev.PASS:
+                conf = ev.confirm_risk(c, inputs.daily, inputs.hourly, cal, cal.j0 + lf.PERIOD_DAYS * lf.DAY)
+                risk[c] = {k: v for k, v in conf.items() if k != "run"}
+                if conf["exceeded"]:
+                    progress = lf.STOPPED_RISK
+                    risk[c] |= {"outcome": CONFIRMED, "version": st.version}
+                else:
+                    # cancelled at the final check (review 4 MINOR-05): the corrected version is the recomputed
+                    # path, persisted here with its version and record digest; the final ledger's judged cell is it
+                    corrected = [json.loads(_json_bytes(r)) for r in conf["run"].records]
+                    risk[c] |= {"outcome": CANCELLED_STOP, "version": st.version + 1,
+                                "corrected_records": corrected,
+                                "corrected_records_sha256": sha256_of(corrected)}
+                    if st.deferred:
+                        progress = lf.NOT_EVALUABLE  # cancelled: the held NOT_EVALUABLE is fixed
+            else:
+                unresolved = True
+                risk[c] = {"check": q["status"], "outcome": "NOT_EVALUABLE (final check as confirmation)"}
+        facts = ev.DailyLedgerFacts(g1_missing_total=len(st.g1_missing), g1_longest=st.g1_longest,
+                                    progress=progress, risk=st.risk, deferred_not_evaluable=st.deferred,
+                                    risk_confirmation_unresolved=unresolved,
+                                    user_stopped=declaration["user_stopped_after_quality_alert"],
+                                    peeked=declaration["peeked_before_j0"])
+        judged = cells[ev.cell_key(c, lf.SCENARIO_JUDGED)]
+        g3s[c] = ev.g3_pairs(ev.regular_e0_fills(judged), snaps)
+        grades[c] = ev.grade_candidate(c, cells, cal, quality_status=q["status"], g3=g3s[c],
+                                       f=ev.fstar(c, inputs.daily, inputs.hourly, cal), facts=facts)
+        diffs[c] = ledger_differences(daily_ledger_records(roots, f"{c}/{lf.SCENARIO_JUDGED}", with_time=True),
+                                      judged.records, arrivals, c)
+        intraday[c] = ev.intraday_drawdown(judged, inputs.hourly)
+    doc = {"schema": SCHEMA, "study": lf.STUDY_ID, "mode": roots.mode, "kind": "final", "start_label": start["label"],
+           "code_commit": code_commit, "quality_file": {"file": _rel(qpath, roots), "sha256": sha256_file(qpath)},
+           "quality_status": q["status"], "input_cutoff_utc": q["input_cutoff_utc"], "inputs": inputs.pulls,
+           "declaration": declaration, "g4": {"runs": g4["runs"], "status": g4["status"]}, "g2": g2, "g3": g3s, "risk_confirmation_at_final": risk, "grades": grades,
+           "promotion_order": ev.promotion_order(grades), "daily_vs_final_ledger": diffs,
+           "intraday_drawdown_reference": intraday,
+           "known_limits": {"ambiguities": [], "note": "the declaration lists no interpretation (알려진 한계 2)"},
+           "cells": {k: ev.metrics(v) for k, v in cells.items()}, "decisions": list(ev.EVAL_DECISIONS)}
+    return _create(roots.study / "reports" / f"final_{_stamp(now)}.json", _json_bytes(doc)), doc
+
+
+# --- status and alerts (R6) ------------------------------------------------------------------------------------
+
+def status_report(roots: Roots, *, now: datetime, hash_mirror: Path | None = None) -> dict[str, Any]:
+    """What the operator must be told now (prereg: "즉시 사용자에게 보고"), read-only: a missing record or hash file,
+    a G1 missing date, RISK_STOP_PENDING, STOPPED_RISK, NOT_EVALUABLE, a weekly check that is INVALID or due and
+    absent, no valid snapshot for today after 01:00 UTC, and hash mirror differences. Performance values are not
+    shown (only statuses), so the report can be read before the final evaluation."""
+    now = _now_utc(now)
+    alerts: list[dict[str, Any]] = []
+    start, cal = load_start(roots)
+    today = _day0(now)
+    try:
+        cps = cell_checkpoints(roots)
+    except RecorderError as exc:
+        alerts.append({"kind": "INTEGRITY", "detail": str(exc)})
+        cps = {}
+    want = today if now >= today + RECORD_NOT_BEFORE + timedelta(hours=1) else today - lf.DAY
+    want = min(want, cal.final + lf.DAY)
+    cells: dict[str, Any] = {}
+    for c in lf.CANDIDATES:
+        key = f"{c}/{lf.SCENARIO_JUDGED}"
+        if key not in cps:
+            cells[c] = None
+            if want >= cal.j0:
+                alerts.append({"kind": "RECORD_MISSING", "candidate": c, "detail": "no committed record"})
+            continue
+        st = lf.state_from_doc(cps[key][2])
+        last = _parse(cps[key][1])
+        cells[c] = {"last_record_date": cps[key][1], "progress": st.progress, "risk": st.risk,
+                    "risk_check": st.risk_check, "g1_missing": len(st.g1_missing), "g1_longest": st.g1_longest,
+                    "version": st.version}
+        if st.progress == lf.ACTIVE and last < want:
+            alerts.append({"kind": "RECORD_MISSING", "candidate": c,
+                           "detail": f"last record date {cps[key][1][:10]}, expected {want.strftime('%Y-%m-%d')}"})
+        if st.g1_missing:
+            alerts.append({"kind": "G1_MISSING", "candidate": c, "dates": list(st.g1_missing)})
+        if st.risk == lf.RISK_STOP_PENDING:
+            alerts.append({"kind": "RISK_STOP_PENDING", "candidate": c, "check": st.risk_check})
+        if st.progress in (lf.STOPPED_RISK, lf.NOT_EVALUABLE):
+            alerts.append({"kind": st.progress, "candidate": c, "detail": st.not_evaluable})
+        if holds(roots, c):
+            alerts.append({"kind": "HOLD", "candidate": c, "files": [_rel(h, roots) for h in holds(roots, c)]})
+    quality = []
+    for m in weekly_mondays(cal, now):
+        label = m.strftime("%Y-%m-%d")
+        q = latest_quality(roots, label, "recheck") or latest_quality(roots, label, "weekly")
+        if q is None:
+            if m + QUALITY_AFTER + lf.DAY <= now:  # the next record run would have written it
+                alerts.append({"kind": "QUALITY_MISSING", "monday": label})
+            continue
+        quality.append({"monday": label, "kind": q[1]["kind"], "status": q[1]["status"]})
+    final_started = latest_quality(roots, "final", "final") is not None
+    for item in quality:  # every INVALID result, not only the latest (review 7 MINOR-04)
+        if item["status"] != ev.INVALID:
+            continue
+        if item["kind"] == "weekly" and final_started:
+            alerts.append({"kind": "QUALITY_INVALID", "monday": item["monday"], "check": "weekly",
+                           "detail": "the final check has started: no weekly re-collection or recheck any more "
+                                     "(D17); an open weekly confirmation is the user's reconciliation (the final "
+                                     "report refuses until then)"})
+        elif item["kind"] == "weekly":
+            alerts.append({"kind": "QUALITY_INVALID", "monday": item["monday"], "check": "weekly",
+                           "detail": "stop rule 2: collection continues; re-collect what can be collected again "
+                                     "(lt-fwd-collect --refill-start/--refill-end), then lt-fwd-quality --kind "
+                                     "recheck; the user decides whether the study continues"})
+        else:
+            alerts.append({"kind": "QUALITY_RECHECK_INVALID", "monday": item["monday"], "check": item["kind"],
+                           "detail": "the one recheck is INVALID too: no further recheck; the user decides "
+                                     "whether the study continues"})
+    if cal.j0 <= today <= cal.j0 + 364 * lf.DAY and now >= today + timedelta(hours=1):
+        if snapshot_record(roots, today)["status"] != "VALID":
+            alerts.append({"kind": "SNAPSHOT_MISSING", "date": today.strftime("%Y-%m-%d")})
+    mirror = None
+    if hash_mirror is not None:
+        mirror = mirror_problems(roots, hash_mirror)
+        if mirror:
+            alerts.append({"kind": "HASH_MIRROR", "problems": mirror})
+    return {"study": lf.STUDY_ID, "mode": roots.mode, "label": start["label"], "now_utc": utc_iso(now),
+            "j0": utc_iso(cal.j0), "expected_record_date": want.strftime("%Y-%m-%d"), "candidates": cells,
+            "weekly_quality": quality, "hash_mirror_problems": mirror, "alerts": alerts}
 
 
 def _rel(p: Path, roots: Roots) -> str:
