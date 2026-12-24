@@ -1199,3 +1199,54 @@ def test_unreadable_pull_json_stops_the_daily_inputs_too(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "read_text", held)
     with pytest.raises(rec.RecorderError, match="cannot read pull.json"):
         rec.load_inputs(other, before=tc + timedelta(hours=1))
+
+
+@pytest.mark.parametrize("target", ["pull_json_again", "page", "page_meta"])
+def test_verifier_read_error_refuses_the_recheck_instead_of_q1(tmp_path, monkeypatch, target):
+    # review 19 MAJOR-01: the header read and hash succeed; only the verifier's later read fails
+    other = rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    now = MONDAY + DAY + timedelta(hours=3)
+    rec.write_quality(other, "weekly", now=now, cal=CAL, monday=MONDAY)
+    tc = MONDAY + DAY + timedelta(hours=2, minutes=10)
+    (pulled,) = rec.collect(candle_client(tc), other, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)[:1]
+    from moneylab.providers.upbit import candle_store as cs
+    real_read = cs._read_json
+    real_hash = cs.sha256_file
+
+    def held_read(path):
+        p = Path(path)
+        if p.parent.name in (pulled["dir"], "pages") and pulled["dir"] in str(p) and (
+                (target == "pull_json_again" and p.name == "pull.json")
+                or (target == "page_meta" and p.name.endswith(".meta.json"))):
+            raise PermissionError(13, "held by another process", str(p))
+        return real_read(path)
+
+    def held_hash(path):
+        if target == "page" and pulled["dir"] in str(path) and Path(path).parent.name == "pages":
+            raise PermissionError(13, "held by another process", str(path))
+        return real_hash(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(cs, "_read_json", held_read)
+        m.setattr(cs, "sha256_file", held_hash)
+        with pytest.raises(rec.RecorderError, match="cannot read the pull's files"):
+            rec.write_quality(other, "recheck", now=now + timedelta(seconds=1), cal=CAL, monday=MONDAY)
+    assert rec.latest_quality(other, MONDAY.strftime("%Y-%m-%d"), "recheck") is None  # not consumed
+    _, recheck = rec.write_quality(other, "recheck", now=now + timedelta(seconds=2), cal=CAL, monday=MONDAY)
+    assert pulled["dir"] in {x["dir"] for x in recheck["inputs"]}
+
+
+def test_verifier_keeps_real_defects_as_failed_verification(tmp_path):
+    # a missing page or changed bytes is a defect of the evidence (Q1), not a read error
+    from moneylab.providers.upbit import candle_store as cs
+    other = rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
+    tc = CAL.j0 + timedelta(hours=1, minutes=6)
+    (pulled,) = rec.collect(candle_client(tc), other, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)[:1]
+    page = sorted((other.candles / pulled["dir"] / "pages").glob("0000.json"))[0]
+    page.write_bytes(page.read_bytes() + b" ")
+    rep = cs.verify_candle_pull(other.candles / pulled["dir"])
+    assert not rep.ok and rep.io_errors == [] and "io_errors" not in rep.to_dict()
+    page.unlink()
+    rep = cs.verify_candle_pull(other.candles / pulled["dir"])
+    assert not rep.ok and rep.io_errors == []

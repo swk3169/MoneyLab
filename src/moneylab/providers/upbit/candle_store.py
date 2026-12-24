@@ -197,17 +197,31 @@ class CandleVerifyReport:
     candles: int | None = None
     problems: list[str] = field(default_factory=list)
     replay: dict[str, Any] | None = None  # quality report recomputed from the stored bytes
+    # problems that are read errors of files that exist (a sharing violation, a permission error), not defects
+    # of the evidence: a caller that must not record a failed verification for them retries later (LT-FWD D17)
+    io_errors: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return not self.problems
 
-    def to_dict(self) -> dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items()} | {"ok": self.ok}
+    def to_dict(self) -> dict[str, Any]:  # unchanged output: io_errors is a subset of problems
+        return {k: v for k, v in self.__dict__.items() if k != "io_errors"} | {"ok": self.ok}
+
+    def _problem(self, text: str, exc: BaseException | None = None) -> None:
+        self.problems.append(text)
+        if _transient(exc):
+            self.io_errors.append(text)
 
 
 def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _transient(exc: BaseException | None) -> bool:
+    """A read error of a file or folder that exists: not evidence that the pull is damaged. A missing file
+    (FileNotFoundError) or bad content (ValueError) is a defect."""
+    return isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError | NotADirectoryError)
 
 
 def _utc(text: str) -> datetime:
@@ -221,7 +235,7 @@ def verify_candle_pull(pull_dir: Path) -> CandleVerifyReport:
     try:
         doc = _read_json(pull_dir / PULL_FILE)
     except (OSError, ValueError) as exc:
-        rep.problems.append(f"cannot read {PULL_FILE}: {exc}")
+        rep._problem(f"cannot read {PULL_FILE}: {exc}", exc)
         return rep
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
         rep.problems.append(f"{PULL_FILE} is not a {SCHEMA} document")
@@ -243,7 +257,7 @@ def verify_candle_pull(pull_dir: Path) -> CandleVerifyReport:
             digest = sha256_file(body)
             size = body.stat().st_size
         except (OSError, ValueError) as exc:
-            rep.problems.append(f"page {i}: cannot read: {exc}")
+            rep._problem(f"page {i}: cannot read: {exc}", exc)
             continue
         if digest != p.get("sha256") or digest != meta.get("sha256"):
             rep.problems.append(f"page {i}: SHA-256 mismatch (file {digest[:12]}, pull.json "
@@ -262,7 +276,7 @@ def verify_candle_pull(pull_dir: Path) -> CandleVerifyReport:
         present = {f.name for f in (pull_dir / "pages").iterdir()}
     except OSError as exc:
         present = set()
-        rep.problems.append(f"cannot list pages/: {exc}")
+        rep._problem(f"cannot list pages/: {exc}", exc)
     if present - expected:
         rep.problems.append(f"unlisted files in pages/: {sorted(present - expected)}")
     if expected - present:
@@ -282,7 +296,7 @@ def verify_candle_pull(pull_dir: Path) -> CandleVerifyReport:
             settle_seconds=settings["settle_seconds"], page_count=settings["page_count"],
             max_pages=settings["max_pages"])
     except Exception as exc:  # any failure here means the saved report cannot be reproduced
-        rep.problems.append(f"replay failed: {type(exc).__name__}: {exc}")
+        rep._problem(f"replay failed: {type(exc).__name__}: {exc}", exc)
         return rep
     rep.replay = json.loads(json.dumps(replay.report.to_dict()))
     rep.candles = replay.report.candles

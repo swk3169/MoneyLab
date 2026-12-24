@@ -618,6 +618,9 @@ def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
             raise RecorderError(f"{d.name}: provenance, market or interval does not match the {roots.mode} root")
         sha = sha256_file(d / PULL_FILE)
         rep = verify_candle_pull(d)
+        if rep.io_errors:  # review 19: a read error is not a failed verification (Q1); nothing is recorded now
+            raise RecorderError(f"{d.name}: cannot read the pull's files ({rep.io_errors[:3]}); no check is made "
+                                "now (retry when the files are readable, D17)")
         if not rep.ok:
             out.append(ev.PullData(d.name, iv, sha, False, (), tuple(str(x) for x in rep.problems)))
             continue
