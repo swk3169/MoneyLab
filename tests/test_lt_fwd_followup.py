@@ -942,7 +942,7 @@ def test_status_does_not_advise_a_weekly_recheck_after_the_final_check(study, tm
 def test_study_records_need_the_hash_mirror(tmp_path):
     # review 15 MAJOR-01: the study mode publishes only with evidence outside the study folder
     st = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study")
-    rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40)
+    rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40, hash_mirror=tmp_path / "mirror")
     t = CAL.j0 + timedelta(hours=1, minutes=10)
     with pytest.raises(rec.RecorderError, match="study commands need the hash mirror"):
         rec.record(st, now=t, code_commit="0" * 40, clean=True, utcnow=lambda: t)
@@ -1076,3 +1076,64 @@ def _drop_journal(ro, mir, f, tmp_path, rel=None):
     if src.is_file():  # a file the test wrote by hand has no journal copy
         src.rename(dst)
     return src, dst
+
+
+@pytest.mark.parametrize("stage", ["journal", "before_publication", "after_publication", "killed_between"])
+def test_journal_keeps_evidence_at_every_failure_stage(tmp_path, monkeypatch, stage):
+    # review 17 MAJOR-01 and NOTE-01: a hold (a create-once study file) fails at each stage of the two writes
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    interp = tmp_path / "i.json"
+    interp.write_text("[]", encoding="utf-8")
+    t = CAL.j0 + timedelta(hours=3)
+    real = rec.atomic_create_new_bytes
+    journal = rec.journal_dir(ro, mir)
+
+    def failing(path, data):
+        in_journal = Path(path).is_relative_to(journal)
+        if stage == "journal" and in_journal:
+            raise rec.CreateNewError(OSError("journal disk"), False, None)
+        if in_journal:
+            return real(path, data)
+        if stage == "before_publication":
+            raise rec.CreateNewError(OSError("study disk"), False, None)
+        if stage == "after_publication":
+            real(path, data)
+            raise rec.CreateNewError(PermissionError("temp file held"), True, Path(str(path) + ".tmp"))
+        raise KeyboardInterrupt  # killed between the journal copy and the study file
+
+    with monkeypatch.context() as m:
+        m.setattr(rec, "atomic_create_new_bytes", failing)
+        with pytest.raises((rec.CreateNewError, KeyboardInterrupt)):
+            rec.write_hold(ro, "A", reason="x", interpretations=interp, now=t, code_commit="0" * 40, clean=False,
+                           hash_mirror=mir)
+    held = list((ro.study / "holds").glob("hold_A_*.json")) if (ro.study / "holds").is_dir() else []
+    copies = list((journal / "holds").glob("hold_A_*.json")) if (journal / "holds").is_dir() else []
+    t2 = t + timedelta(minutes=1)
+    again = lambda: rec.write_hold(ro, "A", reason="x", interpretations=interp, now=t2,  # noqa: E731
+                                   code_commit="0" * 40, clean=False, hash_mirror=mir)
+    if stage in ("journal", "before_publication"):  # nothing was made: no evidence, the next command goes on
+        assert held == [] and copies == [] and rec.rollback_evidence(ro, mir) == []
+        assert again().is_file()
+    elif stage == "after_publication":  # the hold exists: its journal copy stays
+        assert len(held) == 1 and len(copies) == 1 and rec.rollback_evidence(ro, mir) == []
+        held[0].unlink()  # then the study folder is restored to before the hold
+        with pytest.raises(rec.RecorderError, match="restored on its own"):
+            again()
+    else:  # killed between the writes: only the journal has it; refused until the user reconciles
+        assert held == [] and len(copies) == 1
+        with pytest.raises(rec.RecorderError, match="restored on its own"):
+            again()
+
+
+def test_start_record_is_journaled_and_needs_the_mirror_in_study_mode(tmp_path):
+    # review 17 MINOR-01
+    st, mir = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study"), tmp_path / "mirror"
+    with pytest.raises(rec.RecorderError, match="study commands need the hash mirror"):
+        rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40)
+    start = rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40, hash_mirror=mir)
+    copy = rec.journal_dir(st, mir) / "start.json"
+    assert copy.read_bytes() == start.read_bytes()
+    start.unlink()  # a restore to before the start record
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.create_start(st, R_DAY + DAY, now=R_DAY + DAY, code_commit="0" * 40, hash_mirror=mir)

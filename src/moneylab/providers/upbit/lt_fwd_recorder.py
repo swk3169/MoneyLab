@@ -101,8 +101,12 @@ def _create(path: Path, data: bytes) -> Path:
         copy = _create_plain(j[1] / path.relative_to(j[0]), data)
         try:
             return _create_plain(path, data)
-        except Exception:
-            copy.unlink(missing_ok=True)  # the study file was not written: its journal copy goes too
+        except Exception as exc:
+            # the copy goes only when the study file is known not to exist; a failure after the file was made
+            # (CreateNewError.final_created: its temp file could not be removed) keeps the evidence (review 17)
+            made = isinstance(exc, CreateNewError) and exc.final_created
+            if not made and not path.exists():
+                copy.unlink(missing_ok=True)
             raise
     return _create_plain(path, data)
 
@@ -180,7 +184,7 @@ class FixtureBookSession(requests.Session):
 
 # --- start record ---------------------------------------------------------------------------------------------
 
-def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
+def _create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str) -> Path:
     """start.json (create-new): the mode and R; the first record date is R + 1. trial records are DRY_RUN."""
     if roots.mode not in MODES:
         raise RecorderError(f"mode must be one of {MODES}")
@@ -409,6 +413,14 @@ def journal_problems(roots: Roots, mirror: Path) -> list[str]:
         elif f.read_bytes() != m.read_bytes():
             out.append(f"{_rel(f, roots)}: differs from its journal copy (journal)")
     return out
+
+
+@_journaled(0)
+def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str,
+                 hash_mirror: Path | None = None) -> Path:
+    """See _create_start; a study command (D22): in study mode it needs the hash mirror, refuses on restore
+    evidence (a journaled start.json the study folder lacks) and journals the start record (review 17)."""
+    return _create_start(roots, r_day, now=now, code_commit=code_commit)
 
 
 @_journaled(1)

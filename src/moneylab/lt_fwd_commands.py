@@ -73,7 +73,7 @@ def cmd_init(args: argparse.Namespace, settings: Any) -> int:
     if args.mode != "fixture" and (not clean or commit == "unknown"):
         print(f"refused: {args.mode} start record needs committed code (commit {commit}, clean={clean})")
         return 1
-    path = rec.create_start(roots, r_day, now=datetime.now(UTC), code_commit=commit)
+    path = rec.create_start(roots, r_day, now=datetime.now(UTC), code_commit=commit, hash_mirror=_mirror(args))
     print(f"{lf.STUDY_ID} {args.mode} start record: {path} (R {args.r_day}, first record date "
           f"{utc_iso(lf.Calendar(r_day).j0)})")
     return 0
@@ -252,6 +252,7 @@ def register(sub: Any) -> None:
                    help="R as YYYY-MM-DD; the first record date is R + 1 (trial: the day before the first "
                         "trial day)")
     roots_args(p)
+    p.add_argument("--hash-mirror", default=None, help=f"the hash mirror with the evidence journal (default: ${HASH_MIRROR_ENV})")
     p.set_defaults(func=cmd_init)
     p = sub.add_parser("lt-fwd-snapshot", help="LT-FWD-01: 00:59 UTC KRW-BTC best bid/ask (public REST)")
     p.add_argument("--source", choices=["live", "fixture"], default="live")
