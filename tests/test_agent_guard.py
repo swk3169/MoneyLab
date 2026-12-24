@@ -1294,6 +1294,10 @@ def run_wrapped(stdin: bytes, script: Path | None = None, python: str | None = N
     cmd = guard_hook()["command"]
     if script is not None:
         cmd = cmd.replace(GUARD_REF, script.as_posix())
+    if python is None and not (REPO / ".venv" / "Scripts" / "python.exe").is_file():
+        # The hook names the Windows repo-root venv. Where it is absent (Linux CI, a worktree without
+        # .venv) the wrapper's behaviour is still under test, so run it with this interpreter.
+        python = Path(sys.executable).as_posix()
     if python is not None:
         cmd = cmd.replace("${CLAUDE_PROJECT_DIR}/.venv/Scripts/python.exe", python)
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(REPO)}
