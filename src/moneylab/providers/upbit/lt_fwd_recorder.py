@@ -1296,6 +1296,31 @@ def committed_inputs_problems(committed: list[tuple[dict[str, Any], dict[str, An
     return sorted(d for d, sha in used.items() if have.get(d) != sha)
 
 
+def _superseded(runs: list[tuple[dict[str, Any], dict[str, Any], str, Path]], roots: Roots) -> set[tuple[str, str]]:
+    """(end-state file, cell) pairs that a committed run of the same record date started from (a risk
+    confirmation's predecessor). Its successor governs the cell whatever the run clocks say (review 21b): the
+    order of same-date states is the committed start_states relation, not run_utc (D14)."""
+    ends = {_rel(r[3], roots): r[0]["record_date"] for r in runs}
+    out: set[tuple[str, str]] = set()
+    for doc, run, _, _ in runs:
+        for key, src in (run.get("start_states") or {}).items():
+            ref = str((src or {}).get("file", ""))
+            if ends.get(ref) == doc["record_date"]:
+                out.add((ref, key))
+    return out
+
+
+def clock_problem(committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]], now: datetime) -> str | None:
+    """A record run must be later than every committed run and commit (review 21b): after a backward clock
+    correction a new run would sort before evidence it builds on. The run waits until the clock passes them."""
+    times = [t for _, run, published, _ in committed for t in (run.get("run_utc"), published) if t]
+    latest = max((_parse(str(t)) for t in times), default=None)
+    if latest is not None and now <= latest:
+        return (f"the clock reads {utc_iso(now)}, not after the latest committed run or commit {utc_iso(latest)} "
+                "(a backward clock correction?): record again after that time (D14)")
+    return None
+
+
 def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[str, Any], str, Path]] | None = None
                      ) -> dict[str, tuple[Path, str, dict[str, Any]]]:
     """For every cell: (end-state file, record date, cell state) of its latest good committed end state (latest
@@ -1305,9 +1330,10 @@ def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[st
     runs = sorted(_committed_runs(roots) if committed is None else committed,
                   key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
     out: dict[str, tuple[Path, str, dict[str, Any]]] = {}
+    gone = _superseded(runs, roots)
     for doc, run, published, path in runs:
         for key, cell in doc["cells"].items():
-            if key not in out and _cell_good(key, run, published):
+            if key not in out and _cell_good(key, run, published) and (_rel(path, roots), key) not in gone:
                 out[key] = (path, doc["record_date"], cell)
     return out
 
@@ -1571,6 +1597,9 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     with StudyLock(roots):
         _refuse_rollback(roots, hash_mirror)
         committed = _committed_runs(roots)
+        late = clock_problem(committed, now)
+        if late is not None:
+            raise RecorderError(late)
         cps = cell_checkpoints(roots, committed)
         keys = [f"{s}/{e}" for s in lf.STRATEGIES for e in lf.SCENARIOS_DAILY]
         states: dict[str, lf.CellState] = {}
@@ -2020,10 +2049,12 @@ def states_at(roots: Roots, through: datetime, published_by: str | None = None) 
                    and (published_by is None or r[2] <= published_by)),
                   key=lambda r: (r[0]["record_date"], r[0]["run_utc"], r[3].name), reverse=True)
     out: dict[str, lf.CellState] = {}
-    for doc, run, published, _ in runs:
+    gone = _superseded(runs, roots)
+    for doc, run, published, path in runs:
         for c in lf.CANDIDATES:
             key = f"{c}/{lf.SCENARIO_JUDGED}"
-            if c not in out and key in doc["cells"] and _cell_good(key, run, published):
+            if c not in out and key in doc["cells"] and _cell_good(key, run, published) \
+                    and (_rel(path, roots), key) not in gone:
                 out[c] = lf.state_from_doc(doc["cells"][key])
     return out
 

@@ -1308,3 +1308,68 @@ def test_interim_wording_names_the_recording_commit_cutoff():
     text = e12[0] if e12 else next(x for v in vars(ev).values() if isinstance(v, (list, tuple))
                                    for x in v if isinstance(x, str) and x.startswith("E12"))
     assert "recording execution" in text and "collected by the report" not in text
+
+
+def _confirm_a(monkeypatch, ro):
+    """A's pending-stop confirmation is due and confirms (STOPPED_RISK); B is left alone."""
+    q = {"kind": "weekly", "label": "x", "status": ev.PASS, "input_cutoff_utc": "2026-06-12T01:09:00+00:00",
+         "inputs": []}
+    qpath = ro.study / "quality" / "x" / "weekly_0.json"
+    if not qpath.exists():
+        qpath.parent.mkdir(parents=True)
+        qpath.write_bytes(rec._json_bytes(q))
+
+    def fake_check(roots_, cur):
+        return (qpath, q) if cur.strategy == "A" and cur.progress == lf.ACTIVE else None
+
+    def fake_apply(c, cur, q_, inputs, cal, record_date, rebuild=None):
+        st = lf.state_from_doc(lf.state_to_doc(cur))
+        st.progress, st.risk, st.risk_check = lf.STOPPED_RISK, lf.RISK_NONE, None
+        return st, rec.CONFIRMED, {"measure_time": "2026-06-11T01:00:00Z", "confirmation": {"exceeded": True}}
+    monkeypatch.setattr(rec, "confirmation_check", fake_check)
+    monkeypatch.setattr(rec, "apply_confirmation", fake_apply)
+    monkeypatch.setattr(rec, "check_inputs", lambda roots_, q_: rec.Inputs(None, None, [], [], []))
+    monkeypatch.setattr(rec, "check_hashes", lambda roots_, q_: None)
+
+
+def test_backward_clock_cannot_reorder_a_confirmation(tmp_path, monkeypatch):
+    # review 21b MAJOR-01: the day's run commits at 01:20; the clock is set back and a run at 01:15 would
+    # commit the confirmation with an earlier time than the state it builds on
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    day_run(ro, CAL.j0 + DAY, at=timedelta(hours=1, minutes=20))
+    _confirm_a(monkeypatch, ro)
+    back = CAL.j0 + DAY + timedelta(hours=1, minutes=15)
+    with pytest.raises(rec.RecorderError, match="backward clock"):
+        rec.record(ro, now=back, code_commit="0" * 40, clean=False, utcnow=lambda: back)
+    assert rec.cell_checkpoints(ro)["A/E0"][2]["progress"] == lf.ACTIVE  # nothing was written
+    later = CAL.j0 + DAY + timedelta(hours=1, minutes=21)
+    rec.record(ro, now=later, code_commit="0" * 40, clean=False, utcnow=lambda: later)
+    assert rec.cell_checkpoints(ro)["A/E0"][2]["progress"] == lf.STOPPED_RISK
+
+
+def test_same_date_order_follows_the_start_states_not_the_clock(tmp_path, monkeypatch):
+    # review 21b MAJOR-01, evidence already written with a backward clock (the guard bypassed): the committed
+    # confirmation still governs A, also after a missed date is recovered
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day_run(ro, CAL.j0, lookback=True)
+    day_run(ro, CAL.j0 + DAY, at=timedelta(hours=1, minutes=20))
+    with monkeypatch.context() as m:
+        _confirm_a(m, ro)
+        m.setattr(rec, "clock_problem", lambda committed, now: None)
+        back = CAL.j0 + DAY + timedelta(hours=1, minutes=15)
+        written = rec.record(ro, now=back, code_commit="0" * 40, clean=False, utcnow=lambda: back)
+    conf = [p for p in written if p.name.startswith("end_state_") and "_confirm-A" in p.name]
+    assert conf and json.loads(conf[0].read_text(encoding="utf-8"))["run_utc"] < lf.utc_iso(
+        CAL.j0 + DAY + timedelta(hours=1, minutes=20))
+    cps = rec.cell_checkpoints(ro)
+    assert cps["A/E0"][0] == conf[0] and cps["A/E0"][2]["progress"] == lf.STOPPED_RISK
+    assert rec.states_at(ro, CAL.j0 + DAY)["A"].progress == lf.STOPPED_RISK
+    tc = CAL.j0 + 2 * DAY + timedelta(hours=1, minutes=6)  # the next recording day is missed
+    rec.collect(candle_client(tc), ro, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)
+    written = day_run(ro, CAL.j0 + 3 * DAY)
+    runs = [json.loads(p.read_text(encoding="utf-8")) for p in written if p.name.startswith("run_")]
+    assert runs and not any(k.startswith("A/") for r in runs for k in r["cells"])  # A's records stopped
+    assert rec.cell_checkpoints(ro)["A/E0"][0] == conf[0]
