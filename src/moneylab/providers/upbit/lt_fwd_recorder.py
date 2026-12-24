@@ -27,7 +27,9 @@ import fnmatch
 import json
 import os
 import re
+import functools
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -83,9 +85,29 @@ def _stamp(t: datetime) -> str:
     return t.strftime(STAMP)
 
 
+# the evidence journal (D22, user's decision after review 16): while a study command runs with a hash mirror, every
+# create-once file of the study folder is first written, byte for byte, to <mirror>/<study>/journal/<same path>
+_JOURNAL: ContextVar[tuple[Path, Path] | None] = ContextVar("lt_fwd_journal", default=None)
+_NOT_JOURNALED = frozenset({"record.lock"})  # the run lock is removed when the run ends
+
+
 def _create(path: Path, data: bytes) -> Path:
     """Create-new (never overwrites); the parent directory is made first. An existing file raises
-    FileExistsError."""
+    FileExistsError. Inside a journaled command, a study file goes to the journal first (D22)."""
+    j = _JOURNAL.get()
+    if j is not None and path.name not in _NOT_JOURNALED and path.is_relative_to(j[0]):
+        if path.exists():
+            raise FileExistsError(str(path))
+        copy = _create_plain(j[1] / path.relative_to(j[0]), data)
+        try:
+            return _create_plain(path, data)
+        except Exception:
+            copy.unlink(missing_ok=True)  # the study file was not written: its journal copy goes too
+            raise
+    return _create_plain(path, data)
+
+
+def _create_plain(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         return atomic_create_new_bytes(path, data)
@@ -344,6 +366,52 @@ def guarded_candle_client(timeout: float, user_agent: str,
                                         session=WindowGuardSession(utcnow)))
 
 
+def journal_dir(roots: Roots, mirror: Path) -> Path:
+    return mirror / roots.study.name / "journal"
+
+
+def _journaled(roots_at: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """A study command (D22): in study mode it needs the hash mirror; with a mirror it refuses on restore
+    evidence first, then journals every create-once study file it writes. A command called inside another
+    (the weekly check inside a record run) uses the outer journal."""
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def run(*args: Any, **kwargs: Any) -> Any:
+            if _JOURNAL.get() is not None:
+                return fn(*args, **kwargs)
+            roots: Roots = args[roots_at]
+            mirror = kwargs.get("hash_mirror")
+            if roots.mode == "study" and mirror is None:
+                raise RecorderError("study commands need the hash mirror (--hash-mirror or "
+                                    "$MONEYLAB_LT_FWD_HASH_MIRROR): its journal is the evidence outside the "
+                                    "study folder (D22)")
+            if mirror is None:
+                return fn(*args, **kwargs)
+            _refuse_rollback(roots, mirror)
+            token = _JOURNAL.set((roots.study, journal_dir(roots, mirror)))
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _JOURNAL.reset(token)
+        return run
+    return wrap
+
+
+def journal_problems(roots: Roots, mirror: Path) -> list[str]:
+    """Journal copies whose study file is missing or has other bytes: the study folder was restored or changed
+    on its own (or a run was killed between the two writes; the user reconciles either way)."""
+    base = journal_dir(roots, mirror)
+    out = []
+    for m in sorted(p for p in base.rglob("*") if p.is_file()) if base.is_dir() else []:
+        f = roots.study / m.relative_to(base)
+        if not f.is_file():
+            out.append(f"{_rel(f, roots)}: in the journal, not in the study folder (journal)")
+        elif f.read_bytes() != m.read_bytes():
+            out.append(f"{_rel(f, roots)}: differs from its journal copy (journal)")
+    return out
+
+
+@_journaled(1)
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
             utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None,
             hash_mirror: Path | None = None) -> list[dict[str, Any]]:
@@ -574,6 +642,7 @@ def latest_quality(roots: Roots, label: str, kind: str) -> tuple[Path, dict[str,
     return (files[-1], _read_json(files[-1])) if files else None
 
 
+@_journaled(0)
 def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
                   r_day: datetime | None = None, monday: datetime | None = None,
                   code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
@@ -585,7 +654,7 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
             return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
                                   code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
     return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday, code_commit=code_commit,
-                          clean=clean)
+                          clean=clean, hash_mirror=hash_mirror)
 
 
 def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
@@ -962,8 +1031,9 @@ def write_cancel_hold(roots: Roots, c: str, qc: tuple[Path, dict[str, Any]], ext
     return _create(roots.study / "holds" / f"hold_{c}_{_stamp(_now_utc(now))}.json", _json_bytes(doc))
 
 
+@_journaled(0)
 def write_hold(roots: Roots, c: str, *, reason: str, interpretations: Path, now: datetime, code_commit: str,
-               clean: bool) -> Path:
+               clean: bool, hash_mirror: Path | None = None) -> Path:
     """A user-operated hold (D18, prereg 알려진 한계 2 and stop rule 1): an ambiguity that decides whether the
     candidate's risk stop is confirmed. While a hold exists the recorder does not apply that candidate's
     confirmation; the stop stays pending and the candidate stays recorded. The interpretation list file is
@@ -1407,6 +1477,7 @@ def _parse(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+@_journaled(0)
 def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
            utcnow: Callable[[], datetime] = lambda: datetime.now(UTC), hash_mirror: Path | None = None
            ) -> list[Path]:
@@ -1602,7 +1673,8 @@ def _refuse_rollback(roots: Roots, mirror: Path | None) -> None:
 
 def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
     """hashes/ files whose mirror copy is missing or differs, mirror copies whose hashes/ file is missing
-    (a rolled-back hashes/) (R5), and publication intents the study folder does not hold (D22)."""
+    (a rolled-back hashes/) (R5), publication intents the study folder does not hold and journal copies whose
+    study file is missing or differs (D22)."""
     out = []
     base = roots.study / "hashes"
     for f in _files(base, "*.json"):
@@ -1616,7 +1688,7 @@ def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
         if not (base / m.relative_to(mbase)).is_file():
             out.append(f"{_rel(base / m.relative_to(mbase), roots)}: only in the mirror (hashes/ lost or rolled "
                        "back)")
-    return out + intent_problems(roots, mirror)
+    return out + intent_problems(roots, mirror) + journal_problems(roots, mirror)
 
 
 def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, before: lf.CellState,
@@ -1899,8 +1971,9 @@ def daily_fills(daily: dict[str, dict[str, Any]], through: datetime) -> list[dic
     return out
 
 
-def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool
-                         ) -> tuple[Path, dict[str, Any]]:
+@_journaled(0)
+def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool,
+                         hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
     """Interim report t (E12), once per t, after that day's record run (prereg: 그날 기록 실행 뒤): the candidates'
     committed records reach record date J0 + t (M_t). t = 90 adds the operational review from what was committed
     by that day's recording run (D20): G1 per candidate from the states then, G2, a provisional G3 from the
@@ -2032,6 +2105,7 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
     return out
 
 
+@_journaled(0)
 def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                        declaration: dict[str, Any], hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
     """See _write_final_report; under the study lock, so it cannot run during a final refill or check."""

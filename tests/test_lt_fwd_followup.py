@@ -406,11 +406,15 @@ def test_final_check_needs_the_quality_only_collection(study):
 
 def test_quality_records_need_committed_code_outside_fixture(tmp_path):
     study_roots = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study")
+    with pytest.raises(rec.RecorderError, match="study commands need the hash mirror"):  # D22
+        rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, code_commit="0" * 40,
+                          clean=True)
+    mir = tmp_path / "mirror"
     with pytest.raises(rec.RecorderError, match="committed code"):
         rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, code_commit="0" * 40,
-                          clean=False)
+                          clean=False, hash_mirror=mir)
     with pytest.raises(rec.RecorderError, match="committed code"):
-        rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, clean=True)
+        rec.write_quality(study_roots, "readiness", now=R_DAY + 2 * DAY, r_day=R_DAY, clean=True, hash_mirror=mir)
 
 
 def test_check_inputs_refuses_a_changed_pull(study, tmp_path):
@@ -722,6 +726,9 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
     (done,) = rec.quality_files(other, "final", rec.REFILL_DONE)
     kept = tmp_path / "done.bak"
     done.rename(kept)
+    with pytest.raises(rec.RecorderError, match="restored on its own"):  # the journal stops it first (D22)
+        rec.write_final_report(other, now=t, code_commit="0" * 40, clean=False, declaration=DECL, hash_mirror=mir)
+    jdone = _drop_journal(other, mir, done, tmp_path)  # without the journal copy the older guards still hold
     try:
         assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
         with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
@@ -732,6 +739,7 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
             rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     finally:
         kept.rename(done)
+        jdone[1].rename(jdone[0])
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_DONE
     # review 11 MAJOR-01: the study folder restored to before the reservation, the refill pulls kept
     gone = tmp_path / "gone"
@@ -739,11 +747,13 @@ def test_lost_refill_done_record_is_unresolved_and_blocks_grading(study, tmp_pat
     for f in [done, *rec.quality_files(other, "final", rec.REFILL_RESERVED),
               other.study / "quality" / "final" / rec.REFILL_SLOT]:
         f.rename(gone / f.name)
+        _drop_journal(other, mir, gone / f.name, tmp_path, rel=f)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED  # no second refill
     with pytest.raises(rec.RecorderError, match="final check has started"):
         rec.collect(candle_client(t), other, now=t, lookback=False, max_pages=5, utcnow=lambda: t, refill=rng, hash_mirror=mir)
     # review 12 MAJOR-01: restored to before the initial final check too: no new final check, no refill
     q.rename(gone / q.name)
+    _drop_journal(other, mir, gone / q.name, tmp_path, rel=q)
     assert rec.final_collection_state(other, CAL) == rec.FINAL_REFILL_UNRESOLVED
     with pytest.raises(rec.RecorderError, match="reconciles the evidence"):
         rec.write_quality(other, "final", now=t + timedelta(minutes=5), cal=CAL, hash_mirror=mir)
@@ -823,6 +833,9 @@ def test_final_boundary_stops_a_study_restored_to_before_the_final_check(tmp_pat
     gone = tmp_path / "gone"
     gone.mkdir()
     path.rename(gone / path.name)  # the restore: the final check is gone, the raw pulls and the mirror stay
+    with pytest.raises(rec.RecorderError, match="restored on its own"):  # the journal stops it first (D22)
+        rec.write_quality(ro, "final", now=t + timedelta(minutes=20), cal=CAL, hash_mirror=mir)
+    _drop_journal(ro, mir, gone / path.name, tmp_path, rel=path)  # without it, the boundary still holds
     t2 = t + timedelta(minutes=20)
     with pytest.raises(rec.RecorderError, match="final check has started"):
         rec.collect(candle_client(t2), ro, now=t2, lookback=False, max_pages=5, utcnow=lambda: t2, hash_mirror=mir)
@@ -931,7 +944,7 @@ def test_study_records_need_the_hash_mirror(tmp_path):
     st = rec.Roots(tmp_path / "raw", tmp_path / "processed", "study")
     rec.create_start(st, R_DAY, now=R_DAY, code_commit="0" * 40)
     t = CAL.j0 + timedelta(hours=1, minutes=10)
-    with pytest.raises(rec.RecorderError, match="study records need the hash mirror"):
+    with pytest.raises(rec.RecorderError, match="study commands need the hash mirror"):
         rec.record(st, now=t, code_commit="0" * 40, clean=True, utcnow=lambda: t)
 
 
@@ -986,3 +999,80 @@ def test_run_stopped_before_its_marker_is_not_a_rollback(tmp_path, monkeypatch):
     t2 = t + timedelta(minutes=5)
     written = rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2, hash_mirror=mir)
     assert any(w.name.startswith("published_") for w in written) and rec.rollback_evidence(ro, mir) == []
+
+
+def test_journal_refuses_a_second_recheck_after_the_first_was_lost_in_a_restore(tmp_path):
+    # review 16 MAJOR-01: the standalone recheck is journaled before it is written; a restore that loses it stops
+    # every study command instead of allowing another recheck
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    day = CAL.j0
+    while day <= MONDAY + DAY:
+        tc = day + timedelta(hours=1, minutes=6)
+        rec.collect(candle_client(tc), ro, now=tc, lookback=day == CAL.j0, max_pages=60, utcnow=lambda: tc,
+                    hash_mirror=mir)
+        t = day + timedelta(hours=1, minutes=10)
+        rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t, hash_mirror=mir)
+        day += DAY
+    backup = tmp_path / "backup"
+    shutil.copytree(ro.study, backup)
+    weekly = rec.latest_quality(ro, MONDAY.strftime("%Y-%m-%d"), "weekly")
+    assert weekly is not None
+    t = MONDAY + DAY + timedelta(hours=3)
+    path, _ = rec.write_quality(ro, "recheck", now=t, cal=CAL, monday=MONDAY, hash_mirror=mir)
+    assert (rec.journal_dir(ro, mir) / path.relative_to(ro.study)).read_bytes() == path.read_bytes()
+    assert rec.rollback_evidence(ro, mir) == []
+    ro.study.rename(tmp_path / "later")
+    shutil.copytree(backup, ro.study)  # the restore: the recheck is gone, the journal keeps it
+    assert any("(journal)" in x for x in rec.rollback_evidence(ro, mir))
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.write_quality(ro, "recheck", now=t + timedelta(hours=1), cal=CAL, monday=MONDAY, hash_mirror=mir)
+    t2 = MONDAY + 2 * DAY + timedelta(hours=1, minutes=10)
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.record(ro, now=t2, code_commit="0" * 40, clean=False, utcnow=lambda: t2, hash_mirror=mir)
+    interp = tmp_path / "i.json"
+    interp.write_text("[]", encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.write_hold(ro, "A", reason="x", interpretations=interp, now=t2, code_commit="0" * 40, clean=False,
+                       hash_mirror=mir)
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.write_interim_report(ro, 1, now=t2, code_commit="0" * 40, clean=False, hash_mirror=mir)
+    with pytest.raises(rec.RecorderError, match="restored on its own"):
+        rec.collect(candle_client(t2), ro, now=t2, lookback=False, max_pages=60, utcnow=lambda: t2,
+                    hash_mirror=mir)
+
+
+@pytest.mark.parametrize("change", ["missing", "changed"])
+def test_publication_intent_refuses_the_final_steps(tmp_path, change):
+    # review 16 NOTE-01: final check, final recheck and final report against an intent whose hash file is gone or
+    # changed (an intent with its hash file intact is covered by test_run_stopped_before_its_marker_is_not_a_rollback)
+    ro, mir = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit="0" * 40)
+    tc = CAL.j0 + timedelta(hours=1, minutes=6)
+    rec.collect(candle_client(tc), ro, now=tc, lookback=True, max_pages=60, utcnow=lambda: tc)
+    t = CAL.j0 + timedelta(hours=1, minutes=10)
+    rec.record(ro, now=t, code_commit="0" * 40, clean=False, utcnow=lambda: t)  # no mirror: no journal
+    manifest = sorted((ro.study / "hashes").rglob("daily_hashes_*.json"))[-1]
+    rec.write_publication_intent(ro, manifest, [], mir, utcnow=lambda: t)
+    if change == "missing":
+        manifest.rename(tmp_path / manifest.name)
+    else:
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+    assert any("publication intent" in x for x in rec.rollback_evidence(ro, mir))
+    tf = CAL.j0 + 365 * DAY + timedelta(hours=1, minutes=15)
+    for call in (lambda: rec.write_quality(ro, "final", now=tf, cal=CAL, hash_mirror=mir),
+                 lambda: rec.write_quality(ro, "final_recheck", now=tf, cal=CAL, hash_mirror=mir),
+                 lambda: rec.write_final_report(ro, now=tf, code_commit="0" * 40, clean=False, declaration=DECL,
+                                                hash_mirror=mir)):
+        with pytest.raises(rec.RecorderError, match="restored on its own"):
+            call()
+    assert rec.read_boundary(ro, mir) is None
+
+
+def _drop_journal(ro, mir, f, tmp_path, rel=None):
+    """Moves the journal copy of study file `rel` (default `f`) aside: a test of the guards under the journal."""
+    src = rec.journal_dir(ro, mir) / (rel or f).relative_to(ro.study)
+    dst = tmp_path / f"journal-{src.name}"
+    if src.is_file():  # a file the test wrote by hand has no journal copy
+        src.rename(dst)
+    return src, dst

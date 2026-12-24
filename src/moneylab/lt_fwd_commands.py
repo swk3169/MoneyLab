@@ -211,7 +211,7 @@ def cmd_hold(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     commit, clean = _git_state()
     path = rec.write_hold(roots, args.candidate, reason=args.reason, interpretations=args.interpretations,
-                          now=datetime.now(UTC), code_commit=commit, clean=clean)
+                          now=datetime.now(UTC), code_commit=commit, clean=clean, hash_mirror=_mirror(args))
     print(f"{lf.STUDY_ID} hold for {args.candidate}: {path} (its risk confirmation is not applied while held; the "
           "final report refuses until the user's interpretation procedure)")
     return 0
@@ -235,7 +235,8 @@ def cmd_report(args: argparse.Namespace, settings: Any) -> int:
         for c, g in doc["grades"].items():
             print(f"  {c}: {g['grade']}" + (f" ({g['grade_reason']})" if g["grade_reason"] else ""))
         return 0
-    path, doc = rec.write_interim_report(roots, args.interim, now=now, code_commit=commit, clean=clean)
+    path, doc = rec.write_interim_report(roots, args.interim, now=now, code_commit=commit, clean=clean,
+                                         hash_mirror=_mirror(args))
     print(f"{lf.STUDY_ID} interim report t={args.interim}: {path} ({doc['label']})")
     return 0
 
@@ -294,6 +295,7 @@ def register(sub: Any) -> None:
     p.add_argument("--reason", required=True)
     p.add_argument("--interpretations", type=Path, required=True, help="JSON list of the interpretations")
     roots_args(p)
+    p.add_argument("--hash-mirror", default=None, help=f"the hash mirror with the evidence journal (default: ${HASH_MIRROR_ENV})")
     p.set_defaults(func=cmd_hold)
     p = sub.add_parser("lt-fwd-report", help="LT-FWD-01: interim or final report (offline, create-new)")
     p.add_argument("--mode", choices=rec.MODES, required=True)
