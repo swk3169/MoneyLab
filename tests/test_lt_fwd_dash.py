@@ -43,8 +43,8 @@ def _cell(key: str = "A/E0") -> dict:
 def make_day(data: Path, d: str, *, mirror: Path | None = None, intervals: tuple[str, ...] = ("day", "hour"),
              mutate: Callable[[dict[str, Any]], Any] | None = None, publish: str | None = None,
              list_run: bool = True, extra: tuple[str, ...] = (), hhmm: str = "0110",
-             extra_entries: tuple[tuple[str, str], ...] = (), marker_extra: dict[str, Any] | None = None
-             ) -> dict[str, str]:
+             extra_entries: tuple[tuple[str, str], ...] = (), marker_extra: dict[str, Any] | None = None,
+             pull_docs: dict[str, dict[str, Any]] | None = None) -> dict[str, str]:
     """One record date as the recorder leaves it; `publish` is the marker's UTC time (default the run day 01:10)."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T{hhmm[:2]}:{hhmm[2:]}:10.000000Z"
@@ -55,7 +55,8 @@ def make_day(data: Path, d: str, *, mirror: Path | None = None, intervals: tuple
     inputs = []
     for i, interval in enumerate(intervals):
         rel = f"raw/upbit/lt_fwd_01_candles/{interval}_KRW-BTC_{ymd}T01100{i}000000Z/pull.json"
-        sha = _w(data / rel, json.dumps({"status": "complete", "interval": interval, "market": "KRW-BTC"}))
+        doc = (pull_docs or {}).get(interval, {"status": "complete", "interval": interval, "market": "KRW-BTC"})
+        sha = _w(data / rel, json.dumps(doc))
         listed.append((rel, sha))
         inputs.append({"dir": rel.split("/")[3], "interval": interval, "candles": 3, "pull_json_sha256": sha})
     for rel in extra:
@@ -507,15 +508,10 @@ def test_one_pull_cannot_stand_for_both_intervals(data):
 
 
 def test_a_pull_whose_stored_interval_disagrees_does_not_count(data):
-    paths = make_day(data, "2026-12-25")
-    run = json.loads((data / paths["run"]).read_text(encoding="utf-8"))
-    hour = next(i for i in run["inputs"] if i["interval"] == "hour")
-    rel = f"raw/upbit/lt_fwd_01_candles/{hour['dir']}/pull.json"
-    sha = _w(data / rel, json.dumps({"status": "complete", "interval": "day", "market": "KRW-BTC"}))
-    make_day(data, "2026-12-26", mutate=lambda r: r.update(inputs=[*r["inputs"][:1], {**hour, "pull_json_sha256": sha}]),
-             extra_entries=((rel, sha),))
-    day = next(d for d in _days(data) if d.date == "2026-12-26")
-    assert "no complete hour pull of the date among its inputs" in day.why_not
+    # review 4/5 MINOR 1: a same-date hour folder whose pull.json says "day"; the input, the hash file and the
+    # bytes agree, so only the stored-interval comparison can reject it
+    make_day(data, "2026-12-25", pull_docs={"hour": {"status": "complete", "interval": "day", "market": "KRW-BTC"}})
+    assert _one_day(data).why_not == ["no complete hour pull of the date among its inputs"]
 
 
 def test_problem_messages_carry_no_text_from_the_data(data, tmp_path):
@@ -563,3 +559,86 @@ def test_a_folder_named_like_an_impossible_date_is_skipped(data, tmp_path):
     (tmp_path / "m" / "lt_fwd_01-trial" / "hashes" / "2026-13-01").mkdir(parents=True)
     days = _days(data, tmp_path / "m")
     assert [d.date for d in days] == ["2026-12-25"] and dash.readiness_streak(days) == 1
+
+
+# review 5 MINOR 2: a lost or damaged start record does not hide the integrity checks
+
+@pytest.mark.parametrize("damage", ["delete", "garbage"])
+def test_a_lost_start_record_with_evidence_still_runs_the_checks(data, damage):
+    paths = make_day(data, "2026-12-25")
+    start = data / TRIAL / "start.json"
+    if damage == "delete":
+        start.unlink()
+    else:
+        start.write_bytes(b"{not json")
+    (data / paths["snap"]).write_bytes(b"changed")  # integrity evidence that must still show
+    s = dash.collect(data, "trial", None, CODE)
+    assert s["start"] is None and s["start_problem"]
+    (day,) = s["days"]
+    assert any("bytes differ" in m for m in day.mismatches) and not day.counts and "no start record" in day.why_not
+    page = dash.render([s], now=datetime.now(UTC), code_commit=CODE)
+    assert "start record is missing or unreadable" in page and "No start record in" not in page
+    assert "snapshot file #" in page
+
+
+def test_a_study_with_no_evidence_and_no_start_record_is_not_started(tmp_path):
+    (tmp_path / "data" / TRIAL / "records").mkdir(parents=True)  # an empty folder is no evidence
+    s = dash.collect(tmp_path / "data", "trial", tmp_path / "no-mirror", CODE)
+    assert s["start"] is None and s["start_problem"] is None and s["days"] == []
+    assert "No start record in" in dash.render([s], now=datetime.now(UTC), code_commit=CODE)
+
+
+# review 5 NOTE: journal copies and publication intents are compared, not only counted
+
+def _journal(data: Path, mirror: Path, rel: str) -> Path:
+    """The recorder's journal copy of a study file: <mirror>/<study>/journal/<path inside the study>."""
+    inside = rel.split("/", 2)[2]
+    return Path(mirror / "lt_fwd_01-trial" / "journal" / inside)
+
+
+def test_matching_journal_copies_and_intents_are_not_problems(data, tmp_path):
+    mirror = tmp_path / "m"
+    paths = make_day(data, "2026-12-25", mirror=mirror)
+    for key in ("run", "end", "manifest"):
+        _w(_journal(data, mirror, paths[key]), (data / paths[key]).read_bytes())
+    _w(_journal(data, mirror, f"{TRIAL}/start.json"), (data / TRIAL / "start.json").read_bytes())
+    _w(mirror / "lt_fwd_01-trial" / "journal" / "records" / ".run_x.json.tmp", "partial")  # killed mid-write
+    man = data / paths["manifest"]
+    _w(mirror / "lt_fwd_01-trial" / "intents" / "intent_20261225T011012000000Z.json",
+       json.dumps({"manifest": paths["manifest"], "manifest_sha256": dash._sha256(man)}))
+    s = dash.collect(data, "trial", mirror, CODE)
+    assert s["mirror_problems"] == [] and s["days"][0].counts and s["journal"] == 5 and s["intents"] == 1
+
+
+@pytest.mark.parametrize("case", ["differs", "missing"])
+def test_a_journal_copy_that_differs_or_has_no_study_file_shows_and_stops_the_count(data, tmp_path, case):
+    mirror = tmp_path / "m"
+    paths = make_day(data, "2026-12-25", mirror=mirror)
+    copy = _journal(data, mirror, paths["run"])
+    _w(copy, (data / paths["run"]).read_bytes() + (b" " if case == "differs" else b""))
+    if case == "missing":
+        _w(_journal(data, mirror, f"{TRIAL}/records/2026-12-25/run_20261225T020000000000Z.json"), "{}")
+    s = dash.collect(data, "trial", mirror, CODE)
+    want = "differs from its mirror journal copy" if case == "differs" else "not in the study folder"
+    assert any(want in p for p in s["mirror_problems"]), s["mirror_problems"]
+    day = s["days"][0]
+    assert day.mirror == "ok" and "mirror journal or publication intent problems" in day.why_not and not day.counts
+    page = dash.render([s], now=datetime.now(UTC), code_commit=CODE)
+    assert "Mirror journal / intent problems" in page and "record file #" in page
+
+
+@pytest.mark.parametrize("intent", [None, "other-sha", "garbage"])
+def test_an_intent_whose_hash_file_is_missing_differs_or_is_unreadable_is_a_problem(data, tmp_path, intent):
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    f = mirror / "lt_fwd_01-trial" / "intents" / "intent_20261226T011012000000Z.json"
+    if intent == "garbage":
+        _w(f, "{not json")
+    else:
+        man = f"{TRIAL}/hashes/2026-12-26/daily_hashes_20261226T011010000000Z.json"
+        if intent == "other-sha":
+            _w(data / man, "{}")
+        _w(f, json.dumps({"manifest": man, "manifest_sha256": "0" * 64}))
+    s = dash.collect(data, "trial", mirror, CODE)
+    assert any("publication intent #" in p for p in s["mirror_problems"]), s["mirror_problems"]
+    assert not any(d.counts for d in s["days"])

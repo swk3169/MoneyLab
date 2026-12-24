@@ -69,7 +69,8 @@ _PULL_DIR = re.compile(r"(day|hour)_KRW-BTC_\d{8}T\d{12}Z")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _KINDS_BY_PREFIX = (("raw/upbit/lt_fwd_01_orderbook/", "snapshot file"), ("raw/upbit/lt_fwd_01_candles/", "candle file"),
                     ("/records/", "record file"), ("/hashes/", "hash file"), ("/quality/", "quality file"),
-                    ("/reports/", "report file"))
+                    ("/reports/", "report file"), ("/intents/", "publication intent"))
+TMP_SUFFIX = ".tmp"  # storage.atomic.TMP_SUFFIX: an unpublished temp file of the atomic writer
 
 
 def _read_json(path: Path) -> Any:
@@ -261,6 +262,36 @@ def _mirror_check(data: Path, study: Path, d: str, day: Day, mirror: Path | None
     day.mirror = status
 
 
+def mirror_evidence(data: Path, study: Path, mirror: Path | None) -> list[str]:
+    """As lt_fwd_recorder.journal_problems and intent_problems: journal copies whose study file is missing or
+    has other bytes, and publication intents whose hash file the study folder lacks, holds with other bytes, or
+    that cannot be read. Any of them means the study folder was restored or changed on its own."""
+    if mirror is None:
+        return []
+    base = mirror / study.name
+    study_rel = study.relative_to(data).as_posix()
+    out = []
+    journal = base / "journal"
+    for m in _files(journal, "**/*"):
+        if m.name.startswith(".") and m.name.endswith(TMP_SUFFIX):
+            continue
+        rel = f"{study_rel}/{m.relative_to(journal).as_posix()}"
+        got = _sha256(data / rel)
+        if got is None:
+            out.append(f"{_ref(rel)}: in the mirror journal, not in the study folder")
+        elif got != _sha256(m):
+            out.append(f"{_ref(rel)}: differs from its mirror journal copy")
+    for f in _files(base / "intents", "intent_*.json"):
+        doc = _doc(f) or {}
+        man = doc.get("manifest")
+        ok = isinstance(man, str) and man.startswith(f"{study_rel}/hashes/") \
+            and _sha256(data / man) == doc.get("manifest_sha256")
+        if not ok:
+            out.append(f"{_ref(f'{study.name}/intents/{f.name}')}: its hash file is missing from the study folder, "
+                       "differs, or the intent is unreadable")
+    return out
+
+
 def _is_date(name: str) -> bool:
     if not _DATE.fullmatch(name):
         return False
@@ -322,14 +353,27 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
 def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dict[str, Any]:
     raw, study = data / "raw", data / "processed" / STUDY_DIRS[mode]
     out: dict[str, Any] = {"mode": mode, "study_dir": str(study), "start": None, "days": [], "reports": [],
-                           "journal": None, "intents": None, "commit_problems": []}
+                           "journal": None, "intents": None, "commit_problems": [], "start_problem": None,
+                           "mirror_problems": []}
     start = _doc(study / "start.json")
     if start is None:
-        return out
-    out["start"] = {"label": _one(start.get("label"), LABELS), "r_day": _fmt(start.get("r_day"), _UTC, 10),
-                    "j0": _fmt(start.get("j0"), _UTC, 10), "code_commit": _fmt(start.get("code_commit"), _HEX, 12)}
-    cs = commits(data, study, _sha256(study / "start.json"))
+        # not started, unless the study folder or the mirror already holds evidence: then the start record was
+        # lost or damaged, and every check still runs (no run can count without it)
+        evidence = (study / "start.json").exists() or any(
+            _dirs(p) or _files(p, "*") for p in (study / "records", study / "hashes")) \
+            or (mirror is not None and (mirror / study.name).is_dir())
+        if not evidence:
+            return out
+        out["start_problem"] = "the start record is missing or unreadable, but study evidence exists"
+        start_sha = None
+    else:
+        out["start"] = {"label": _one(start.get("label"), LABELS), "r_day": _fmt(start.get("r_day"), _UTC, 10),
+                        "j0": _fmt(start.get("j0"), _UTC, 10),
+                        "code_commit": _fmt(start.get("code_commit"), _HEX, 12)}
+        start_sha = _sha256(study / "start.json")
+    cs = commits(data, study, start_sha)
     out["commit_problems"] = [p for c in cs for p in c.problems]
+    out["mirror_problems"] = mirror_evidence(data, study, mirror)
     committed = {run_rel: c for c in cs for _end, run_rel in c.runs}
     good_manifests = {c.manifest for c in cs if c.valid}
     mirror_dates = {p.name for p in _dirs(mirror / study.name / "hashes")} if mirror is not None else set()
@@ -382,6 +426,10 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
             day.why_not.append("no hash file")
         if day.mirror in ("differs", "only in mirror"):
             day.why_not.append(f"mirror: {day.mirror}")
+        if out["mirror_problems"]:
+            day.why_not.append("mirror journal or publication intent problems")
+        if out["start_problem"]:
+            day.why_not.append("no start record")
         day.counts = mode == "trial" and not day.why_not
         out["days"].append(day)
     out["reports"] = [p.name if _REPORT.fullmatch(p.name) else "(unexpected file name)"
@@ -421,12 +469,16 @@ def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) 
              "hashes themselves.</p>"]
     for s in summaries:
         parts.append(f"<h2>{_e(s['mode'])}</h2>")
-        if s["start"] is None:
+        if s.get("start_problem"):
+            parts.append(f"<p class='bad'>{_e(s['start_problem'])} ({_e(s['study_dir'])}). The checks below still "
+                         "ran; no day counts.</p>")
+        elif s["start"] is None:
             parts.append(f"<p class='muted'>No start record in {_e(s['study_dir'])}.</p>")
             continue
-        st = s["start"]
-        parts.append(f"<p>{_e(st['label'])}: R {_e(st['r_day'])}, J0 {_e(st['j0'])}, start code "
-                     f"{_e(st['code_commit'])}</p>")
+        else:
+            st = s["start"]
+            parts.append(f"<p>{_e(st['label'])}: R {_e(st['r_day'])}, J0 {_e(st['j0'])}, start code "
+                         f"{_e(st['code_commit'])}</p>")
         if s["mode"] == "trial":
             streak = readiness_streak(s["days"])
             parts.append(f"<p class='{'ok' if streak >= 3 else 'muted'}'>Readiness days on {_e(code_commit[:12])} "
@@ -434,6 +486,9 @@ def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) 
         if s["journal"] is not None:
             parts.append(f"<p class='muted'>Mirror: {_e(s['intents'])} publication intents, {_e(s['journal'])} "
                          "journal copies</p>")
+        if s.get("mirror_problems"):
+            parts.append("<p class='bad'>Mirror journal / intent problems: "
+                         + "<br>".join(_e(p) for p in s["mirror_problems"][:10]) + "</p>")
         if s["commit_problems"]:
             parts.append("<p class='bad'>Commit problems: " + "<br>".join(_e(p) for p in s["commit_problems"][:10])
                          + "</p>")
