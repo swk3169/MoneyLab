@@ -1,4 +1,4 @@
-"""VT-M60-01: volatility-targeted M60 on KRW-BTC, development-sample implementation check.
+"""VT-M60-01: volatility-targeted M60 on KRW-BTC, development-sample implementation check and the one judgment run.
 
 Preregistration: docs/research_vt_m60_preregistration.md (FROZEN 2026-12-19, SHA-256 PREREG_SHA256), sections
 "전략 정의", "비용과 체결", "비교 기준과 지표" and "개발 표본 구현 확인 계획". This module is the fractional-weight
@@ -7,9 +7,16 @@ no file and no network; the run script (tools/vt_m60_dev_sample.py) does the I/O
 
 Scope: the development sample only (bars ending at or before DEV_END = 2024-04-01 00:00 UTC). Every series
 handed to `simulate_vt` or `run_dev_sample` is refused (LookAheadError) if any bar starts at or after DEV_END
-or ends after it. The validation segment 2024-04-01 .. 2026-10-02 is not computable here. Results are an
-implementation check (labels IMPLEMENTATION_CHECK, NOT_A_VERDICT): no PAPER_CANDIDATE / RISK_REVIEW / NOT_MET
-label is computed, and return figures are never a reason to change a value or a rule (preregistration).
+or ends after it. Development results are an implementation check (labels IMPLEMENTATION_CHECK, NOT_A_VERDICT):
+no PAPER_CANDIDATE / RISK_REVIEW / NOT_MET label is computed, and return figures are never a reason to change a
+value or a rule (preregistration).
+
+Judgment run (preregistration step 6, `run_judgment`): the validation window 2024-04-01 .. 2026-10-02. Every
+series must end by JUDGMENT_END = 2026-10-03 00:00 UTC (the excluded window is refused). Signal days
+JUDGMENT_FIRST_DAY = 2024-03-31 (daily candle closes 2024-04-01 00:00, confirmed decision 00:02, E0 order 00:59,
+fill/reference 01:00: the first fill is in the window; lookback from the
+development pull, preregistration "구간 경계") .. JUDGMENT_LAST_DAY = 2026-09-30 (virtual exit at the E0 time of
+2026-10-02, G_end = JUDGMENT_END). `judgment_verdict` applies P1..P4 and NOT_EVALUABLE ("통과·실패 기준").
 
 Strategy (preregistration "전략 정의"; decision for daily bar D at D+1 00:00 UTC + confirm delay from an AsOfView):
   signal      strategy.decide(M60): 1 if C_D > C_{D-60} (61 contiguous closes), else 0; None = no decision
@@ -90,11 +97,23 @@ from moneylab.domain.bars import NOT_EVIDENCE, Bar, utc_iso
 
 STUDY_ID = "VT-M60-01"
 SCHEMA = "moneylab.vt_m60.dev_sample/1"
+SCHEMA_JUDGMENT = "moneylab.vt_m60.judgment/1"
 PREREG_PATH = "docs/research_vt_m60_preregistration.md"
 PREREG_SHA256 = "a22b9e01206e60c243b1e7ed937fd20b79a3ee9a5fbecd0bd8603529b1240249"
 MARKET = "KRW-BTC"
 DEV_END = datetime(2024, 4, 1, tzinfo=UTC)  # first instant outside the development sample (validation start)
 PULL_RANGE = ("2017-01-01T00:00:00Z", "2024-04-01T00:00:00Z")
+JUDGMENT_END = datetime(2026, 10, 3, tzinfo=UTC)  # exclusive end of the validation window (excluded window starts)
+JUDGMENT_FIRST_DAY = datetime(2024, 3, 31, tzinfo=UTC)  # decided 2024-04-01 00:02 UTC, first fill in the window
+JUDGMENT_LAST_DAY = datetime(2026, 9, 30, tzinfo=UTC)  # = JUDGMENT_END - 3 days (G_end = JUDGMENT_END)
+JUDGMENT_RANGE = ("2024-04-01T00:00:00Z", "2026-10-03T00:00:00Z")  # requested range of the two step-5 pulls
+SAMPLE_ENDS = (DEV_END, JUDGMENT_END)
+# Preregistration step 5: the two live pulls of 2026-12-20 approved by the user (pull.json SHA-256 as saved;
+# candles-verify ok, Q1..Q7 PASS on branch agent/vt-m60-judgment-data).
+JUDGMENT_PULLS: tuple[tuple[str, str, str], ...] = (
+    ("day", "day_KRW-BTC_20261220T064540785397Z", "707b08ae0ee9d7d8ebaebcbcccd5a102bf6f34d805e37daf7dc29c3cb4be693d"),
+    ("hour", "hour_KRW-BTC_20261220T064552120947Z", "10fc0e9454a72459e2146894e33c0f3ac30b89f08c2859f91f003a849044b1b7"),
+)
 # Preregistration "개발 표본 구현 확인 계획" 5: the two existing pulls; pull.json SHA-256 values approved for
 # ECON-SCREEN-V06-02 and reused by ECON-SCREEN-V06-03-RUN.
 APPROVED_PULLS: tuple[tuple[str, str, str], ...] = (
@@ -146,6 +165,14 @@ MODES = ("vt", "m60", "fixed")
 LABELS_REAL = ("DEVELOPMENT_SAMPLE_L1", "IMPLEMENTATION_CHECK", "NOT_A_VERDICT", "COSTS_ASSUMED", "FEE_UNCONFIRMED",
                "NOT_LIVE_READY")
 LABELS_SYNTHETIC = (NOT_EVIDENCE, "IMPLEMENTATION_CHECK", "NOT_A_VERDICT")
+LABELS_JUDGMENT = ("VALIDATION_WINDOW_L2", "ONE_TIME_JUDGMENT", "COSTS_ASSUMED", "FEE_UNCONFIRMED", "NOT_LIVE_READY")
+LABELS_JUDGMENT_SYNTHETIC = (NOT_EVIDENCE, "IMPLEMENTATION_CHECK", "NOT_A_VERDICT")
+# Preregistration "통과·실패 기준" (sigma* 20 %, 25 bp, C = 10M KRW).
+P3_MDD_MAX = 0.20
+RISK_REVIEW_MDD_MAX = 0.30
+P4_FEE_MULTIPLE = 2
+NOT_EVALUABLE_HELD_FRACTION = 0.10
+NOT_EVALUABLE_MIN_REBALANCES = 10
 DAY = timedelta(days=1)
 MINUTE = timedelta(minutes=1)
 
@@ -163,6 +190,20 @@ def require_dev_sample(series: Any) -> None:
         if b.start_utc >= DEV_END or b.end_utc > DEV_END:
             raise LookAheadError(f"{series.interval} bar starting {utc_iso(b.start_utc)} lies outside the "
                                  f"development sample (ends after {utc_iso(DEV_END)})")
+
+
+def require_sample_end(series: Any, sample_end: datetime) -> None:
+    """DEV_END: require_dev_sample. JUDGMENT_END: no bar may start at or after it or end after it (the excluded
+    window 2026-10-03 .. is never read). Any other end is refused."""
+    if sample_end == DEV_END:
+        require_dev_sample(series)
+        return
+    if sample_end != JUDGMENT_END:
+        raise VtError(f"sample end {utc_iso(sample_end)} is not one of {[utc_iso(e) for e in SAMPLE_ENDS]}")
+    for b in series.bars:
+        if b.start_utc >= JUDGMENT_END or b.end_utc > JUDGMENT_END:
+            raise LookAheadError(f"{series.interval} bar starting {utc_iso(b.start_utc)} lies outside the "
+                                 f"validation window (ends after {utc_iso(JUDGMENT_END)})")
 
 
 # --- permit (procedural consistency check, not authentication, not a security boundary) ------------------
@@ -220,6 +261,31 @@ class VtPermit:
                 "bars": [list(b) for b in self.bars], "market": self.market,
                 "requested_range": list(self.requested_range),
                 "note": "consistency check only: no approval message is authenticated; not a security boundary"}
+
+
+def issue_judgment_permit(checks: dict[str, dict[str, Any]], out_root: Path,
+                          approved: Sequence[tuple[str, str, str]] = JUDGMENT_PULLS) -> VtPermit:
+    """A permit for exporting the two step-5 pulls (requested range JUDGMENT_RANGE). Pull rows before the requested
+    start are allowed (the last page of a backward pull); none may lie at or after JUDGMENT_END."""
+    pulls = []
+    for interval, dir_name, sha in approved:
+        c = checks.get(interval)
+        if c is None:
+            raise VtError(f"no {interval} pull check")
+        if c.get("pull_dir_name") != dir_name:
+            raise VtError(f"{interval} pull directory {c.get('pull_dir_name')!r} is not the approved {dir_name}")
+        if c.get("verify_ok") is not True:
+            raise VtError(f"{interval} pull does not pass candles-verify: {c.get('verify_problems')}")
+        if c.get("pull_json_sha256") != sha:
+            raise VtError(f"{interval} pull.json SHA-256 differs from the approved value")
+        if (c.get("interval"), c.get("provenance"), c.get("market")) != (interval, "real", MARKET):
+            raise VtError(f"{interval} pull is not a real {MARKET} {interval} pull")
+        if (c.get("requested_start"), c.get("requested_end")) != JUDGMENT_RANGE:
+            raise VtError(f"{interval} pull range differs from {JUDGMENT_RANGE}")
+        if c.get("at_or_after_requested_end") != 0:
+            raise VtError(f"{interval} pull holds candles at or after {JUDGMENT_RANGE[1]}")
+        pulls.append((interval, str(c.get("pull_id")), sha))
+    return VtPermit(tuple(pulls), str(Path(out_root).resolve()), requested_range=JUDGMENT_RANGE)
 
 
 def issue_permit(checks: dict[str, dict[str, Any]], out_root: Path,
@@ -354,6 +420,7 @@ class VtConfig:
     costs: CostModel
     scenario: str = SCENARIO_JUDGED
     confirm_delay: timedelta = CONFIRM_DELAY
+    sample_end: datetime = DEV_END  # DEV_END (development sample) or JUDGMENT_END (the judgment run)
 
     def __post_init__(self) -> None:
         for name in ("first_day", "last_day"):
@@ -366,6 +433,8 @@ class VtConfig:
             raise VtError(f"scenario must be one of {SCENARIOS_USED}")
         if not isinstance(self.initial_cash, Decimal) or self.initial_cash <= 0:
             raise VtError("initial_cash must be a positive Decimal")
+        if self.sample_end not in SAMPLE_ENDS:
+            raise VtError(f"sample_end must be one of {[utc_iso(e) for e in SAMPLE_ENDS]}")
 
     @property
     def g_end(self) -> datetime:
@@ -412,7 +481,8 @@ class VtRun:
         return self.terminal.get("status") == TERMINAL_LIQUIDATED
 
 
-def _check_inputs(daily: Any, hourly: Any, permit: Any) -> None:  # BarSeries (untyped slots)
+def _check_inputs(daily: Any, hourly: Any, permit: Any,  # BarSeries (untyped slots)
+                  sample_end: datetime = DEV_END) -> None:
     if daily.interval != "day" or hourly.interval != "hour" or daily.market != hourly.market:
         raise DataIntegrityError("need daily and hourly series of one market")
     kinds = {daily.provenance.kind, hourly.provenance.kind}
@@ -423,8 +493,8 @@ def _check_inputs(daily: Any, hourly: Any, permit: Any) -> None:  # BarSeries (u
         raise DataIntegrityError(f"only synthetic bars, or real bars with a permit, are accepted; got {sorted(kinds)}")
     daily.verify()
     hourly.verify()
-    require_dev_sample(daily)
-    require_dev_sample(hourly)
+    require_sample_end(daily, sample_end)
+    require_sample_end(hourly, sample_end)
 
 
 def simulate_vt(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Sequence[Target], *,
@@ -437,7 +507,7 @@ def simulate_vt(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Seq
 
 def _simulate(daily: BarSeries, hourly: BarSeries, cfg: VtConfig, targets: Sequence[Target], permit: Any,
               rules: OrderRules) -> VtRun:
-    _check_inputs(daily, hourly, permit)
+    _check_inputs(daily, hourly, permit, cfg.sample_end)
     n_days = (cfg.last_day - cfg.first_day) // DAY + 1
     if len(targets) != n_days or any(t.day != cfg.first_day + i * DAY for i, t in enumerate(targets)):
         raise VtError("targets must cover first_day..last_day in order")
@@ -929,7 +999,10 @@ def break_even_fee_curve(net_at: Callable[[Decimal], float | FeeEval]) -> dict[s
             lo, net_lo = mid, e.net
         else:
             hi, net_hi = mid, e.net
-    f_ret = (lo + hi) / 2
+    # An evaluated fee with net exactly 0 is the crossing itself (first fee with net <= 0, every lower bracket
+    # evaluation > 0): return it, not the bracket midpoint just below it (PR #74 review 1 MAJOR-01, e.g. an exact
+    # 50 bp break-even reported as 49.9999985 bp). No tolerance is added.
+    f_ret = hi if net_hi == 0 else (lo + hi) / 2
     e_res = ev(f_ret)
     if e_res.terminal is not None:
         records.append(record(f_ret, "residual", e_res, True))
@@ -982,14 +1055,10 @@ def quality_spec() -> ScreenSpec:
     return replace(LOCKED_SPEC, warmup_days=QUALITY_WARMUP_DAYS)
 
 
-def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries (untyped slots)
-                   progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+def _grid(daily: Any, hourly: Any, first: datetime, last: datetime, sample_end: datetime, permit: Any,
+          note: Callable[[str], None]) -> dict[str, Any]:
     """The full grid: sigma* {20, 40} % x fee {25, 5, 15} bp x E0/E1/E2 x C {10M, 1M} KRW, benchmarks B2, B3, B5,
-    M60 and f* per (sigma*, scenario, capital). Implementation check only: no verdict."""
-    _check_inputs(daily, hourly, permit)
-    real = daily.provenance.kind == "real"
-    first, last = sample_days(daily)
-    note = progress or (lambda _msg: None)
+    M60 and f* per (sigma*, scenario, capital), signal days first..last."""
     tgt_cache: dict[str, list[Target]] = {}
 
     def targets(key: str, mode: str, vol: Decimal | None = None, w: Decimal | None = None) -> list[Target]:
@@ -998,7 +1067,8 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
         return tgt_cache[key]
 
     def cell(costs: CostModel, scenario: str, capital: Decimal, tg: list[Target]) -> VtRun:
-        return simulate_vt(daily, hourly, VtConfig(first, last, capital, costs, scenario), tg, permit=permit)
+        cfg = VtConfig(first, last, capital, costs, scenario, sample_end=sample_end)
+        return simulate_vt(daily, hourly, cfg, tg, permit=permit)
 
     def rerun_for(scenario: str, capital: Decimal, tg: list[Target]) -> Callable[[CostModel], VtRun]:
         def rerun(costs: CostModel) -> VtRun:
@@ -1060,6 +1130,19 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
                 fstar.append({"sigma_target": str(vol), "scenario": scenario, "capital_krw": str(capital),
                               "break_even_fee": break_even_fee_vt(rerun_for(scenario, capital, vt_targets[str(vol)]),
                                                                   base)})
+    return {"missing": missing, "reasons": reasons, "unliquidated": unliquidated, "cells": cells, "fstar": fstar}
+
+
+def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries (untyped slots)
+                   progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """The full grid: sigma* {20, 40} % x fee {25, 5, 15} bp x E0/E1/E2 x C {10M, 1M} KRW, benchmarks B2, B3, B5,
+    M60 and f* per (sigma*, scenario, capital). Implementation check only: no verdict."""
+    _check_inputs(daily, hourly, permit)
+    real = daily.provenance.kind == "real"
+    first, last = sample_days(daily)
+    note = progress or (lambda _msg: None)
+    g = _grid(daily, hourly, first, last, DEV_END, permit, note)
+    missing, reasons, unliquidated, cells, fstar = g["missing"], g["reasons"], g["unliquidated"], g["cells"], g["fstar"]
     return {
         "schema": SCHEMA, "study_id": STUDY_ID, "prereg": {"path": PREREG_PATH, "sha256": PREREG_SHA256},
         "labels": list(LABELS_REAL if real else LABELS_SYNTHETIC),
@@ -1088,4 +1171,157 @@ def run_dev_sample(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries 
         "missing_target_days": missing, "missing_target_reasons": reasons,
         "terminal_unliquidated": unliquidated,
         "cells": cells, "break_even_fee": fstar,
+    }
+
+
+# --- the judgment run (preregistration step 6) ---------------------------------------------------------------
+
+def _judged(cells: Sequence[dict[str, Any]], scenario: str) -> dict[str, Any]:
+    found = [c for c in cells if c["sigma_target"] == str(TARGET_VOL_JUDGED) and c["scenario"] == scenario
+             and c["fee_bps"] == FEE_JUDGED_BPS and c["capital_krw"] == str(CAPITAL_JUDGED)]
+    if len(found) != 1:
+        raise VtError(f"expected one judged {scenario} cell, found {len(found)}")
+    return found[0]
+
+
+def judgment_verdict(cells: Sequence[dict[str, Any]], fstar: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Preregistration "통과·실패 기준" on sigma* 20 %, fee 25 bp, C = 10M KRW.
+
+    P1 annualized net log return > 0 in E0, E1 and E2; P2 E0 annualized net log return > B5 (same cell);
+    P3 E0 daily MDD <= 20 %; P4 f* (E0) >= 2 x 25 bp. PAPER_CANDIDATE: P1..P4. RISK_REVIEW: P1, P2, P4 and
+    20 % < MDD <= 30 %. NOT_MET: otherwise. NOT_EVALUABLE (checked first): held days < 10 % of the run days or
+    fewer than 10 rebalances (E0), plus the fail-closed cases below. Required quality checks are enforced by the
+    run script before this function is reached.
+
+    Implementation readings (documented in docs/research_vt_m60_impl_notes.md):
+      J1 held day = BTC value at the E0 reference price >= the 5,000 KRW minimum (describe held_day_fraction);
+         rebalances = filled non-virtual legs.
+      J2 P2 compares annualized net log returns over the same days (same order as total net log return).
+      J3 a judged run (VT-M60 E0/E1/E2 or B5 E0) not ending LIQUIDATED, or an unavailable f*, is NOT_EVALUABLE
+         (the metric needed for the verdict does not exist); the reason is recorded.
+      J4 P4 uses value_bps for root, non_monotone and jump (the first fee at which net turns non-positive);
+         above_2000_bp passes; net_nonpositive_at_zero_fee fails.
+    """
+    e = {s: _judged(cells, s) for s in SCENARIOS_USED}
+    fs = [f for f in fstar if f["sigma_target"] == str(TARGET_VOL_JUDGED) and f["scenario"] == SCENARIO_JUDGED
+          and f["capital_krw"] == str(CAPITAL_JUDGED)]
+    if len(fs) != 1:
+        raise VtError(f"expected one judged f* entry, found {len(fs)}")
+    f = fs[0]["break_even_fee"]
+    e0 = e[SCENARIO_JUDGED]
+    not_evaluable: list[str] = []
+    for s in SCENARIOS_USED:
+        status = e[s]["vt_m60"]["terminal"]["status"]
+        if status != TERMINAL_LIQUIDATED:
+            not_evaluable.append(f"vt_m60_{s}_terminal_{status}")
+    b5_status = e0["b5_fixed_weight"]["terminal"]["status"]
+    if b5_status != TERMINAL_LIQUIDATED:
+        not_evaluable.append(f"b5_{SCENARIO_JUDGED}_terminal_{b5_status}")
+    held = e0["vt_m60"]["held_day_fraction"]["value"]
+    rebalances = e0["vt_m60"]["rebalances"]
+    if held is None or held < NOT_EVALUABLE_HELD_FRACTION:
+        not_evaluable.append("held_days_below_10_percent")
+    if rebalances < NOT_EVALUABLE_MIN_REBALANCES:
+        not_evaluable.append("fewer_than_10_rebalances")
+    cls = f["classification"]
+    if str(cls).startswith("unavailable"):
+        not_evaluable.append(f"break_even_fee_{cls}")
+
+    ann = {s: e[s]["vt_m60"]["annualized_net_log_return"]["value"] for s in SCENARIOS_USED}
+    b5_ann = e0["b5_fixed_weight"]["annualized_net_log_return"]["value"]
+    mdd = e0["vt_m60"]["daily_mdd"]["value"]
+    fee_needed = float(P4_FEE_MULTIPLE * FEE_JUDGED_BPS)
+    if cls == f"above_{FSTAR_HI_BPS}_bp":
+        p4: bool | None = True
+    elif cls in ("root", "non_monotone", "jump"):
+        p4 = f["value_bps"] >= fee_needed
+    elif cls == "net_nonpositive_at_zero_fee":
+        p4 = False
+    else:
+        p4 = None
+    p1 = all(v is not None and v > 0 for v in ann.values())
+    p2 = ann[SCENARIO_JUDGED] is not None and b5_ann is not None and ann[SCENARIO_JUDGED] > b5_ann
+    p3 = mdd is not None and mdd <= P3_MDD_MAX
+    if not_evaluable:
+        verdict = "NOT_EVALUABLE"
+    elif p1 and p2 and p3 and p4:
+        verdict = "PAPER_CANDIDATE"
+    elif p1 and p2 and p4 and mdd is not None and P3_MDD_MAX < mdd <= RISK_REVIEW_MDD_MAX:
+        verdict = "RISK_REVIEW"
+    else:
+        verdict = "NOT_MET"
+    return {
+        "verdict": verdict, "not_evaluable_reasons": not_evaluable,
+        "conditions": {
+            "P1": {"pass": p1, "annualized_net_log_return": ann, "rule": "> 0 in E0, E1 and E2"},
+            "P2": {"pass": p2, "vt_m60_e0": ann[SCENARIO_JUDGED], "b5_e0": b5_ann,
+                   "b5_weight": e0["b5_fixed_weight"]["weight"], "rule": "E0 annualized net log return > B5"},
+            "P3": {"pass": p3, "daily_mdd_e0": mdd, "rule": f"<= {P3_MDD_MAX}",
+                   "risk_review_band": [P3_MDD_MAX, RISK_REVIEW_MDD_MAX]},
+            "P4": {"pass": p4, "classification": cls, "value_bps": f.get("value_bps"), "needed_bps": fee_needed,
+                   "rule": f"f* >= {P4_FEE_MULTIPLE} x {FEE_JUDGED_BPS} bp"},
+        },
+        "evaluability": {"held_day_fraction": held, "rebalances": rebalances,
+                         "min_held_fraction": NOT_EVALUABLE_HELD_FRACTION,
+                         "min_rebalances": NOT_EVALUABLE_MIN_REBALANCES},
+        "judged": {"sigma_target": str(TARGET_VOL_JUDGED), "fee_bps": FEE_JUDGED_BPS,
+                   "capital_krw": str(CAPITAL_JUDGED), "scenario": SCENARIO_JUDGED,
+                   "stress": [s for s in SCENARIOS_USED if s != SCENARIO_JUDGED]},
+        "readings": ["J1 held day: BTC value >= 5,000 KRW at the E0 reference price; rebalances: filled legs",
+                     "J2 P2 on annualized net log returns over the same days",
+                     "J3 judged run not LIQUIDATED or f* unavailable -> NOT_EVALUABLE",
+                     "J4 P4 on value_bps for root/non_monotone/jump; above_2000_bp passes; "
+                     "net_nonpositive_at_zero_fee fails"],
+    }
+
+
+def judgment_preflight(daily: Any, hourly: Any, permit: Any = None) -> None:  # BarSeries (untyped slots)
+    """The input checks run_judgment itself rejects on, callable before the one run is claimed (PR #74 review 2
+    MAJOR-02): series kind, market, permit and provenance SHA-256, no bar at or after JUDGMENT_END, and the window
+    constants. Nothing stricter (review 3 MAJOR-03): missing lookback days, missing fill bars and a missing final
+    E0 bar keep their defined engine outcomes (missing targets, pending fills, EXIT_BAR_MISSING ->
+    NOT_EVALUABLE). Raises VtError / DataIntegrityError / LookAheadError; computes no return."""
+    _check_inputs(daily, hourly, permit, JUDGMENT_END)
+    if JUDGMENT_LAST_DAY + 3 * DAY != JUDGMENT_END or JUDGMENT_FIRST_DAY > JUDGMENT_LAST_DAY:
+        raise VtError("judgment window constants are inconsistent")
+
+
+def run_judgment(daily: Any, hourly: Any, *, permit: Any = None,  # BarSeries (untyped slots)
+                 progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """The one judgment run: the same grid as run_dev_sample on signal days JUDGMENT_FIRST_DAY ..
+    JUDGMENT_LAST_DAY (bars up to JUDGMENT_END; daily lookback from the development pull), then
+    judgment_verdict. Labels VALIDATION_WINDOW_L2 / ONE_TIME_JUDGMENT for real bars."""
+    judgment_preflight(daily, hourly, permit)
+    real = daily.provenance.kind == "real"
+    first, last = JUDGMENT_FIRST_DAY, JUDGMENT_LAST_DAY
+    g = _grid(daily, hourly, first, last, JUDGMENT_END, permit, progress or (lambda _msg: None))
+    return {
+        "schema": SCHEMA_JUDGMENT, "study_id": STUDY_ID, "prereg": {"path": PREREG_PATH, "sha256": PREREG_SHA256},
+        "labels": list(LABELS_JUDGMENT if real else LABELS_JUDGMENT_SYNTHETIC),
+        "note": "preregistration step 6: the one judgment run on the validation window. The verdict is not "
+                "re-run with changed values on the same window (preregistration NOT_MET rule).",
+        "interpretation_notes": list(INTERPRETATION_NOTES),
+        "verdict": judgment_verdict(g["cells"], g["fstar"]),
+        "sample": {"first_signal_day": utc_iso(first), "last_signal_day": utc_iso(last),
+                   "g_end": utc_iso(last + 3 * DAY), "judgment_end": utc_iso(JUDGMENT_END),
+                   "daily_bars": len(daily), "hourly_bars": len(hourly),
+                   "daily_first_start": utc_iso(daily.first_start), "hourly_first_start": utc_iso(hourly.first_start),
+                   "daily_last_end": utc_iso(daily.last_end), "hourly_last_end": utc_iso(hourly.last_end)},
+        "inputs": {s.interval: {"kind": s.provenance.kind, "description": s.provenance.description,
+                                "bars_sha256": s.provenance.bars_sha256} for s in (daily, hourly)},
+        "permit": permit.to_dict() if permit is not None else None,
+        "constants": {"vol_returns": VOL_RETURNS, "band": str(BAND), "weight_cap": str(WEIGHT_CAP),
+                      "min_order_krw": str(MIN_ORDER_KRW), "qty_step": str(QTY_STEP),
+                      "fill_substitution": FILL_SUBSTITUTION, "fees_bps": list(FEES_BPS),
+                      "capitals_krw": [str(c) for c in CAPITALS], "scenarios": list(SCENARIOS_USED),
+                      "target_vols": [str(v) for v in TARGET_VOLS], "measurement_clock": "E0 01:00 UTC",
+                      "fstar": {"grid_step_bps": float(FSTAR_GRID_STEP_BPS), "hi_bps": float(FSTAR_HI_BPS),
+                                "iterations": FSTAR_ITERATIONS, "monotone_tol": FSTAR_MONOTONE_TOL,
+                                "jump_tol": FSTAR_JUMP_TOL, "residual_tol": FSTAR_RESIDUAL_TOL,
+                                "grid_caveat": FSTAR_GRID_CAVEAT, "liquidation_rule": FSTAR_LIQUIDATION_RULE},
+                      "terminal_statuses": [TERMINAL_LIQUIDATED, TERMINAL_UNLIQUIDATED, TERMINAL_EXIT_BAR_MISSING],
+                      "fill_minimum_check": "once, at the decision on the C_D notional (no check at the fill)"},
+        "missing_target_days": g["missing"], "missing_target_reasons": g["reasons"],
+        "terminal_unliquidated": g["unliquidated"],
+        "cells": g["cells"], "break_even_fee": g["fstar"],
     }
