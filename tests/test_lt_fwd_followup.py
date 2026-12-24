@@ -1250,3 +1250,61 @@ def test_verifier_keeps_real_defects_as_failed_verification(tmp_path):
     page.unlink()
     rep = cs.verify_candle_pull(other.candles / pulled["dir"])
     assert not rep.ok and rep.io_errors == []
+
+
+def _stat_fails_for(monkeypatch, target):
+    """os.stat raises a sharing violation for `target` only (the probe must not read it as missing)."""
+    real = rec.os.stat
+
+    def stat(path, *a, **k):
+        if Path(path) == target:
+            raise PermissionError(13, "held by another process", str(path))
+        return real(path, *a, **k)
+
+    return monkeypatch.context(), stat
+
+
+@pytest.mark.parametrize("where", ["candle_root", "pull_dir"])
+def test_discovery_access_error_refuses_the_recheck(tmp_path, monkeypatch, where):
+    # review 20 MAJOR-01: the collection lookup, before any pull.json read
+    other = rec.Roots(tmp_path / "raw", tmp_path / "processed", "fixture")
+    rec.create_start(other, R_DAY, now=R_DAY, code_commit="0" * 40)
+    now = MONDAY + DAY + timedelta(hours=3)
+    rec.write_quality(other, "weekly", now=now, cal=CAL, monday=MONDAY)
+    tc = MONDAY + DAY + timedelta(hours=2, minutes=10)
+    (pulled,) = rec.collect(candle_client(tc), other, now=tc, lookback=False, max_pages=60, utcnow=lambda: tc)[:1]
+    target = other.candles if where == "candle_root" else other.candles / pulled["dir"]
+    ctx, stat = _stat_fails_for(monkeypatch, target)
+    with ctx as m:
+        m.setattr(rec.os, "stat", stat)
+        with pytest.raises(rec.RecorderError, match="cannot inspect"):
+            rec.write_quality(other, "recheck", now=now + timedelta(seconds=1), cal=CAL, monday=MONDAY)
+        with pytest.raises(rec.RecorderError, match="cannot inspect"):
+            rec.load_inputs(other, before=now)
+        with pytest.raises(rec.RecorderError, match="cannot inspect"):
+            rec.refill_pulls_after(other, CAL.j0)
+    assert rec.latest_quality(other, MONDAY.strftime("%Y-%m-%d"), "recheck") is None  # not consumed
+    _, recheck = rec.write_quality(other, "recheck", now=now + timedelta(seconds=2), cal=CAL, monday=MONDAY)
+    assert pulled["dir"] in {x["dir"] for x in recheck["inputs"]}
+
+
+def test_strict_probe_tells_absence_from_an_access_error(tmp_path, monkeypatch):
+    missing = tmp_path / "nope" / "x.json"
+    assert rec._probe(missing) is None and not rec._exists(missing) and rec._subdirs(tmp_path / "nope") == []
+    held = tmp_path / "held.json"
+    held.write_text("{}", encoding="utf-8")
+    assert rec._is_file(held) and not rec._is_dir(held)
+    ctx, stat = _stat_fails_for(monkeypatch, held)
+    with ctx as m:
+        m.setattr(rec.os, "stat", stat)
+        for probe in (rec._exists, rec._is_file, rec._is_dir):
+            with pytest.raises(rec.RecorderError, match="cannot inspect"):
+                probe(held)
+
+
+def test_interim_wording_names_the_recording_commit_cutoff():
+    # review 20 MINOR-01: E12 agrees with D20
+    e12 = [x for x in ev.DECISIONS if x.startswith("E12")] if hasattr(ev, "DECISIONS") else []
+    text = e12[0] if e12 else next(x for v in vars(ev).values() if isinstance(v, (list, tuple))
+                                   for x in v if isinstance(x, str) and x.startswith("E12"))
+    assert "recording execution" in text and "collected by the report" not in text

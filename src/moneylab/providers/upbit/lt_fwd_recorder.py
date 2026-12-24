@@ -27,6 +27,7 @@ import fnmatch
 import json
 import os
 import re
+import stat as _stat
 import functools
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -96,7 +97,7 @@ def _create(path: Path, data: bytes) -> Path:
     FileExistsError. Inside a journaled command, a study file goes to the journal first (D22)."""
     j = _JOURNAL.get()
     if j is not None and path.name not in _NOT_JOURNALED and path.is_relative_to(j[0]):
-        if path.exists():
+        if _exists(path):
             raise FileExistsError(str(path))
         copy = _create_plain(j[1] / path.relative_to(j[0]), data)
         try:
@@ -105,7 +106,11 @@ def _create(path: Path, data: bytes) -> Path:
             # the copy goes only when the study file is known not to exist; a failure after the file was made
             # (CreateNewError.final_created: its temp file could not be removed) keeps the evidence (review 17)
             made = isinstance(exc, CreateNewError) and exc.final_created
-            if not made and not path.exists():
+            try:
+                there = made or _exists(path)
+            except RecorderError:
+                there = True  # unknown: keep the evidence
+            if not there:
                 copy.unlink(missing_ok=True)
             raise
     return _create_plain(path, data)
@@ -410,7 +415,7 @@ def journal_problems(roots: Roots, mirror: Path) -> list[str]:
         if m.name.startswith(".") and m.name.endswith(TMP_SUFFIX):
             continue  # an unpublished temp file of the atomic writer (killed mid-write), not a journal record
         f = roots.study / m.relative_to(base)
-        if not f.is_file():
+        if not _is_file(f):
             out.append(f"{_rel(f, roots)}: in the journal, not in the study folder (journal)")
         elif f.read_bytes() != m.read_bytes():
             out.append(f"{_rel(f, roots)}: differs from its journal copy (journal)")
@@ -433,10 +438,10 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback:
     state check to its done record, so the final recheck and the final report cannot run while it is open
     (review 7 MINOR-03); ordinary collection does not take the lock."""
     check_collect_time(now, lookback=lookback or refill is not None)
-    if (roots.study / "start.json").is_file() and now >= load_start(roots)[1].j0 + FINAL_AFTER \
+    if _is_file(roots.study / "start.json") and now >= load_start(roots)[1].j0 + FINAL_AFTER \
             and (problem := boundary_problem(roots, hash_mirror)):
         raise RecorderError(problem)
-    if refill is not None and (roots.study / "start.json").is_file() \
+    if refill is not None and _is_file(roots.study / "start.json") \
             and latest_quality(roots, "final", "final") is not None:
         with StudyLock(roots):
             return _collect(client, roots, now=now, lookback=lookback, max_pages=max_pages, utcnow=utcnow,
@@ -446,7 +451,7 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback:
 
 def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, lookback: bool, max_pages: int,
              utcnow: Callable[[], datetime], refill: tuple[datetime, datetime] | None = None) -> list[dict[str, Any]]:
-    state = final_collection_state(roots, load_start(roots)[1]) if (roots.study / "start.json").is_file() else None
+    state = final_collection_state(roots, load_start(roots)[1]) if _is_file(roots.study / "start.json") else None
     if state is not None and (state != FINAL_REFILL_OPEN or refill is None):
         raise RecorderError("the final check has started: nothing more is collected for this study (the one "
                             "exception is a single --refill for a pending risk confirmation, not yet used)")
@@ -528,7 +533,7 @@ def load_inputs(roots: Roots, *, before: datetime, only: set[str] | None = None)
     excluded: list[dict[str, Any]] = []
     conflicts = []
     want = "fixture" if roots.mode == "fixture" else "real"
-    for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
+    for d in _subdirs(roots.candles):
         if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
         try:
@@ -590,7 +595,7 @@ def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
     want = "fixture" if roots.mode == "fixture" else "real"
     out: list[ev.PullData] = []
     excluded: list[dict[str, Any]] = []
-    for d in sorted(p for p in roots.candles.iterdir() if p.is_dir()) if roots.candles.exists() else []:
+    for d in _subdirs(roots.candles):
         if not _PULL_DIR.match(d.name) or (only is not None and d.name not in only):
             continue
         try:
@@ -634,7 +639,7 @@ def pull_data(roots: Roots, *, before: datetime, only: set[str] | None = None
 def check_hashes(roots: Roots, q: dict[str, Any]) -> None:
     """Every input pull of a check record still has its recorded pull.json SHA-256 (any outcome, also a pull
     that failed candles-verify: its bytes are evidence too)."""
-    bad = [i["dir"] for i in q["inputs"] if not (roots.candles / i["dir"] / PULL_FILE).is_file()
+    bad = [i["dir"] for i in q["inputs"] if not _is_file(roots.candles / i["dir"] / PULL_FILE)
            or sha256_file(roots.candles / i["dir"] / PULL_FILE) != i["pull_json_sha256"]]
     if bad:
         raise RecorderError(f"integrity: pulls of the check record are missing or changed: {bad}")
@@ -799,7 +804,7 @@ def history_problems(roots: Roots) -> list[str]:
     out = []
     for rel, sha in _listed(roots).items():
         f = _abs(rel, roots)
-        if not f.is_file() or sha256_file(f) != sha:
+        if not _is_file(f) or sha256_file(f) != sha:
             out.append(rel)
     return sorted(out)
 
@@ -849,11 +854,11 @@ def final_collection_state(roots: Roots, cal: lf.Calendar) -> str | None:
         return FINAL_REFILL_DONE
     reserved = quality_files(roots, "final", REFILL_RESERVED)
     slot = roots.study / "quality" / "final" / REFILL_SLOT
-    if reserved or slot.exists():
+    if reserved or _exists(slot):
         # an interruption before any request leaves the initial final check standing (FROZEN); a refill pull
         # made after the reservation without the done record (stopped mid-refill, or the done record lost in a
         # restore) cannot be told apart automatically: UNRESOLVED, the final steps refuse (review 10 MAJOR-01)
-        times = [_reserved_time(f) for f in [*reserved, *([slot] if slot.exists() else [])]]
+        times = [_reserved_time(f) for f in [*reserved, *([slot] if _exists(slot) else [])]]
         return FINAL_REFILL_UNRESOLVED if refill_pulls_after(roots, min(times)) else FINAL_FROZEN
     q = final[1]
     if unaccounted_final_refills(roots, cal):
@@ -891,7 +896,7 @@ def boundary_path(roots: Roots, mirror: Path) -> Path:
 
 def read_boundary(roots: Roots, mirror: Path) -> dict[str, Any] | None:
     f = boundary_path(roots, mirror)
-    return _read_json(f) if f.is_file() else None
+    return _read_json(f) if _is_file(f) else None
 
 
 def write_final_boundary(roots: Roots, mirror: Path, cutoff: datetime) -> Path:
@@ -935,10 +940,8 @@ def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
 def refill_pulls_after(roots: Roots, t: datetime) -> list[str]:
     """Pull directories of this study's --refill (pull.json origin, complete or not) created at or after `t`."""
     out = []
-    if not roots.candles.exists():
-        return out
-    for d in sorted(roots.candles.iterdir()):
-        if not d.is_dir() or _PULL_DIR.match(d.name) is None or _pull_created(d.name) < t:
+    for d in _subdirs(roots.candles):
+        if _PULL_DIR.match(d.name) is None or _pull_created(d.name) < t:
             continue
         try:
             origin = json.loads((d / PULL_FILE).read_text(encoding="utf-8")).get("origin")
@@ -1092,6 +1095,43 @@ def _read_json(f: Path) -> dict[str, Any]:
     return doc
 
 
+def _probe(p: Path) -> os.stat_result | None:
+    """os.stat that tells absence (None) from an access error (RecorderError, review 20): evidence lookups never
+    read an unreadable path as a missing one (Path.exists / is_file / is_dir return False for both)."""
+    try:
+        return os.stat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot inspect {p}: {exc} (nothing is decided now; retry when it is "
+                            "readable, D17)") from exc
+
+
+def _exists(p: Path) -> bool:
+    return _probe(p) is not None
+
+
+def _is_file(p: Path) -> bool:
+    st = _probe(p)
+    return st is not None and _stat.S_ISREG(st.st_mode)
+
+
+def _is_dir(p: Path) -> bool:
+    st = _probe(p)
+    return st is not None and _stat.S_ISDIR(st.st_mode)
+
+
+def _subdirs(base: Path) -> list[Path]:
+    """The directories directly under `base`, sorted; strict like _files (an unlistable base or entry stops)."""
+    if not _is_dir(base):
+        return []
+    try:
+        names = os.listdir(base)
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot list {base}: {exc} (retry when it is readable, D17)") from exc
+    return sorted(base / n for n in names if _is_dir(base / n))
+
+
 def _files(base: Path, pattern: str = "*") -> list[Path]:
     """Every file under `base` whose name matches `pattern`, sorted. Strict (D14): Path.rglob hides scanning
     errors (an unreadable directory looks empty), so evidence is listed with os.walk and any error stops the
@@ -1137,7 +1177,7 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
     for rel, sha in listed.items():
         if rel.startswith(_rel(base, roots) + "/") and Path(rel).name.startswith("published_"):
             p = _abs(rel, roots)
-            if not p.is_file() or sha256_file(p) != sha:
+            if not _is_file(p) or sha256_file(p) != sha:
                 raise RecorderError(f"integrity: commit marker {rel} is missing or changed")
     out = []
     for f in _files(base, "published_*.json"):
@@ -1157,7 +1197,7 @@ def _commits(roots: Roots, listed: dict[str, str]) -> list[tuple[dict[str, Any],
                 or not all(isinstance(r, list) and len(r) == 2 for r in runs):
             raise RecorderError(f"integrity: commit marker {f.name} does not match its name, place or schema")
         man = _abs(doc.get("manifest", ""), roots)
-        if not man.is_file() or sha256_file(man) != doc.get("manifest_sha256"):
+        if not _is_file(man) or sha256_file(man) != doc.get("manifest_sha256"):
             raise RecorderError(f"integrity: the hash file named by {f.name} is missing or changed")
         files = {item["path"]: item["sha256"] for item in _read_json(man).get("files", [])}
         out.append((doc, files))
@@ -1172,7 +1212,7 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
     restarted (prereg) and a changed R or start provenance is a G4 mismatch."""
     listed = _listed(roots)
     start = roots.study / "start.json"
-    start_sha = sha256_file(start) if start.is_file() else None
+    start_sha = sha256_file(start) if _is_file(start) else None
     start_rel = _rel(start, roots)
     if start_rel in listed and listed[start_rel] != start_sha:
         raise RecorderError("integrity: start.json differs from the bytes a hash file lists")
@@ -1182,7 +1222,7 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
             end_path, run_path = _abs(end_rel, roots), _abs(run_rel, roots)
             for rel, p in ((end_rel, end_path), (run_rel, run_path)):
                 # listed in the hash file of this very commit, with the same bytes
-                if not p.is_file() or files.get(rel) != sha256_file(p):
+                if not _is_file(p) or files.get(rel) != sha256_file(p):
                     raise RecorderError(f"integrity: committed file {rel} is missing, not in its commit's hash "
                                         "file, or changed")
             doc, run = _read_json(end_path), _read_json(run_path)
@@ -1196,7 +1236,7 @@ def _committed_runs(roots: Roots) -> list[tuple[dict[str, Any], dict[str, Any], 
             if run.get("kind") == "risk_confirmation":  # its check record and that record's inputs (G4)
                 chk = run.get("check_file") or {}
                 qf = _abs(str(chk.get("file", "")), roots)
-                if not qf.is_file() or sha256_file(qf) != chk.get("sha256"):
+                if not _is_file(qf) or sha256_file(qf) != chk.get("sha256"):
                     raise RecorderError(f"integrity: the check record of {run_rel} is missing or changed (a "
                                         "restore without quality/?); the confirmation is not reproducible")
                 check_hashes(roots, _read_json(qf))
@@ -1221,7 +1261,7 @@ def _check_surviving_predecessors(roots: Roots, committed_ends: set[str]) -> Non
             ref = str(src.get("file", ""))
             name = Path(ref).name
             own = name == f"end_state_{stamp}.json" or (
-                name in {f"end_state_{stamp}_confirm-{c}.json" for c in lf.CANDIDATES} and _abs(ref, roots).is_file())
+                name in {f"end_state_{stamp}_confirm-{c}.json" for c in lf.CANDIDATES} and _is_file(_abs(ref, roots)))
             if ref in committed_ends or own:
                 continue
             raise RecorderError(f"integrity: {_rel(run_path, roots)} started from {ref}, which is no longer a "
@@ -1663,7 +1703,7 @@ def intent_problems(roots: Roots, mirror: Path) -> list[str]:
         try:
             doc = _read_json(f)
             m = _abs(doc["manifest"], roots)
-            ok = m.is_file() and sha256_file(m) == doc["manifest_sha256"]
+            ok = _is_file(m) and sha256_file(m) == doc["manifest_sha256"]
         except (OSError, ValueError, KeyError, TypeError):
             ok, doc = False, {"manifest": "?"}
         if not ok:
@@ -1708,13 +1748,13 @@ def mirror_problems(roots: Roots, mirror: Path) -> list[str]:
     base = roots.study / "hashes"
     for f in _files(base, "*.json"):
         m = mirror_path(roots, f, mirror)
-        if not m.is_file():
+        if not _is_file(m):
             out.append(f"{_rel(f, roots)}: no mirror copy")
         elif m.read_bytes() != f.read_bytes():
             out.append(f"{_rel(f, roots)}: mirror copy differs")
     mbase = mirror / roots.study.name / "hashes"
     for m in _files(mbase, "*.json"):
-        if not (base / m.relative_to(mbase)).is_file():
+        if not _is_file(base / m.relative_to(mbase)):
             out.append(f"{_rel(base / m.relative_to(mbase), roots)}: only in the mirror (hashes/ lost or rolled "
                        "back)")
     return out + intent_problems(roots, mirror) + journal_problems(roots, mirror)
@@ -1789,7 +1829,7 @@ def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
             states[key] = lf.CellState.initial(s, e)
             continue
         f = _abs(src["file"], roots)
-        if not f.is_file() or sha256_file(f) != src["sha256"]:
+        if not _is_file(f) or sha256_file(f) != src["sha256"]:
             raise RecorderError(f"integrity: start state {src['file']} of {key} is missing or changed")
         doc = _read_json(f)
         if key not in doc["cells"] or _parse(doc["record_date"]) != date - lf.DAY:
@@ -1824,11 +1864,11 @@ def _replay_confirmation(roots: Roots, run: dict[str, Any], end: dict[str, Any],
         diffs.append("start_record")
     (key, src), = run["start_states"].items()
     f = _abs(src["file"], roots)
-    if not f.is_file() or sha256_file(f) != src["sha256"]:
+    if not _is_file(f) or sha256_file(f) != src["sha256"]:
         raise RecorderError(f"integrity: start state {src['file']} of {key} is missing or changed")
     cur = lf.state_from_doc(_read_json(f)["cells"][key])
     qf = _abs(run["check_file"]["file"], roots)
-    if not qf.is_file() or sha256_file(qf) != run["check_file"]["sha256"]:
+    if not _is_file(qf) or sha256_file(qf) != run["check_file"]["sha256"]:
         raise RecorderError(f"integrity: check record {run['check_file']['file']} is missing or changed")
     q = _read_json(qf)
     if q["inputs"] != run["inputs"] or q["input_cutoff_utc"] != run["input_cutoff_utc"]:
@@ -1860,8 +1900,10 @@ def _pull_finished(d: Path) -> bool:
     """A pull directory no longer changes: pull.json says complete or failed and has a finish time."""
     try:
         doc = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    except (FileNotFoundError, ValueError):
+        return False  # not written yet, or being written
+    except OSError as exc:
+        raise RecorderError(f"integrity: cannot read {d / PULL_FILE}: {exc} (retry when it is readable)") from exc
     return doc.get("status") in ("complete", "failed") and bool(doc.get("finished_utc"))
 
 
@@ -1871,11 +1913,10 @@ def unlisted_files(roots: Roots) -> list[Path]:
     listed = _listed(roots)
     out: list[Path] = []
     out += _files(roots.orderbook)
-    if roots.candles.exists():
-        for d in roots.candles.iterdir():
-            if d.is_dir() and _pull_finished(d):
-                out += _files(d)
-    if (roots.study / "start.json").exists():
+    for d in _subdirs(roots.candles):
+        if _pull_finished(d):
+            out += _files(d)
+    if _exists(roots.study / "start.json"):
         out.append(roots.study / "start.json")
     out += _files(roots.study / "records", "*.json")
     out += _files(roots.study / "quality", "*.json")  # quality check records (R4)

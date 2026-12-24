@@ -94,8 +94,9 @@ EVAL_DECISIONS = (
     "with the G2 snapshot of the fill's UTC date; s uses the reference (bar close) price and mid = (bid + ask) / 2",
     "E11 the risk-stop confirmation recomputes the candidate's E0 cell from D_0 through the last signal day "
     "whose measurement is before the check's exclusive end (Monday 00:00 UTC) with that check's data set",
-    "E12 interim reports recompute the cells through signal day J0 + t - 1 (M_0 .. M_t) with the data collected "
-    "by the report, without a virtual exit; the provisional B5 uses w-bar of M_0 .. M_t",
+    "E12 interim reports recompute the cells through signal day J0 + t - 1 (M_0 .. M_t) with the pulls finished "
+    "before the commit of record date J0 + t's recording execution (D20; the report time only when no such commit "
+    "exists), without a virtual exit; the provisional B5 uses w-bar of M_0 .. M_t",
     "E13 B capped days (P2 NOT_TESTED, cap report): decision days D_0 .. J0 + 362 of the judged cell with a "
     "computed sigma and capped = True; sigma-missing days are counted apart",
 )
