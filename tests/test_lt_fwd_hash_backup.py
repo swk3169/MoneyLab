@@ -100,12 +100,22 @@ class Env:
         text = self.plan.read_text().strip()
         return text.split(" ")[1] if text.startswith("push ") else None
 
+    def token(self) -> str:
+        return self.plan.read_text().split()[2]
+
     def push(self, sha: str) -> None:
         _git(self.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
 
-    def confirm(self, sha: str) -> int:
+    def confirm(self, sha: str, token: str | None = None) -> int:
         self.ls_remote()
-        return hb.main(["confirm", "--clone", str(self.clone), "--remote", str(self.remote_file), "--sha", sha])
+        return hb.main(["confirm", "--clone", str(self.clone), "--remote", str(self.remote_file), "--sha", sha,
+                        "--token", token or self.token()])
+
+    def crash(self) -> None:
+        """The .cmd died after prepare (its cmd.exe is gone): the lock names a process that has ended."""
+        lock = self.clone / ".git" / hb.LOCK_NAME
+        token = lock.read_text().split()[0]
+        lock.write_text(f"{token} {_dead_pid()} 0\n")
 
     def cycle(self) -> int:
         code = self.prepare()
@@ -122,6 +132,12 @@ class Env:
     def state(self, name: str) -> str | None:
         p = self.clone / ".git" / f"lt_fwd_backup_{name}"
         return p.read_text().strip() if p.exists() else None
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", ""])
+    proc.wait()
+    return proc.pid
 
 
 def _git(cwd: Path | None, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -311,6 +327,7 @@ def test_push_accepted_but_not_confirmed_is_recovered(env: Env) -> None:
     assert env.prepare() == 0
     sha = env.planned()
     env.push(sha)  # the confirm step never ran
+    env.crash()
     assert env.state("pending") == sha and env.state("verified") is None
     env.day(TRIAL, "2026-12-27")
     assert env.cycle() == 0
@@ -321,6 +338,7 @@ def test_failed_push_is_planned_again(env: Env) -> None:
     env.day(TRIAL, "2026-12-26")
     assert env.prepare() == 0
     first = env.planned()  # the push failed: remote still empty
+    assert env.confirm(first) == 2  # nothing confirmed, the lock released
     assert env.prepare() == 0
     assert env.planned() == first
     env.push(first)
@@ -363,7 +381,7 @@ def test_confirmed_commit_must_be_an_ancestor(env: Env) -> None:
     other = _git(env.clone, "commit-tree", "-m", "x", _git(env.clone, "rev-parse", "HEAD^{tree}").stdout.decode().strip())
     git = hb.Git(env.clone)
     with pytest.raises(hb.Stop, match="ancestor"):
-        hb.verify(git, other.stdout.decode().strip(), git.head(), env.data, env.mirror, [])
+        hb.verify(git, other.stdout.decode().strip(), git.head(), env.data, env.mirror, {})
 
 
 # ------------------------------------------------------------------ what a push may carry (review 3 M4/M6, 5 M5)
@@ -444,6 +462,8 @@ def test_git_runs_only_local_subcommands_without_replace_objects(env: Env, monke
         assert cmd[i] in hb.GIT_SUBCOMMANDS
         assert cmd[i] not in {"push", "fetch", "pull", "clone", "ls-remote", "remote", "submodule"}
         assert e.get("GIT_NO_REPLACE_OBJECTS") == "1" and "--no-replace-objects" in cmd
+        assert e.get("GIT_CONFIG_GLOBAL") == os.devnull and e.get("GIT_CONFIG_NOSYSTEM") == "1"
+        assert e.get("GIT_NO_LAZY_FETCH") == "1" and "protocol.allow=never" in cmd
     with pytest.raises(hb.Stop):
         hb.Git(env.clone).run("push", "origin", "main")
 
@@ -473,20 +493,116 @@ def test_linked_source_folder_stops(env: Env, tmp_path: Path) -> None:
     assert env.prepare() == 2
 
 
-def test_stale_lock_is_removed_live_lock_skips(env: Env) -> None:
-    lock = env.clone / ".git" / "lt_fwd_backup.lock"
-    lock.write_text("1 0\n")
+def test_lock_of_a_live_owner_is_kept_a_dead_owner_is_taken_over(env: Env) -> None:
+    lock = env.clone / ".git" / hb.LOCK_NAME
+    lock.write_text(f"{'c' * 32} {os.getpid()} 0\n")  # an old lock whose owner still runs
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 4
+    assert lock.read_text().startswith("c" * 32)
+    lock.write_text(f"{'c' * 32} {_dead_pid()} 0\n")
+    assert env.prepare() == 0
+    assert not lock.read_text().startswith("c" * 32)  # this run's own lock, held for the push
+
+
+def test_unreadable_lock_is_taken_over_only_when_old(env: Env) -> None:
+    lock = env.clone / ".git" / hb.LOCK_NAME
+    lock.write_text("half")
     env.day(TRIAL, "2026-12-26")
     assert env.prepare() == 4
     old = lock.stat().st_mtime - 2 * hb.LOCK_STALE_S
     os.utime(lock, (old, old))
     assert env.prepare() == 0
-    assert not lock.exists()
+
+
+def test_lock_is_held_from_prepare_to_confirm(env: Env) -> None:
+    """Review M11: a second run between prepare and push cannot replace the pending commit."""
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    sha, token = env.planned(), env.token()
+    env.day(TRIAL, "2026-12-27")
+    other_plan = env.tmp / "plan2.txt"
+    assert hb.main(["prepare", "--data-dir", str(env.data), "--mirror", str(env.mirror), "--clone",
+                    str(env.clone), "--remote", str(env.remote_file), "--out", str(other_plan)]) == 4
+    assert env.state("pending") == sha
+    assert env.confirm(sha, token="d" * 32) == 2  # another token confirms nothing and keeps the lock
+    assert (env.clone / ".git" / hb.LOCK_NAME).exists()
+    env.push(sha)
+    assert env.confirm(sha, token) == 0
+    assert not (env.clone / ".git" / hb.LOCK_NAME).exists()
+    assert env.state("verified") == sha
+
+
+def test_nothing_to_push_releases_the_lock(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26")
+    env.cycle()
+    assert env.prepare() == 0 and env.plan.read_text() == "none\n"
+    assert not (env.clone / ".git" / hb.LOCK_NAME).exists()
+
+
+# ------------------------------------------------------------------ Codex code review 1 (M6-M8, N1)
+
+def test_hash_file_reached_through_a_linked_date_folder_is_left_out(env: Env, tmp_path: Path) -> None:
+    """M6: a marker published after midnight names a hash file in the previous date folder; that folder is a
+    junction the listing skipped, so the hash file must not be read through it."""
+    env.day(TRIAL, "2026-12-30", hhmmss="235959", marker_day="2026-12-31", marker_time="00:00:01")
+    real = env.data / "processed" / TRIAL / "hashes" / "2026-12-30"
+    moved = tmp_path / "elsewhere"
+    real.rename(moved)
+    try:
+        if sys.platform == "win32":
+            import _winapi
+            _winapi.CreateJunction(str(moved), str(real))
+        else:
+            os.symlink(moved, real, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create a link here")
+    sel = hb.select(env.data, env.mirror)
+    assert sel.files == {} and sel.problems
+    assert env.prepare() == 3
+    assert not any("/hashes/" in f or "/intents/" in f for f in _git(
+        env.clone, "ls-tree", "-r", "--name-only", "HEAD").stdout.decode().split())
+
+
+def test_unconfirmed_commit_with_an_unselected_file_stops(env: Env) -> None:
+    """M7: a well-formed hash file no marker names, committed by hand with the tool's identity and message."""
+    files = env.day(TRIAL, "2026-12-26", marker=False, intent=False)
+    _manual_commit(env, f"{TRIAL}/hashes/2026-12-26/{files['hash'].name}", files["hash"].read_bytes())
+    assert env.prepare() == 2
+    assert env.plan.read_text() == "stop\n"
+
+
+@pytest.mark.parametrize("setting", [("filter.x.clean", "cmd /c exit 0"), ("include.path", "other.cfg"),
+                                     ("extensions.partialClone", "origin"), ("core.autocrlf", "true"),
+                                     ("url.https://example.invalid/.insteadOf", "git@github-evidence:")])
+def test_clone_config_outside_the_allowlist_stops(env: Env, setting: tuple[str, str]) -> None:
+    """M8: config that could run a program, fetch, or redirect is refused."""
+    env.day(TRIAL, "2026-12-26")
+    _git(env.clone, "config", "--local", *setting)
+    assert env.prepare() == 2
+
+
+def test_attributes_outside_the_tree_stop(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26")
+    _put(env.clone / ".git" / "info" / "attributes", b"* filter=x\n")
+    assert env.prepare() == 2
+
+
+def test_git_config_runs_only_as_a_read(env: Env) -> None:
+    with pytest.raises(hb.Stop):
+        hb.Git(env.clone).run("config", "--local", "core.autocrlf", "true")
+
+
+@pytest.mark.parametrize("value", ["2026-13-01T00:00:00Z", "2026-02-30T01:00:00Z", "2026-12-27T24:00:00Z",
+                                   "2026-12-27T23:60:00Z"])
+def test_impossible_times_are_refused(value: str) -> None:
+    assert not hb.time_ok(value)
+    assert hb.time_ok("2026-12-27T23:59:59Z")
+    assert not hb.date_ok("2026-02-30") and hb.date_ok("2026-02-28")
 
 
 def test_expect_module_root(tmp_path: Path) -> None:
     assert hb.main(["--expect-module-root", str(tmp_path), "confirm", "--clone", str(tmp_path),
-                    "--remote", str(tmp_path / "r"), "--sha", "a" * 40]) == 2
+                    "--remote", str(tmp_path / "r"), "--sha", "a" * 40, "--token", "c" * 32]) == 2
 
 
 def test_init_root_refuses_a_used_clone(env: Env) -> None:

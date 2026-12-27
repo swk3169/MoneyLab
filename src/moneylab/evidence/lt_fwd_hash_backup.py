@@ -19,8 +19,15 @@ value into these three kinds; every key, JSON type and fixed value is checked, �
 (records, end states, quality checks, reports, raw data, start.json) are never read or sent: their paths and
 hashes are strings inside the hash file. It never writes to the study folder or the mirror.
 
-Exit codes: 0 done, 3 done but some files were left out (each reported), 2 stopped (nothing to push; the state
-files are unchanged), 4 another run holds the lock.
+Exit codes: 0 done, 3 done but some files were left out (each reported; the design's §4.2 said 2, but one bad
+file must not hold back every other day's evidence), 2 stopped (nothing to push; no new pending commit is written,
+although a recovery of the confirmed commit from the remote, which only records what the remote already holds,
+stays), 4 another run holds the lock.
+
+The lock (.git/lt_fwd_backup.lock) covers the whole transaction of one .cmd run: prepare takes it and, when it
+plans a push, keeps it and writes its token into the plan; confirm (which the .cmd always runs after the push
+attempt) checks the token and releases it. A lock is taken over only when the process that took it (the .cmd's
+cmd.exe, the parent of prepare) is gone.
 """
 from __future__ import annotations
 
@@ -29,12 +36,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,11 +57,22 @@ README = (b"# moneylab-lt-fwd-evidence\n\n"
           b"LT-FWD-01 commit markers, the hash files they name, and publication intents, copied unchanged by\n"
           b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
 ROOT_FILES = {".gitattributes": b"* -text\n", "README.md": README}
-LOCK_STALE_S = 3600  # a run takes seconds; the scheduled task is limited to 1 h, so an older lock has no live owner
+LOCK_NAME = "lt_fwd_backup.lock"
+LOCK_STALE_S = 3600  # only for a lock file that cannot be read (killed while writing it)
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # local subcommands only: no push, fetch, pull, clone, ls-remote, remote or submodule (a test enforces this)
-GIT_SUBCOMMANDS = frozenset({"add", "cat-file", "commit", "diff", "diff-tree", "for-each-ref", "ls-tree",
-                             "merge-base", "rev-list", "rev-parse", "status", "symbolic-ref"})
+GIT_SUBCOMMANDS = frozenset({"add", "cat-file", "commit", "config", "diff", "diff-tree", "for-each-ref",
+                             "ls-tree", "merge-base", "rev-list", "rev-parse", "status", "symbolic-ref"})
+CONFIG_READ = ("config", "--local", "--no-includes", "--list", "-z")  # the only `git config` this tool runs
+_BOOL = frozenset({"true", "false"})
+# review M8: the clone's own config may hold only what `git clone` and the setup write; anything else (filters,
+# includes, extensions such as partial clone, url rewrites, ssh commands, attributes files) stops the run
+LOCAL_CONFIG: dict[str, frozenset[str] | None] = {
+    "core.repositoryformatversion": frozenset({"0"}), "core.bare": frozenset({"false"}),
+    "core.filemode": _BOOL, "core.logallrefupdates": _BOOL, "core.symlinks": _BOOL, "core.ignorecase": _BOOL,
+    "core.precomposeunicode": _BOOL, "core.autocrlf": frozenset({"false"}),
+    "remote.origin.url": None, "remote.origin.fetch": frozenset({"+refs/heads/*:refs/remotes/origin/*"}),
+    "branch.main.remote": frozenset({"origin"}), "branch.main.merge": frozenset({"refs/heads/main"})}
 
 _TIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
 _STAMP = r"\d{8}T\d{12}Z"  # the recorder's %Y%m%dT%H%M%S%fZ
@@ -70,6 +90,7 @@ LAYOUT_RE = re.compile(rf"({_FOLDER})/(?:hashes/(\d{{4}}-\d{{2}}-\d{{2}})/((?:pu
                        rf"|intents/(intent_{_STAMP}\.json))")
 COMMIT_MESSAGE_RE = re.compile(r"lt-fwd-hash-backup: (?:root|[1-9]\d* files?)\n")
 PERSON_RE = re.compile(rf"{re.escape(IDENTITY[0])} <{re.escape(IDENTITY[1])}> \d+ [+-]\d{{4}}")
+TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 
 MARKER_KEYS = frozenset({"schema", "study", "manifest", "manifest_sha256", "runs", "published_utc"})
 HASH_KEYS = frozenset({"schema", "study", "mode", "date", "created_utc", "files"})
@@ -81,6 +102,26 @@ class Stop(Exception):
 
 
 # ---------------------------------------------------------------- content checks (design §3.2, pure functions)
+
+def _strict(value: str, fmt: str) -> bool:
+    """A real calendar date and clock time, written exactly as `fmt` writes it (review N1)."""
+    try:
+        return datetime.strptime(value, fmt).strftime(fmt) == value
+    except ValueError:
+        return False
+
+
+def time_ok(v: Any) -> bool:
+    return isinstance(v, str) and TIME_RE.fullmatch(v) is not None and _strict(v, "%Y-%m-%dT%H:%M:%SZ")
+
+
+def date_ok(v: str) -> bool:
+    return DATE_DIR_RE.fullmatch(v) is not None and _strict(v, "%Y-%m-%d")
+
+
+def stamp_ok(v: str) -> bool:
+    return _strict(v, "%Y%m%dT%H%M%S%fZ")
+
 
 def parse_json(data: bytes) -> Any:
     """One UTF-8 JSON value; duplicate keys and NaN/Infinity are refused."""
@@ -127,6 +168,8 @@ def _manifest_ok(doc: dict[str, Any], folder: str) -> str | None:
     match = MANIFEST_RE.fullmatch(m) if isinstance(m, str) else None
     if match is None or match.group(1) != folder:
         return "manifest is not a hash file of this study folder"
+    if not date_ok(match.group(2)) or not stamp_ok(match.group(3)[len("daily_hashes_"):-len(".json")]):
+        return "manifest names an impossible date"
     if not isinstance(doc.get("manifest_sha256"), str) or not SHA256_RE.fullmatch(doc["manifest_sha256"]):
         return "manifest_sha256 is not a SHA-256"
     return None
@@ -146,10 +189,10 @@ def check_marker(doc: Any, name: str, date_dir: str, folder: str) -> str | None:
         return problem
     t = doc.get("published_utc")
     match = MARKER_NAME_RE.fullmatch(name)
-    if not isinstance(t, str) or not TIME_RE.fullmatch(t):
+    if not isinstance(t, str) or not time_ok(t):
         return "published_utc is not a UTC time"
     compact = t[0:4] + t[5:7] + t[8:10] + "T" + t[11:13] + t[14:16] + t[17:19]
-    if match is None or match.group(1)[:15] != compact or date_dir != t[:10]:
+    if match is None or not stamp_ok(match.group(1)) or match.group(1)[:15] != compact or date_dir != t[:10]:
         return "name or folder does not match published_utc"
     if not _runs_ok(runs):
         return "runs is not a list of path pairs"
@@ -167,9 +210,9 @@ def check_hash_file(doc: Any, folder: str) -> str | None:
         return problem
     if doc.get("mode") != FOLDERS[folder]:
         return "mode does not match the study folder"
-    if not isinstance(doc.get("date"), str) or not MIDNIGHT_RE.fullmatch(doc["date"]):
+    if not time_ok(doc.get("date")) or not MIDNIGHT_RE.fullmatch(doc["date"]):
         return "date is not a UTC midnight"
-    if not isinstance(doc.get("created_utc"), str) or not TIME_RE.fullmatch(doc["created_utc"]):
+    if not time_ok(doc.get("created_utc")):
         return "created_utc is not a UTC time"
     files = doc.get("files")
     if not isinstance(files, list) or not all(
@@ -188,10 +231,10 @@ def check_intent(doc: Any, name: str, folder: str) -> str | None:
         return "kind is not publication_intent"
     t = doc.get("intent_utc")
     match = INTENT_NAME_RE.fullmatch(name)
-    if not isinstance(t, str) or not TIME_RE.fullmatch(t):
+    if not isinstance(t, str) or not time_ok(t):
         return "intent_utc is not a UTC time"
     compact = t[0:4] + t[5:7] + t[8:10] + "T" + t[11:13] + t[14:16] + t[17:19]
-    if match is None or match.group(1)[:15] != compact:
+    if match is None or not stamp_ok(match.group(1)) or match.group(1)[:15] != compact:
         return "name does not match intent_utc"
     if not _runs_ok(doc.get("runs")):
         return "runs is not a list of path pairs"
@@ -252,6 +295,13 @@ def read_regular(path: Path) -> bytes:
         os.close(fd)
 
 
+def read_source(path: Path) -> bytes:
+    """A source file read only after every folder above it, from the drive root, is checked again for links
+    (review M6: a marker or intent may name a hash file in a date folder the listing never visited)."""
+    check_chain(path)
+    return read_regular(path)
+
+
 def _entries(d: Path) -> list[os.DirEntry[str]]:
     with os.scandir(d) as it:
         return sorted(it, key=lambda e: e.name)
@@ -293,7 +343,7 @@ def select(data_dir: Path, mirror: Path) -> Selection:
         if os.path.lexists(hashes):
             check_chain(hashes)
             for day in _entries(hashes):
-                if not (_plain_dir(day) and DATE_DIR_RE.fullmatch(day.name)):
+                if not (_plain_dir(day) and date_ok(day.name)):
                     sel.problems.append(f"{folder}/hashes/{day.name}: not a date folder; skipped")
                     continue
                 for e in _entries(Path(day.path)):
@@ -303,9 +353,9 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                         continue
                     rel = f"{folder}/hashes/{day.name}/{e.name}"
                     try:
-                        data = read_regular(Path(e.path))
+                        data = read_source(Path(e.path))
                         doc = parse_json(data)
-                    except (Stop, UnicodeDecodeError, ValueError) as exc:
+                    except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                         sel.problems.append(f"{rel}: {exc}; skipped")
                         continue
                     if problem := check_marker(doc, e.name, day.name, folder):
@@ -315,7 +365,7 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                     assert m is not None
                     mrel = f"{folder}/hashes/{m.group(2)}/{m.group(3)}"
                     try:
-                        mdata = read_regular(source_of(mrel, data_dir, mirror))
+                        mdata = read_source(source_of(mrel, data_dir, mirror))
                         mdoc = parse_json(mdata)
                     except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                         sel.problems.append(f"{rel}: its hash file cannot be read ({exc}); skipped")
@@ -338,9 +388,9 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                     sel.problems.append(f"{rel}: unexpected entry; skipped")
                     continue
                 try:
-                    data = read_regular(Path(e.path))
+                    data = read_source(Path(e.path))
                     doc = parse_json(data)
-                except (Stop, UnicodeDecodeError, ValueError) as exc:
+                except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                     sel.problems.append(f"{rel}: {exc}; skipped")
                     continue
                 if problem := check_intent(doc, e.name, folder):
@@ -350,7 +400,7 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                 assert m is not None
                 mrel = f"{folder}/hashes/{m.group(2)}/{m.group(3)}"
                 try:
-                    msha = hashlib.sha256(read_regular(source_of(mrel, data_dir, mirror))).hexdigest()
+                    msha = hashlib.sha256(read_source(source_of(mrel, data_dir, mirror))).hexdigest()
                 except (OSError, Stop):
                     msha = None
                 if msha != doc["manifest_sha256"]:
@@ -365,10 +415,13 @@ def select(data_dir: Path, mirror: Path) -> Selection:
 # ---------------------------------------------------------------- git (local subcommands only)
 
 def git_env() -> dict[str, str]:
-    """No inherited GIT_* variable (no other repository, index, identity, trace or replace setting); replacement
-    objects off, so what is checked is what a push sends; a fixed, non-personal identity."""
+    """No inherited GIT_* variable (no other repository, index, identity, trace or replace setting); no system or
+    global config (review M8: no filter, include or url rewrite from outside the clone; the clone's own config is
+    checked by check_clone); no lazy fetch; replacement objects off, so what is checked is what a push sends; a
+    fixed, non-personal identity."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_LAZY_FETCH": "1",
                 "GIT_AUTHOR_NAME": IDENTITY[0], "GIT_AUTHOR_EMAIL": IDENTITY[1],
                 "GIT_COMMITTER_NAME": IDENTITY[0], "GIT_COMMITTER_EMAIL": IDENTITY[1]})
     return env
@@ -379,11 +432,11 @@ class Git:
         self.clone = clone
 
     def run(self, *args: str, check: bool = True, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-        if args[0] not in GIT_SUBCOMMANDS:
+        if args[0] not in GIT_SUBCOMMANDS or (args[0] == "config" and tuple(args) != CONFIG_READ):
             raise Stop(f"git {args[0]} is not a local subcommand this tool may run")
         cmd = ["git", "--literal-pathspecs", "--no-replace-objects", "-C", str(self.clone),
                "-c", f"core.hooksPath={self.clone / '.git' / 'lt_fwd_no_hooks'}", "-c", "core.autocrlf=false",
-               "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", *args]
+               "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "protocol.allow=never", *args]
         res = subprocess.run(cmd, capture_output=True, env=git_env(), check=False, input=stdin or b"")
         if check and res.returncode != 0:
             raise Stop(f"git {args[0]} failed (exit {res.returncode})")
@@ -432,15 +485,34 @@ class Git:
         return out
 
 
-def check_clone(clone: Path) -> Git:
-    """The clone is a plain repository on branch main with nothing that could make git show one thing and send
-    another (replacement refs, grafts, a shallow or borrowed object store) or run code (hooks)."""
+def check_dot(clone: Path) -> None:
+    """The clone path and its .git folder hold no link (checked before the lock file is made inside .git)."""
     check_chain(clone)
     dot = clone / ".git"
     st = os.lstat(dot)
     if _is_link(st) or not stat.S_ISDIR(st.st_mode):
         raise Stop(".git is not a plain folder (a worktree or linked repository is refused)")
-    for name in ("info/grafts", "shallow", "objects/info/alternates", "lt_fwd_no_hooks"):
+
+
+def check_config(git: Git) -> None:
+    entries = [e for e in git.out(*CONFIG_READ).decode("utf-8").split("\0") if e]
+    for entry in entries:
+        key, _, value = entry.partition("\n")
+        if key not in LOCAL_CONFIG:
+            raise Stop(f"the clone's config sets {key}; refused")
+        allowed = LOCAL_CONFIG[key]
+        if allowed is not None and value not in allowed:
+            raise Stop(f"the clone's config sets {key} to an unexpected value; refused")
+
+
+def check_clone(clone: Path) -> Git:
+    """The clone is a plain repository on branch main with nothing that could make git show one thing and send
+    another (replacement refs, grafts, a shallow or borrowed object store), run code (hooks, filters) or reach a
+    network (lazy fetch of a partial clone)."""
+    check_dot(clone)
+    dot = clone / ".git"
+    for name in ("info/grafts", "shallow", "objects/info/alternates", "objects/info/http-alternates",
+                 "info/attributes", "config.worktree", "commondir", "lt_fwd_no_hooks"):
         if os.path.lexists(dot / name):
             raise Stop(f".git/{name} exists; refused")
     hooks = dot / "hooks"
@@ -449,6 +521,7 @@ def check_clone(clone: Path) -> Git:
         if active:
             raise Stop(f".git/hooks holds active hooks {active[:3]}; refused")
     git = Git(clone)
+    check_config(git)
     if git.out("symbolic-ref", "HEAD").strip() != BRANCH.encode():
         raise Stop("the clone is not on branch main")
     if git.out("for-each-ref", "refs/replace/").strip():
@@ -502,34 +575,91 @@ def clear_state(clone: Path, name: str) -> None:
         os.remove(p)
 
 
-class Lock:
-    def __init__(self, clone: Path, notes: list[str]) -> None:
-        self.path = clone / ".git" / "lt_fwd_backup.lock"
-        self.notes = notes
-
-    def __enter__(self) -> Lock:
-        for _ in range(2):
-            try:
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
-            except FileExistsError:
-                age = time.time() - os.lstat(self.path).st_mtime
-                if age < LOCK_STALE_S:
-                    raise Busy from None
-                os.remove(self.path)
-                self.notes.append(f"removed a lock {int(age)} s old (no live run is that long)")
-                continue
-            os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode())
-            os.close(fd)
-            return self
-        raise Busy
-
-    def __exit__(self, *exc: object) -> None:
-        if os.path.lexists(self.path):
-            os.remove(self.path)
-
-
 class Busy(Exception):
     pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return bool(ctypes.get_last_error() == 5)  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _lock_path(clone: Path) -> Path:
+    return clone / ".git" / LOCK_NAME
+
+
+def read_lock(clone: Path) -> tuple[str, int] | None:
+    """(token, owner pid) of the lock, or None if there is none or it cannot be read."""
+    p = _lock_path(clone)
+    if not os.path.lexists(p):
+        return None
+    try:
+        token, pid, _ = read_regular(p).decode("ascii").split()
+        if TOKEN_RE.fullmatch(token) and pid.isdigit():
+            return token, int(pid)
+    except (OSError, Stop, UnicodeDecodeError, ValueError):
+        pass
+    return None
+
+
+def acquire_lock(clone: Path, notes: list[str]) -> str:
+    """Review M11: one lock for the whole .cmd transaction. Its owner is the parent process (the .cmd's cmd.exe);
+    the lock is taken over only when that process is gone (or the file is unreadable and older than 1 h)."""
+    p = _lock_path(clone)
+    token = secrets.token_hex(16)
+    for _ in range(2):
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
+        except FileExistsError:
+            info = read_lock(clone)
+            if info is not None:
+                if _pid_alive(info[1]):
+                    raise Busy from None
+                reason = f"its owner process {info[1]} is gone"
+            else:
+                age = time.time() - os.lstat(p).st_mtime
+                if age < LOCK_STALE_S:
+                    raise Busy from None
+                reason = f"it cannot be read and is {int(age)} s old"
+            os.remove(p)
+            notes.append(f"took over a lock: {reason}")
+            continue
+        try:
+            os.write(fd, f"{token} {os.getppid()} {int(time.time())}\n".encode())
+        finally:
+            os.close(fd)
+        return token
+    raise Busy
+
+
+def release_lock(clone: Path, token: str) -> None:
+    info = read_lock(clone)
+    if info is not None and info[0] == token:
+        os.remove(_lock_path(clone))
 
 
 # ---------------------------------------------------------------- the run
@@ -660,11 +790,12 @@ def _raw_diff(git: Git, *args: str) -> list[tuple[str, str, str, str]]:
 
 
 def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirror: Path,
-           selected: Iterable[str]) -> None:
+           selected: Mapping[str, bytes]) -> None:
     """Design §4.2-3: everything a push of `candidate` would send, checked before it is sent."""
     if verified is not None and not _is_ancestor(git, verified, candidate):
         raise Stop("the confirmed commit is not an ancestor of the commit to push")
     commits = git.out("rev-list", "--reverse", f"{verified}..{candidate}" if verified else candidate).split()
+    added: set[str] = set()
     for i, raw in enumerate(commits):
         sha = raw.decode()
         parents, message = _commit_headers(git, sha)
@@ -688,6 +819,7 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
         for old, new, status, path in entries:
             if status != "A" or old != "000000" or new != "100644":
                 raise Stop(f"commit {sha[:12]}: {path} is {status} {old}->{new}; only adds of plain files")
+            added.add(path)
     tree = git.tree(candidate)
     for path, (mode, typ, _) in tree.items():
         if mode != "100644" or typ != "blob":
@@ -699,7 +831,7 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
             raise Stop(f"{path} in the commit to push: {problem}")
         if path not in ROOT_FILES:
             try:
-                src = read_regular(source_of(path, data_dir, mirror))
+                src = read_source(source_of(path, data_dir, mirror))
             except (OSError, Stop) as exc:
                 raise Stop(f"{path}: the original cannot be read ({exc})") from exc
             if src != data:
@@ -707,6 +839,9 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
     for rel in ROOT_FILES:
         if rel not in tree:
             raise Stop(f"{rel} is missing from the commit to push")
+    for rel in sorted(added - set(ROOT_FILES)):  # review M7: nothing new goes out that this run did not select
+        if rel not in selected or contents[tree[rel][2]] != selected[rel]:
+            raise Stop(f"{rel} is in a commit to push but not among the files selected now")
     for rel in selected:
         if rel not in tree:
             raise Stop(f"{rel} was selected but is not in the commit to push")
@@ -714,7 +849,10 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
 
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
             log: list[str]) -> int:
-    with Lock(clone, log):
+    check_dot(clone)
+    token = acquire_lock(clone, log)
+    keep = False
+    try:
         git = check_clone(clone)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
@@ -742,7 +880,8 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
         if leftover:
             raise Stop(f"the clone has evidence files that are no longer selected: {sorted(leftover)[:3]}")
         if to_add:  # review 5 M2: commit only when something is new
-            git.run("add", "--", *to_add)
+            # paths through stdin, not the command line (review N2: a long catch-up would pass its length limit)
+            git.run("add", "--pathspec-from-file=-", "--pathspec-file-nul", stdin="\0".join(to_add).encode())
             cached = _raw_diff_cached(git)
             if sorted(cached) != sorted(to_add):
                 raise Stop("the index does not hold exactly the new evidence files")
@@ -752,15 +891,20 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
         assert candidate is not None
         verify(git, verified, candidate, data_dir, mirror, sel.files)
         if remote == candidate:
-            plan = "none\n"
+            write_plan(out, "none\n")
+            plan = "none"
         else:
             write_state(clone, "pending", candidate)
-            plan = f"push {candidate}\n"
-        write_plan(out, plan)
+            write_plan(out, f"push {candidate} {token}\n")
+            keep = True  # held until confirm
+            plan = f"push {candidate}"
         log.append(f"selected {len(sel.files)} files, {len(to_add)} new, {sel.unpaired_intents} intents without a "
-                   f"marker yet; plan: {plan.strip()}")
+                   f"marker yet; plan: {plan}")
         log.extend(sel.problems)
         return 3 if sel.problems else 0
+    finally:
+        if not keep:
+            release_lock(clone, token)
 
 
 def _raw_diff_cached(git: Git) -> list[str]:
@@ -782,10 +926,15 @@ def write_plan(out: Path, text: str) -> None:
     os.replace(tmp, out)
 
 
-def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
-    if not SHA1_RE.fullmatch(sha):
-        raise Stop("--sha is not a commit id")
-    with Lock(clone, log):
+def confirm(clone: Path, remote_file: Path, sha: str, token: str, log: list[str]) -> int:
+    """Always releases this run's lock (the .cmd runs it after every push attempt, failed or not)."""
+    check_dot(clone)
+    info = read_lock(clone)
+    if not TOKEN_RE.fullmatch(token) or info is None or info[0] != token:
+        raise Stop("this run does not hold the lock; nothing confirmed")
+    try:
+        if not SHA1_RE.fullmatch(sha):
+            raise Stop("--sha is not a commit id")
         check_clone(clone)
         remote = parse_remote(remote_file)
         if remote != sha or read_state(clone, "pending") != sha:
@@ -794,10 +943,14 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
         clear_state(clone, "pending")
         log.append(f"confirmed {sha}")
         return 0
+    finally:
+        release_lock(clone, token)
 
 
 def init_root(clone: Path, log: list[str]) -> int:
-    with Lock(clone, log):
+    check_dot(clone)
+    token = acquire_lock(clone, log)
+    try:
         git = check_clone(clone)
         if git.head() is not None:
             raise Stop("the clone already has commits")
@@ -810,6 +963,8 @@ def init_root(clone: Path, log: list[str]) -> int:
         git.run("commit", "-q", "--no-gpg-sign", "-m", ROOT_MESSAGE.strip())
         log.append(f"root commit {git.head()}")
         return 0
+    finally:
+        release_lock(clone, token)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -826,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conf.add_argument("--clone", type=Path, required=True)
     p_conf.add_argument("--remote", type=Path, required=True)
     p_conf.add_argument("--sha", required=True)
+    p_conf.add_argument("--token", required=True)
     args = ap.parse_args(argv)
     log: list[str] = [f"module {Path(__file__).resolve()}"]
     code = 2
@@ -840,7 +996,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
             code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log)
         else:
-            code = confirm(args.clone, args.remote, args.sha, log)
+            code = confirm(args.clone, args.remote, args.sha, args.token, log)
     except Busy:
         log.append("another backup run holds the lock; skipped")
         code = 4
