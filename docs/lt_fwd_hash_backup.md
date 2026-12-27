@@ -18,27 +18,32 @@
 ```
 python -m moneylab.evidence.lt_fwd_hash_backup init-root --clone <clone>
 python -m moneylab.evidence.lt_fwd_hash_backup prepare --data-dir <data> --mirror <mirror> --clone <clone> --remote <ls-remote 출력 파일> --out <계획 파일>
-python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone <clone> --remote <push 뒤 ls-remote 출력 파일> --sha <계획한 commit> --token <계획의 잠금 토큰>
+python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone <clone> --remote <push 뒤 ls-remote 출력 파일> --sha <계획한 commit>
 ```
 
 - 앞에 `--expect-module-root <도구 checkout>\src`를 붙이면 다른 위치의 모듈이 실행될 때 멈춘다.
-- 계획 파일: `push <sha> <토큰>`(보낼 것 있음), `none`(원격이 이미 최신), `stop`(멈춤).
-- 종료 코드: 0 완료, 3 완료했으나 일부 파일을 뺐음(로그에 이유; 설계 §4.2는 2였으나 파일 하나 때문에 다른 날의 증거까지 막지 않도록 3), 2 멈춤(push 없음, 새 pending을 쓰지 않음. 단 원격이 이미 가진 commit으로 V를 복구한 것은 남는다), 4 다른 실행이 잠금을 가짐.
-- 상태 파일(clone의 `.git\` 아래, 추적 안 함): `lt_fwd_backup_verified`(원격에서 확인한 마지막 commit), `lt_fwd_backup_pending`(push하려는 commit).
-- 잠금(`.git\lt_fwd_backup.lock`)은 `.cmd` 한 번의 전체 거래를 덮는다: prepare가 잡고, push를 계획하면 놓지 않고 토큰을 계획 파일에 적는다. confirm은 push 성공 여부와 관계없이 `.cmd`가 항상 부르며, 토큰이 맞을 때만 일하고 마지막에 잠금을 푼다. 잠금의 주인은 prepare의 부모 프로세스(`.cmd`의 cmd.exe)이고, 그 프로세스가 끝났을 때만 다른 실행이 잠금을 넘겨받는다(읽을 수 없는 잠금 파일은 1시간 뒤).
+- 계획 파일: `push <sha>`(보낼 것 있음), `none`(원격이 이미 최신), `stop`(멈춤).
+- 종료 코드: 0 완료, 3 완료했으나 일부 파일을 뺐음(로그에 이유; 설계 §4.2는 2였으나 파일 하나 때문에 다른 날의 증거까지 막지 않도록 3), 2 멈춤(push 없음, 새 pending을 쓰지 않음. 단 원격이 이미 가진 commit으로 V를 복구한 것은 남는다), 4 다른 명령이 도구 잠금을 가짐.
+- 상태 파일(clone의 `.git\` 아래, 추적 안 함): `lt_fwd_backup_verified`(원격에서 확인한 마지막 commit V), `lt_fwd_backup_pending`(push하려는 commit P).
+- 잠금은 두 겹이고, 둘 다 운영체제가 쥐는 잠금이라 프로세스가 끝나면(강제 종료 포함) 저절로 풀린다. 넘겨받기나 오래된 잠금 정리가 없다.
+  - 도구 잠금: 명령(init-root, prepare, confirm) 하나가 도는 동안 `.git\lt_fwd_backup.lock`의 열린 핸들에 바이트 범위 잠금을 건다.
+  - 실행 잠금: `.cmd`가 실행 내내(ls-remote → prepare → push → ls-remote → confirm) `%WORK%\run.lock`을 쓰기로 열어 둔다. 다른 `.cmd` 실행은 이 파일을 열지 못해 아무것도 하지 않고 끝난다.
+- 손으로 prepare를 돌려 다른 실행의 prepare와 push 사이에 P가 바뀌어도 그 push는 버려지지 않는다: 원격 tip이 V와 P 사이(같은 사슬)의 commit이면 V ← 원격 tip으로 받아들인다(§2.1-3).
 - 복사는 hard link를 쓰므로 clone은 NTFS 같은 로컬 파일 시스템에 둔다.
 
 ### 2.1 prepare가 하는 일
 
-1. 잠금(위).
-2. clone 검사: `.git`이 일반 폴더, branch `main`, replacement ref·grafts·shallow·alternates·`info/attributes`·활성 hook 없음, clone 설정은 허용 목록(`core.repositoryformatversion`·`bare`·`filemode`·`logallrefupdates`·`symlinks`·`ignorecase`·`precomposeunicode`, `core.autocrlf=false`, `remote.origin.url`·`fetch`, `branch.main.*`)만. 모든 git 호출은 `GIT_*` 환경 변수를 지우고 시스템·전역 설정을 끄고(`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=nul`), `GIT_NO_LAZY_FETCH=1`, `-c protocol.allow=never`, `GIT_NO_REPLACE_OBJECTS=1`과 `--no-replace-objects`, 고정 신원(`MoneyLab evidence <evidence@localhost.invalid>`)으로 한다.
-3. 원격 연속성: 원격 tip R이 확인 commit V와 같거나, push가 닿았으나 확인 못 한 pending commit P와 같을 때만 진행(R = P면 V ← P로 복구). 원격이 사라졌거나 뒤로 갔거나 모르는 commit이면 멈춘다.
+1. 도구 잠금(위).
+2. clone 검사: `.git`이 일반 폴더, branch `main`, replacement ref·grafts·shallow·alternates·`info/attributes`·활성 hook 없음, clone 설정은 허용 목록(`core.repositoryformatversion`·`bare`·`filemode`·`logallrefupdates`·`symlinks`·`ignorecase`·`precomposeunicode`, `core.autocrlf=false`, `remote.origin.url`·`fetch`, `branch.main.*`)만. 모든 git 호출은 `GIT_*` 환경 변수를 지우고 시스템·전역 설정을 끄고(`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`을 빈 장치로), `GIT_NO_LAZY_FETCH=1`, `-c protocol.allow=never`, `GIT_NO_REPLACE_OBJECTS=1`과 `--no-replace-objects`, 고정 신원(`MoneyLab evidence <evidence@localhost.invalid>`)으로 한다.
+3. 원격 연속성: 원격 tip R이 확인 commit V와 같으면 진행(P가 있으면 지우고 다시 계획). R이 V와 P 사이(V ≤ R ≤ P, P의 조상)의 commit이면 V ← R로 복구하고 R = P면 P를 지운다. 원격이 사라졌거나 뒤로 갔거나 모르는 commit이면 멈춘다.
 4. clone 정리 상태: 증거 경로의 미추적 파일이나 추가만 staged된 파일만 허용(앞 실행이 복사 뒤나 `git add` 뒤 멈춘 경우). 그 밖의 변경은 멈춤.
-5. 선택과 내용 검사(필드별 JSON 타입과 고정값, 중복 키·NaN 거부). 문제 있는 파일만 빼고 알린다(종료 코드 3).
+5. 선택과 내용 검사(필드별 JSON 타입과 고정값, 실제 달력 날짜·시각, 중복 키·NaN 거부). 문제 있는 파일만 빼고 알린다(종료 코드 3).
 6. HEAD tree에 없는 파일만 복사: `.git\lt_fwd_backup_tmp\`에 다 쓴 뒤 hard link로 제자리에 나타나게 한다(반쯤 쓴 파일이 증거 경로에 생기지 않는다). 이미 있으면 바이트가 같아야 한다.
-7. 새 파일이 있을 때만 `git add`와 `commit`. 새 파일이 없으면 commit하지 않는다.
+7. 새 파일이 있을 때만 `git add`(경로는 stdin으로)와 `commit`. 새 파일이 없으면 commit하지 않는다. 메시지는 `lt-fwd-hash-backup: <n> files`, 이번 commit에 표식이 아직 없는 공개 의도가 있으면 `, <k> intents without a marker yet`이 붙는다.
 8. 보낼 commit C를 한 번 고정하고 검증: V가 C의 조상, V..C의 모든 commit이 부모 하나(첫 실행만 루트 하나), 고정 신원, 고정 메시지, 추가(A)만, mode `100644`만, 증거 경로만, V..C가 새로 더하는 모든 증거 파일이 이번 실행의 선택에 있고 바이트가 같음. C의 tree 전체가 일반 파일이고 내용 검사를 통과하며 원본과 바이트가 같다. 원본은 읽기 직전마다 드라이브 루트부터 모든 상위 폴더를 다시 검사한다(링크·junction 거부).
 9. R = C면 `none`, 아니면 P ← C를 쓰고 `push C`.
+
+confirm은 push 뒤 원격 tip이 `--sha`와 같고 그 commit이 V와 P 사이에 있을 때만 V ← sha로 쓴다(sha = P면 P를 지운다). 아니면 멈추고(2) 다음 실행이 다시 본다.
 
 ## 3. 사용자 `.cmd` (본문 예시, 에이전트는 이 파일을 만들지 않는다)
 
@@ -63,24 +68,34 @@ set "GIT_CONFIG_GLOBAL=/dev/null"
 set "GIT_NO_REPLACE_OBJECTS=1"
 set "GIT_NO_LAZY_FETCH=1"
 set "GIT_TERMINAL_PROMPT=0"
+rem 원격 조회는 저장소 밖(이 실행의 새 폴더)에서 한다. 그 위 폴더로 올라가 저장소를 찾지 않는다
+set "GIT_CEILING_DIRECTORIES=%WORK%"
 set "GITNET=-c core.hooksPath=NUL -c protocol.allow=never -c protocol.ssh.allow=always -c push.followTags=false"
-set "RC=2"
 if not exist "%WORK%\" mkdir "%WORK%" || exit /b 2
 if not exist "%LOGDIR%\" mkdir "%LOGDIR%" || exit /b 2
+rem 실행 잠금: run.lock을 쓰기로 연 채 :run 전체를 실행한다. 다른 실행이 열고 있으면 :run을 건너뛴다.
+rem 이 cmd가 끝나면(강제 종료 포함) 운영체제가 파일을 닫아 잠금이 풀린다
+set "RC=4"
+call :run 9>"%WORK%\run.lock" 2>nul
+if "%RC%"=="4" ( (echo ==== %DATE% %TIME% another backup run is active; skipped) >> "%LOG%" & set "RC=0" )
+exit /b %RC%
+
+:run
+set "RC=2"
 rem 실행마다 새 폴더: 다른 실행의 remote.txt·plan.txt를 읽지 않는다
 set "RUN=%WORK%\run_%RANDOM%%RANDOM%%RANDOM%"
-mkdir "%RUN%" || exit /b 2
+mkdir "%RUN%" || exit /b
 cd /d "%RUN%" || goto end
 (echo ==== %DATE% %TIME%) >> "%LOG%" || goto end
-git %GITNET% -C "%CLONE%" ls-remote "%URL%" refs/heads/main > "%RUN%\remote.txt" 2>nul
+git %GITNET% ls-remote "%URL%" refs/heads/main > "%RUN%\remote.txt" 2>nul
 if errorlevel 1 ( (echo ls-remote failed) >> "%LOG%" & goto end )
 "%PY%" -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --expect-module-root "%TOOL%\src" prepare --data-dir C:\MoneyLab\data --mirror C:\MoneyLab-mirror --clone "%CLONE%" --remote "%RUN%\remote.txt" --out "%RUN%\plan.txt" >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="4" ( set "RC=0" & goto end )
 rem 0과 3만 계획을 쓴다. 그 밖의 종료(파이썬 시작 실패 포함)는 push하지 않는다
 if not "%RC%"=="0" if not "%RC%"=="3" goto end
-set "ACT=" & set "SHA=" & set "TOK="
-for /f "usebackq tokens=1-3" %%a in ("%RUN%\plan.txt") do ( set "ACT=%%a" & set "SHA=%%b" & set "TOK=%%c" )
+set "ACT=" & set "SHA="
+for /f "usebackq tokens=1,2" %%a in ("%RUN%\plan.txt") do ( set "ACT=%%a" & set "SHA=%%b" )
 if "%ACT%"=="none" goto end
 if not "%ACT%"=="push" ( set "RC=2" & goto end )
 rem SHA는 소문자 16진수만, 정확히 40자
@@ -89,24 +104,26 @@ if not defined SHA set "BAD=1"
 echo(%SHA%| findstr /r /x /c:"[0123456789abcdef]*" >nul || set "BAD=1"
 if "%SHA:~39,1%"=="" set "BAD=1"
 if not "%SHA:~40,1%"=="" set "BAD=1"
-if defined BAD ( (echo bad plan) >> "%LOG%" & set "RC=2" & goto confirm )
+if defined BAD ( (echo bad plan) >> "%LOG%" & set "RC=2" & goto end )
+rem push만 clone에서 한다(보낼 객체가 거기 있다). clone 설정은 바로 앞의 prepare가 허용 목록으로 검사했다
 git %GITNET% -C "%CLONE%" push --no-follow-tags "%URL%" %SHA%:refs/heads/main >nul 2>&1
 (echo push exit %ERRORLEVEL%) >> "%LOG%"
-git %GITNET% -C "%CLONE%" ls-remote "%URL%" refs/heads/main > "%RUN%\remote2.txt" 2>nul
-:confirm
-rem push가 실패해도 항상 부른다: 확인할 것이 없으면 멈추고(2), 어느 경우든 이 실행의 잠금을 푼다
-"%PY%" -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --expect-module-root "%TOOL%\src" confirm --clone "%CLONE%" --remote "%RUN%\remote2.txt" --sha "%SHA%" --token "%TOK%" >> "%LOG%" 2>&1
+git %GITNET% ls-remote "%URL%" refs/heads/main > "%RUN%\remote2.txt" 2>nul
+if errorlevel 1 ( (echo ls-remote failed) >> "%LOG%" & set "RC=2" & goto end )
+"%PY%" -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --expect-module-root "%TOOL%\src" confirm --clone "%CLONE%" --remote "%RUN%\remote2.txt" --sha %SHA% >> "%LOG%" 2>&1
 if errorlevel 1 set "RC=2"
 :end
 cd /d "%WORK%"
 if exist "%RUN%\" rmdir /s /q "%RUN%"
-exit /b %RC%
+exit /b
 ```
 
 - git 네트워크 출력은 로그에 남기지 않는다(`>nul`, 종료 코드만). URL에는 토큰이 없다(SSH 별칭).
-- 네트워크 git도 물려받은 `GIT_*` 변수, 시스템·전역 설정(URL 바꿔 쓰기, ssh 명령, 태그 따라 보내기)을 쓰지 않는다. clone 자신의 설정은 바로 앞의 prepare가 허용 목록으로 검사했다. push는 계획한 SHA 하나만 보내고 태그를 따라 보내지 않는다.
-- push에는 force 옵션이 없다. `-P`는 현재 폴더를 import 경로에 넣지 않는다. `--expect-module-root`가 다른 위치의 모듈이면 멈춘다.
+- 두 `ls-remote`는 저장소 밖(이 실행의 새 폴더, `GIT_CEILING_DIRECTORIES`로 위쪽 탐색 금지)에서 돌아 clone 설정을 읽지 않는다. 물려받은 `GIT_*` 변수, 시스템·전역 설정(URL 바꿔 쓰기, ssh 명령, 태그 따라 보내기)도 쓰지 않는다.
+- push만 clone에서 돌고, 그 clone 설정은 같은 실행의 prepare가 방금 허용 목록으로 검사했다. push는 계획한 SHA 하나만 보내고 태그를 따라 보내지 않는다. force 옵션이 없다.
+- `-P`는 현재 폴더를 import 경로에 넣지 않는다. `--expect-module-root`가 다른 위치의 모듈이면 멈춘다.
 - 계획은 이 실행의 새 폴더에서, prepare가 0이나 3으로 끝났을 때만, 행동이 `push`이고 SHA가 소문자 16진 40자일 때만 쓴다.
+- push가 실패하거나 확인되지 않으면 P가 남고, 다음 실행이 원격을 보고 다시 계획하거나(R = V) 복구한다(R이 V와 P 사이).
 
 ## 4. 한계
 
@@ -115,9 +132,8 @@ exit /b %RC%
 - commit 시각은 PC가 적는다. `ls-remote`는 받은 시각을 알려 주지 않는다. "그날 있었다"는 주장은 GitHub 쪽 수신 시각을 따로 조회·보존할 수 있을 때만 한다.
 - 저장소 소유자의 저장소 삭제는 막지 못한다. 원본 데이터 복구, G1 증명은 하지 않는다. 도입 전 날짜의 당일 증거는 소급되지 않는다.
 - 경로 문자열 안에 값을 적어 넣는 원본 조작까지는 막지 못한다(정상 기록기 출력에는 성과 값이 없다).
-- 경로 검사와 열기 사이에 같은 PC에서 상위 폴더를 바꿔치기하는 동시 조작은 위협 범위 밖이다(최종 파일은 열린 핸들과 `lstat`이 같은 파일인지 확인한다). prepare의 clone 설정 검사와 `.cmd`의 push 사이에 같은 PC에서 설정을 바꾸는 조작도 같다.
-- 잠금 주인(cmd.exe)의 PID가 끝난 뒤 다른 프로세스에 다시 쓰이면, 그 프로세스가 살아 있는 동안 잠금이 넘어가지 않는다(종료 코드 4가 이어진다). 그때는 실행 중인 백업이 없는지 확인하고 `.git\lt_fwd_backup.lock`을 손으로 지운다.
-- 공개 의도만 있고 표식이 아직 없는 경우의 수는 로그에만 적고 commit 메시지에는 넣지 않는다(설계 §3.1과 다름).
+- 경로 검사와 열기 사이에 같은 PC에서 상위 폴더를 바꿔치기하는 동시 조작은 위협 범위 밖이다(최종 파일은 열린 핸들과 `lstat`이 같은 파일인지 확인한다). prepare의 clone 설정 검사와 같은 실행의 push 사이(수 초)에 같은 PC에서 clone 설정을 바꾸는 조작도 같다.
+- 실행 잠금 파일은 `.cmd`의 자식 프로세스(git, ssh)에도 이어져 열려 있을 수 있다. cmd가 죽고 ssh가 남으면 ssh가 끝날 때(`ConnectTimeout`) 풀린다.
 
 ## 5. 사용자만 할 일 (순서대로, 각 단계 별도 승인)
 
@@ -154,17 +170,18 @@ exit /b %RC%
 | M4 복사 중 중단 | `.git` 안 임시 파일에 다 쓴 뒤 hard link로 공개, 남은 임시 파일은 다음 실행이 지움 | `test_temporary_copy_is_cleaned_and_never_at_the_final_path`, `test_copy_before_add_is_resumed` |
 | M5 replacement ref | `refs/replace/`·grafts 거부, 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`·`--no-replace-objects` | `test_replacement_ref_stops`, `test_git_runs_only_local_subcommands_without_replace_objects` |
 
-리뷰 5 MINOR: 잠금(§2, 코드 리뷰 1 M11로 바뀜), `ls-remote` 출력 파싱, 후보 SHA를 commit 직후 고정하고 그 tree로 검사, R = V의 한계(§4), 대상 폴더와 clone 경로의 reparse point 거부, 동시 경로 조작은 범위 밖(§4), SSH `BatchMode`·`StrictHostKeyChecking`(§5-4), `-P`와 `--expect-module-root`(§3), commit 신원·메시지 검사(환경 변수 제거와 고정 신원), 시험 항목 추가.
+리뷰 5 MINOR: 잠금(§2, 코드 리뷰 2에서 운영체제 잠금으로 바뀜), `ls-remote` 출력 파싱, 후보 SHA를 commit 직후 고정하고 그 tree로 검사, R = V의 한계(§4), 대상 폴더와 clone 경로의 reparse point 거부, 동시 경로 조작은 범위 밖(§4), SSH `BatchMode`·`StrictHostKeyChecking`(§5-4), `-P`와 `--expect-module-root`(§3), commit 신원·메시지 검사(환경 변수 제거와 고정 신원), 시험 항목 추가.
 
-## 7. Codex 코드 리뷰 1(head e6f889f)의 MAJOR 처리
+## 7. Codex 코드 리뷰 1·2의 MAJOR 처리
 
 | 항목 | 구현 | 테스트 |
 |---|---|---|
 | M6 다른 날짜 폴더의 해시 파일을 junction 너머로 읽음 | 원본을 읽기 직전마다 `read_source`가 드라이브 루트부터 모든 경로 요소를 검사(선택과 검증 모두) | `test_hash_file_reached_through_a_linked_date_folder_is_left_out` |
 | M7 확인 안 된 commit에 선택 밖 파일 | V..C가 새로 더한 모든 증거 경로가 이번 선택에 있고 바이트가 같아야 함 | `test_unconfirmed_commit_with_an_unselected_file_stops` |
 | M8 git 설정·필터·지연 fetch | 시스템·전역 설정 끔, clone 설정 허용 목록, `info/attributes` 거부, `GIT_NO_LAZY_FETCH=1`, `protocol.allow=never`, `git config`는 읽기 한 형태만 | `test_clone_config_outside_the_allowlist_stops`, `test_attributes_outside_the_tree_stop`, `test_git_config_runs_only_as_a_read`, spy 테스트 |
-| M9 파이썬 실패 뒤 옛 계획 push | 실행마다 새 폴더, 종료 0·3일 때만 계획 사용, 행동과 SHA 형식 검사 | §3 `.cmd` |
-| M10 네트워크 git의 환경·설정 | `.cmd`가 `GIT_*`를 지우고 시스템·전역 설정을 끔, `protocol` 제한, `--no-follow-tags` | §3 `.cmd` |
-| M11 잠금이 거래 전체를 덮지 않음 | prepare→push→confirm 동안 토큰 잠금 유지, 주인 프로세스가 끝났을 때만 넘겨받음 | `test_lock_is_held_from_prepare_to_confirm`, `test_lock_of_a_live_owner_is_kept_a_dead_owner_is_taken_over`, `test_unreadable_lock_is_taken_over_only_when_old`, `test_nothing_to_push_releases_the_lock` |
+| M9 파이썬 실패 뒤 옛 계획 push | 실행마다 새 폴더, 종료 0·3일 때만 계획 사용, 행동과 SHA 형식 검사 | §3 `.cmd`, 오프라인 `.cmd` 시험 |
+| M10 네트워크 git의 환경·설정, 첫 `ls-remote`가 clone 설정 검사보다 먼저 | `.cmd`가 `GIT_*`를 지우고 시스템·전역 설정을 끔, `protocol` 제한, `--no-follow-tags`. 두 `ls-remote`는 저장소 밖에서(`GIT_CEILING_DIRECTORIES`), push만 prepare의 검사 뒤 clone에서 | 오프라인 `.cmd` 시험(clone에 URL 바꿔 쓰기를 넣어도 첫 조회는 영향 없고 prepare가 멈춤) |
+| M11 잠금 주인이 venv 실행기로 잡힘 | PID 주인 판단을 없앰. `.cmd`가 실행 내내 `run.lock`을 열어 두는 운영체제 잠금. 손 실행이 끼어도 원격 tip이 V와 P 사이면 받아들임 | `test_prepare_between_an_older_prepare_and_its_push_is_recovered_by_confirm`, `..._by_the_next_run`, 오프라인 `.cmd` 동시 실행 시험 |
+| M12 오래된 잠금을 두 실행이 함께 넘겨받음 | 넘겨받기 자체를 없앰. 도구 잠금은 열린 핸들의 바이트 범위 잠금(한 번의 시스템 호출, 프로세스가 끝나면 해제) | `test_lock_held_by_another_handle_skips_the_run`, `test_lock_of_an_ended_process_is_free`, `test_lock_is_released_after_every_command` |
 
-MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), N2 `git add` 경로를 stdin으로, N3 첫 접속 `BatchMode=no`, N4 종료 코드 설명(§2), N6 잠금 전에 clone·`.git` 링크 검사, N7 로그 폴더 생성과 실패 처리. N5(commit 메시지의 짝 없는 의도 수)는 하지 않고 한계로 적었다(§4).
+MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), N2 `git add` 경로를 stdin으로, N3 첫 접속 `BatchMode=no`, N4 종료 코드 설명(§2)과 `Stop` 설명, N5 표식 없는 의도 수를 commit 메시지에(`test_intent_without_a_marker_is_named_in_the_commit_message`), N6 잠금 전에 clone·`.git` 링크 검사, N7 로그 폴더 생성과 실패 처리.

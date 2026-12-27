@@ -100,22 +100,12 @@ class Env:
         text = self.plan.read_text().strip()
         return text.split(" ")[1] if text.startswith("push ") else None
 
-    def token(self) -> str:
-        return self.plan.read_text().split()[2]
-
     def push(self, sha: str) -> None:
         _git(self.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
 
-    def confirm(self, sha: str, token: str | None = None) -> int:
+    def confirm(self, sha: str) -> int:
         self.ls_remote()
-        return hb.main(["confirm", "--clone", str(self.clone), "--remote", str(self.remote_file), "--sha", sha,
-                        "--token", token or self.token()])
-
-    def crash(self) -> None:
-        """The .cmd died after prepare (its cmd.exe is gone): the lock names a process that has ended."""
-        lock = self.clone / ".git" / hb.LOCK_NAME
-        token = lock.read_text().split()[0]
-        lock.write_text(f"{token} {_dead_pid()} 0\n")
+        return hb.main(["confirm", "--clone", str(self.clone), "--remote", str(self.remote_file), "--sha", sha])
 
     def cycle(self) -> int:
         code = self.prepare()
@@ -132,12 +122,6 @@ class Env:
     def state(self, name: str) -> str | None:
         p = self.clone / ".git" / f"lt_fwd_backup_{name}"
         return p.read_text().strip() if p.exists() else None
-
-
-def _dead_pid() -> int:
-    proc = subprocess.Popen([sys.executable, "-c", ""])
-    proc.wait()
-    return proc.pid
 
 
 def _git(cwd: Path | None, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -327,7 +311,6 @@ def test_push_accepted_but_not_confirmed_is_recovered(env: Env) -> None:
     assert env.prepare() == 0
     sha = env.planned()
     env.push(sha)  # the confirm step never ran
-    env.crash()
     assert env.state("pending") == sha and env.state("verified") is None
     env.day(TRIAL, "2026-12-27")
     assert env.cycle() == 0
@@ -338,7 +321,7 @@ def test_failed_push_is_planned_again(env: Env) -> None:
     env.day(TRIAL, "2026-12-26")
     assert env.prepare() == 0
     first = env.planned()  # the push failed: remote still empty
-    assert env.confirm(first) == 2  # nothing confirmed, the lock released
+    assert env.confirm(first) == 2  # nothing confirmed
     assert env.prepare() == 0
     assert env.planned() == first
     env.push(first)
@@ -493,50 +476,73 @@ def test_linked_source_folder_stops(env: Env, tmp_path: Path) -> None:
     assert env.prepare() == 2
 
 
-def test_lock_of_a_live_owner_is_kept_a_dead_owner_is_taken_over(env: Env) -> None:
-    lock = env.clone / ".git" / hb.LOCK_NAME
-    lock.write_text(f"{'c' * 32} {os.getpid()} 0\n")  # an old lock whose owner still runs
+def test_lock_held_by_another_handle_skips_the_run(env: Env) -> None:
     env.day(TRIAL, "2026-12-26")
-    assert env.prepare() == 4
-    assert lock.read_text().startswith("c" * 32)
-    lock.write_text(f"{'c' * 32} {_dead_pid()} 0\n")
-    assert env.prepare() == 0
-    assert not lock.read_text().startswith("c" * 32)  # this run's own lock, held for the push
-
-
-def test_unreadable_lock_is_taken_over_only_when_old(env: Env) -> None:
-    lock = env.clone / ".git" / hb.LOCK_NAME
-    lock.write_text("half")
-    env.day(TRIAL, "2026-12-26")
-    assert env.prepare() == 4
-    old = lock.stat().st_mtime - 2 * hb.LOCK_STALE_S
-    os.utime(lock, (old, old))
+    with hb.ToolLock(env.clone):
+        assert env.prepare() == 4
+        assert env.plan.read_text() == "stop\n"
     assert env.prepare() == 0
 
 
-def test_lock_is_held_from_prepare_to_confirm(env: Env) -> None:
-    """Review M11: a second run between prepare and push cannot replace the pending commit."""
+def test_lock_of_an_ended_process_is_free(env: Env) -> None:
+    """Code review 2 M12: a run killed while holding the lock leaves nothing to take over."""
+    src = Path(hb.__file__).resolve().parents[2]
+    code = ("import os, sys; from pathlib import Path; from moneylab.evidence import lt_fwd_hash_backup as hb; "
+            "hb.ToolLock(Path(sys.argv[1])).__enter__(); os._exit(0)")
+    subprocess.run([sys.executable, "-c", code, str(env.clone)], check=True,
+                   env={**os.environ, "PYTHONPATH": str(src)})
+    env.day(TRIAL, "2026-12-26")
+    assert env.cycle() == 0
+
+
+def test_lock_is_released_after_every_command(env: Env) -> None:
     env.day(TRIAL, "2026-12-26")
     assert env.prepare() == 0
-    sha, token = env.planned(), env.token()
-    env.day(TRIAL, "2026-12-27")
-    other_plan = env.tmp / "plan2.txt"
-    assert hb.main(["prepare", "--data-dir", str(env.data), "--mirror", str(env.mirror), "--clone",
-                    str(env.clone), "--remote", str(env.remote_file), "--out", str(other_plan)]) == 4
-    assert env.state("pending") == sha
-    assert env.confirm(sha, token="d" * 32) == 2  # another token confirms nothing and keeps the lock
-    assert (env.clone / ".git" / hb.LOCK_NAME).exists()
+    with hb.ToolLock(env.clone):
+        pass
+    sha = env.planned()
     env.push(sha)
-    assert env.confirm(sha, token) == 0
-    assert not (env.clone / ".git" / hb.LOCK_NAME).exists()
-    assert env.state("verified") == sha
+    assert env.confirm(sha) == 0
+    with hb.ToolLock(env.clone):
+        pass
 
 
-def test_nothing_to_push_releases_the_lock(env: Env) -> None:
+def test_prepare_between_an_older_prepare_and_its_push_is_recovered_by_confirm(env: Env) -> None:
+    """Code review 2 M11: a second prepare (by hand) between a run's prepare and its push replaces the pending
+    commit; the older push and its confirm still count, and the newer commit is pushed next."""
     env.day(TRIAL, "2026-12-26")
-    env.cycle()
-    assert env.prepare() == 0 and env.plan.read_text() == "none\n"
-    assert not (env.clone / ".git" / hb.LOCK_NAME).exists()
+    assert env.prepare() == 0
+    first = env.planned()
+    env.day(TRIAL, "2026-12-27")
+    assert env.prepare() == 0
+    second = env.planned()
+    assert second != first and env.state("pending") == second
+    env.push(first)
+    assert env.confirm(first) == 0
+    assert env.state("verified") == first and env.state("pending") == second
+    assert env.cycle() == 0
+    assert env.state("verified") == second and env.state("pending") is None
+
+
+def test_prepare_between_an_older_prepare_and_its_push_is_recovered_by_the_next_run(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    first = env.planned()
+    env.day(TRIAL, "2026-12-27")
+    assert env.prepare() == 0
+    second = env.planned()
+    env.push(first)  # the older run pushed, then died before confirm
+    assert env.prepare() == 0
+    assert env.state("verified") == first and env.planned() == second
+    env.push(second)
+    assert env.confirm(second) == 0
+
+
+def test_intent_without_a_marker_is_named_in_the_commit_message(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26", marker=False)
+    assert env.cycle() == 0
+    message = _git(env.clone, "log", "-1", "--format=%B").stdout.decode().strip()
+    assert message == "lt-fwd-hash-backup: 1 file, 1 intent without a marker yet"
 
 
 # ------------------------------------------------------------------ Codex code review 1 (M6-M8, N1)
@@ -602,7 +608,7 @@ def test_impossible_times_are_refused(value: str) -> None:
 
 def test_expect_module_root(tmp_path: Path) -> None:
     assert hb.main(["--expect-module-root", str(tmp_path), "confirm", "--clone", str(tmp_path),
-                    "--remote", str(tmp_path / "r"), "--sha", "a" * 40, "--token", "c" * 32]) == 2
+                    "--remote", str(tmp_path / "r"), "--sha", "a" * 40]) == 2
 
 
 def test_init_root_refuses_a_used_clone(env: Env) -> None:

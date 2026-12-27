@@ -24,10 +24,11 @@ file must not hold back every other day's evidence), 2 stopped (nothing to push;
 although a recovery of the confirmed commit from the remote, which only records what the remote already holds,
 stays), 4 another run holds the lock.
 
-The lock (.git/lt_fwd_backup.lock) covers the whole transaction of one .cmd run: prepare takes it and, when it
-plans a push, keeps it and writes its token into the plan; confirm (which the .cmd always runs after the push
-attempt) checks the token and releases it. A lock is taken over only when the process that took it (the .cmd's
-cmd.exe, the parent of prepare) is gone.
+Locks (code review 2 M11/M12): each command holds an operating-system lock on .git/lt_fwd_backup.lock (a byte
+range lock on an open handle; the system drops it when the process ends, so there is no stale lock to take over).
+The whole prepare -> push -> confirm run of the .cmd is serialized by the .cmd itself, which keeps its own lock
+file open for writing for the whole run. A prepare that runs anyway between another run's prepare and push (by
+hand) cannot strand that push: continuity accepts a remote tip between the confirmed and the pending commit.
 """
 from __future__ import annotations
 
@@ -36,11 +37,9 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import stat
 import subprocess
 import sys
-import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -58,7 +57,6 @@ README = (b"# moneylab-lt-fwd-evidence\n\n"
           b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
 ROOT_FILES = {".gitattributes": b"* -text\n", "README.md": README}
 LOCK_NAME = "lt_fwd_backup.lock"
-LOCK_STALE_S = 3600  # only for a lock file that cannot be read (killed while writing it)
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # local subcommands only: no push, fetch, pull, clone, ls-remote, remote or submodule (a test enforces this)
 GIT_SUBCOMMANDS = frozenset({"add", "cat-file", "commit", "config", "diff", "diff-tree", "for-each-ref",
@@ -88,9 +86,9 @@ MANIFEST_RE = re.compile(rf"processed/({_FOLDER})/hashes/(\d{{4}}-\d{{2}}-\d{{2}
 # the only paths the evidence repository may hold besides ROOT_FILES
 LAYOUT_RE = re.compile(rf"({_FOLDER})/(?:hashes/(\d{{4}}-\d{{2}}-\d{{2}})/((?:published|daily_hashes)_{_STAMP}\.json)"
                        rf"|intents/(intent_{_STAMP}\.json))")
-COMMIT_MESSAGE_RE = re.compile(r"lt-fwd-hash-backup: (?:root|[1-9]\d* files?)\n")
+COMMIT_MESSAGE_RE = re.compile(
+    r"lt-fwd-hash-backup: (?:root|[1-9]\d* files?(?:, [1-9]\d* intents? without a marker yet)?)\n")
 PERSON_RE = re.compile(rf"{re.escape(IDENTITY[0])} <{re.escape(IDENTITY[1])}> \d+ [+-]\d{{4}}")
-TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 
 MARKER_KEYS = frozenset({"schema", "study", "manifest", "manifest_sha256", "runs", "published_utc"})
 HASH_KEYS = frozenset({"schema", "study", "mode", "date", "created_utc", "files"})
@@ -98,7 +96,8 @@ INTENT_KEYS = frozenset({"schema", "study", "kind", "manifest", "manifest_sha256
 
 
 class Stop(Exception):
-    """The run stops: nothing is pushed and the state files stay as they were."""
+    """The run stops: nothing is pushed and no new pending commit is written. A recovery of the confirmed commit
+    that continuity() made before the stop stays: it only records what the remote already holds."""
 
 
 # ---------------------------------------------------------------- content checks (design §3.2, pure functions)
@@ -316,7 +315,7 @@ class Selection:
     files: dict[str, bytes] = field(default_factory=dict)  # evidence path -> bytes
     sources: dict[str, Path] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)       # files left out (exit 3)
-    unpaired_intents: int = 0
+    unpaired: set[str] = field(default_factory=set)        # intents whose hash file no marker names yet
 
 
 def source_of(rel: str, data_dir: Path, mirror: Path) -> Path:
@@ -408,7 +407,7 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                     continue
                 sel.files[rel], sel.sources[rel] = data, Path(e.path)
                 if mrel not in named:
-                    sel.unpaired_intents += 1
+                    sel.unpaired.add(rel)
     return sel
 
 
@@ -579,87 +578,41 @@ class Busy(Exception):
     pass
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
+def _lock_fd(fd: int) -> None:
     if sys.platform == "win32":
-        import ctypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        handle = kernel32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return bool(ctypes.get_last_error() == 5)  # access denied: it exists
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # byte 0; raises OSError if another handle holds it
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class ToolLock:
+    """An operating-system lock held while one command runs. Taking it is one atomic system call, and the system
+    releases it when the handle closes or the process ends (code review 2 M12: nothing is ever taken over)."""
+
+    def __init__(self, clone: Path) -> None:
+        self.path = clone / ".git" / LOCK_NAME
+        self.fd: int | None = None
+
+    def __enter__(self) -> ToolLock:
+        if os.path.lexists(self.path):
+            st = os.lstat(self.path)
+            if _is_link(st) or not stat.S_ISREG(st.st_mode):
+                raise Stop(f".git/{LOCK_NAME} is not a plain file")
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
         try:
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return True
-            return code.value == 259  # STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _lock_path(clone: Path) -> Path:
-    return clone / ".git" / LOCK_NAME
-
-
-def read_lock(clone: Path) -> tuple[str, int] | None:
-    """(token, owner pid) of the lock, or None if there is none or it cannot be read."""
-    p = _lock_path(clone)
-    if not os.path.lexists(p):
-        return None
-    try:
-        token, pid, _ = read_regular(p).decode("ascii").split()
-        if TOKEN_RE.fullmatch(token) and pid.isdigit():
-            return token, int(pid)
-    except (OSError, Stop, UnicodeDecodeError, ValueError):
-        pass
-    return None
-
-
-def acquire_lock(clone: Path, notes: list[str]) -> str:
-    """Review M11: one lock for the whole .cmd transaction. Its owner is the parent process (the .cmd's cmd.exe);
-    the lock is taken over only when that process is gone (or the file is unreadable and older than 1 h)."""
-    p = _lock_path(clone)
-    token = secrets.token_hex(16)
-    for _ in range(2):
-        try:
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
-        except FileExistsError:
-            info = read_lock(clone)
-            if info is not None:
-                if _pid_alive(info[1]):
-                    raise Busy from None
-                reason = f"its owner process {info[1]} is gone"
-            else:
-                age = time.time() - os.lstat(p).st_mtime
-                if age < LOCK_STALE_S:
-                    raise Busy from None
-                reason = f"it cannot be read and is {int(age)} s old"
-            os.remove(p)
-            notes.append(f"took over a lock: {reason}")
-            continue
-        try:
-            os.write(fd, f"{token} {os.getppid()} {int(time.time())}\n".encode())
-        finally:
+            _lock_fd(fd)
+        except OSError:
             os.close(fd)
-        return token
-    raise Busy
+            raise Busy from None
+        self.fd = fd
+        return self
 
-
-def release_lock(clone: Path, token: str) -> None:
-    info = read_lock(clone)
-    if info is not None and info[0] == token:
-        os.remove(_lock_path(clone))
+    def __exit__(self, *exc: object) -> None:
+        if self.fd is not None:
+            os.close(self.fd)  # closing the handle releases the lock
+            self.fd = None
 
 
 # ---------------------------------------------------------------- the run
@@ -676,12 +629,14 @@ def continuity(git: Git, clone: Path, remote: str | None, notes: list[str]) -> s
             clear_state(clone, "pending")
             notes.append("the last planned push did not reach the remote; it is planned again")
         return verified
-    if pending is not None and remote == pending and git.is_commit(pending) and (
-            verified is None or _is_ancestor(git, verified, pending)):
-        write_state(clone, "verified", pending)
-        clear_state(clone, "pending")
+    if pending is not None and remote is not None and _on_pending_chain(git, verified, remote, pending):
+        # remote = P (a push accepted but not confirmed) or an earlier planned commit between V and P (a run
+        # prepared again before an older planned push arrived); every commit in V..P was verified for P
+        write_state(clone, "verified", remote)
+        if remote == pending:
+            clear_state(clone, "pending")
         notes.append("the last push had arrived; confirmed now")
-        return pending
+        return remote
     if remote is None:
         raise Stop("the remote branch is gone although a push was confirmed before")
     raise Stop("the remote branch is not the last confirmed or planned commit (rewritten or moved)")
@@ -689,6 +644,12 @@ def continuity(git: Git, clone: Path, remote: str | None, notes: list[str]) -> s
 
 def _is_ancestor(git: Git, a: str, b: str) -> bool:
     return git.run("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+def _on_pending_chain(git: Git, verified: str | None, remote: str, pending: str) -> bool:
+    """remote is a commit of the clone with V <= remote <= P on the first-parent chain this tool builds."""
+    return git.is_commit(pending) and git.is_commit(remote) and _is_ancestor(git, remote, pending) and (
+        verified is None or _is_ancestor(git, verified, remote))
 
 
 def worktree_state(git: Git) -> tuple[set[str], set[str]]:
@@ -850,9 +811,7 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
             log: list[str]) -> int:
     check_dot(clone)
-    token = acquire_lock(clone, log)
-    keep = False
-    try:
+    with ToolLock(clone):
         git = check_clone(clone)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
@@ -885,26 +844,24 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
             cached = _raw_diff_cached(git)
             if sorted(cached) != sorted(to_add):
                 raise Stop("the index does not hold exactly the new evidence files")
-            n = len(to_add)
-            git.run("commit", "-q", "--no-gpg-sign", "-m", f"lt-fwd-hash-backup: {n} file{'s' if n != 1 else ''}")
+            n, k = len(to_add), len(sel.unpaired & set(to_add))
+            message = f"lt-fwd-hash-backup: {n} file{'s' if n != 1 else ''}"
+            if k:  # design §3.1: an intent whose marker has not been written yet is named as such
+                message += f", {k} intent{'s' if k != 1 else ''} without a marker yet"
+            git.run("commit", "-q", "--no-gpg-sign", "-m", message)
         candidate = git.head()
         assert candidate is not None
         verify(git, verified, candidate, data_dir, mirror, sel.files)
         if remote == candidate:
-            write_plan(out, "none\n")
             plan = "none"
         else:
             write_state(clone, "pending", candidate)
-            write_plan(out, f"push {candidate} {token}\n")
-            keep = True  # held until confirm
             plan = f"push {candidate}"
-        log.append(f"selected {len(sel.files)} files, {len(to_add)} new, {sel.unpaired_intents} intents without a "
+        write_plan(out, plan + "\n")
+        log.append(f"selected {len(sel.files)} files, {len(to_add)} new, {len(sel.unpaired)} intents without a "
                    f"marker yet; plan: {plan}")
         log.extend(sel.problems)
         return 3 if sel.problems else 0
-    finally:
-        if not keep:
-            release_lock(clone, token)
 
 
 def _raw_diff_cached(git: Git) -> list[str]:
@@ -926,31 +883,27 @@ def write_plan(out: Path, text: str) -> None:
     os.replace(tmp, out)
 
 
-def confirm(clone: Path, remote_file: Path, sha: str, token: str, log: list[str]) -> int:
-    """Always releases this run's lock (the .cmd runs it after every push attempt, failed or not)."""
+def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
+    if not SHA1_RE.fullmatch(sha):
+        raise Stop("--sha is not a commit id")
     check_dot(clone)
-    info = read_lock(clone)
-    if not TOKEN_RE.fullmatch(token) or info is None or info[0] != token:
-        raise Stop("this run does not hold the lock; nothing confirmed")
-    try:
-        if not SHA1_RE.fullmatch(sha):
-            raise Stop("--sha is not a commit id")
-        check_clone(clone)
+    with ToolLock(clone):
+        git = check_clone(clone)
         remote = parse_remote(remote_file)
-        if remote != sha or read_state(clone, "pending") != sha:
+        pending = read_state(clone, "pending")
+        if remote != sha or pending is None or not _on_pending_chain(
+                git, read_state(clone, "verified"), sha, pending):
             raise Stop("the remote branch is not the pushed commit; nothing confirmed (the next run checks again)")
         write_state(clone, "verified", sha)
-        clear_state(clone, "pending")
+        if pending == sha:
+            clear_state(clone, "pending")
         log.append(f"confirmed {sha}")
         return 0
-    finally:
-        release_lock(clone, token)
 
 
 def init_root(clone: Path, log: list[str]) -> int:
     check_dot(clone)
-    token = acquire_lock(clone, log)
-    try:
+    with ToolLock(clone):
         git = check_clone(clone)
         if git.head() is not None:
             raise Stop("the clone already has commits")
@@ -963,8 +916,6 @@ def init_root(clone: Path, log: list[str]) -> int:
         git.run("commit", "-q", "--no-gpg-sign", "-m", ROOT_MESSAGE.strip())
         log.append(f"root commit {git.head()}")
         return 0
-    finally:
-        release_lock(clone, token)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -981,7 +932,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conf.add_argument("--clone", type=Path, required=True)
     p_conf.add_argument("--remote", type=Path, required=True)
     p_conf.add_argument("--sha", required=True)
-    p_conf.add_argument("--token", required=True)
     args = ap.parse_args(argv)
     log: list[str] = [f"module {Path(__file__).resolve()}"]
     code = 2
@@ -996,7 +946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
             code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log)
         else:
-            code = confirm(args.clone, args.remote, args.sha, args.token, log)
+            code = confirm(args.clone, args.remote, args.sha, log)
     except Busy:
         log.append("another backup run holds the lock; skipped")
         code = 4
