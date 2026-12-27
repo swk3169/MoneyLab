@@ -538,6 +538,57 @@ def test_prepare_between_an_older_prepare_and_its_push_is_recovered_by_the_next_
     assert env.confirm(second) == 0
 
 
+def _stop_after_continuity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prepare (run by hand) that stops right after the continuity step, before any new pending commit."""
+    def stop(*args: object, **kwargs: object) -> None:
+        raise hb.Stop("simulated stop after continuity")
+    monkeypatch.setattr(hb, "select", stop)
+
+
+def test_prepare_stopping_after_continuity_keeps_the_pending_commit_for_confirm(
+        env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review 3 M13, Codex's sequence: run A plans P1; a hand-run prepare B sees R = V and stops; A pushes
+    P1; A's confirm must still confirm it (P1 was not deleted by B)."""
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    first = env.planned()
+    with monkeypatch.context() as m:
+        _stop_after_continuity(m)
+        assert env.prepare() == 2  # B
+    assert env.state("pending") == first
+    env.push(first)  # A's push
+    assert env.confirm(first) == 0
+    assert env.state("verified") == first and env.state("pending") is None
+    env.day(TRIAL, "2026-12-27")
+    assert env.cycle() == 0
+
+
+def test_prepare_stopping_after_continuity_keeps_the_pending_commit_for_the_next_run(
+        env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    first = env.planned()
+    with monkeypatch.context() as m:
+        _stop_after_continuity(m)
+        assert env.prepare() == 2
+    env.push(first)  # A pushed, then died before confirm
+    env.day(TRIAL, "2026-12-27")
+    assert env.cycle() == 0
+    assert env.state("pending") is None
+    assert env.state("verified") == _git(None, "--git-dir", str(env.bare), "rev-parse", "main").stdout.decode().strip()
+
+
+def test_lock_failure_other_than_contention_stops(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Code review 3 N8: only a lock held by another handle is exit 4; any other failure stops (2)."""
+    import errno
+
+    def broken(fd: int) -> None:
+        raise OSError(errno.EIO, "simulated I/O error")
+    monkeypatch.setattr(hb, "_lock_fd", broken)
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 2
+
+
 def test_intent_without_a_marker_is_named_in_the_commit_message(env: Env) -> None:
     env.day(TRIAL, "2026-12-26", marker=False)
     assert env.cycle() == 0

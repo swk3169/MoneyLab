@@ -26,7 +26,7 @@ python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone <clone> --remote 
 - 종료 코드: 0 완료, 3 완료했으나 일부 파일을 뺐음(로그에 이유; 설계 §4.2는 2였으나 파일 하나 때문에 다른 날의 증거까지 막지 않도록 3), 2 멈춤(push 없음, 새 pending을 쓰지 않음. 단 원격이 이미 가진 commit으로 V를 복구한 것은 남는다), 4 다른 명령이 도구 잠금을 가짐.
 - 상태 파일(clone의 `.git\` 아래, 추적 안 함): `lt_fwd_backup_verified`(원격에서 확인한 마지막 commit V), `lt_fwd_backup_pending`(push하려는 commit P).
 - 잠금은 두 겹이고, 둘 다 운영체제가 쥐는 잠금이라 프로세스가 끝나면(강제 종료 포함) 저절로 풀린다. 넘겨받기나 오래된 잠금 정리가 없다.
-  - 도구 잠금: 명령(init-root, prepare, confirm) 하나가 도는 동안 `.git\lt_fwd_backup.lock`의 열린 핸들에 바이트 범위 잠금을 건다.
+  - 도구 잠금: 명령(init-root, prepare, confirm) 하나가 도는 동안 `.git\lt_fwd_backup.lock`의 열린 핸들에 바이트 범위 잠금을 건다. 다른 핸들이 쥐고 있을 때만 종료 코드 4이고, 그 밖의 잠금 실패는 멈춤(2)이다.
   - 실행 잠금: `.cmd`가 실행 내내(ls-remote → prepare → push → ls-remote → confirm) `%WORK%\run.lock`을 쓰기로 열어 둔다. 다른 `.cmd` 실행은 이 파일을 열지 못해 아무것도 하지 않고 끝난다.
 - 손으로 prepare를 돌려 다른 실행의 prepare와 push 사이에 P가 바뀌어도 그 push는 버려지지 않는다: 원격 tip이 V와 P 사이(같은 사슬)의 commit이면 V ← 원격 tip으로 받아들인다(§2.1-3).
 - 복사는 hard link를 쓰므로 clone은 NTFS 같은 로컬 파일 시스템에 둔다.
@@ -35,13 +35,13 @@ python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone <clone> --remote 
 
 1. 도구 잠금(위).
 2. clone 검사: `.git`이 일반 폴더, branch `main`, replacement ref·grafts·shallow·alternates·`info/attributes`·활성 hook 없음, clone 설정은 허용 목록(`core.repositoryformatversion`·`bare`·`filemode`·`logallrefupdates`·`symlinks`·`ignorecase`·`precomposeunicode`, `core.autocrlf=false`, `remote.origin.url`·`fetch`, `branch.main.*`)만. 모든 git 호출은 `GIT_*` 환경 변수를 지우고 시스템·전역 설정을 끄고(`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL`을 빈 장치로), `GIT_NO_LAZY_FETCH=1`, `-c protocol.allow=never`, `GIT_NO_REPLACE_OBJECTS=1`과 `--no-replace-objects`, 고정 신원(`MoneyLab evidence <evidence@localhost.invalid>`)으로 한다.
-3. 원격 연속성: 원격 tip R이 확인 commit V와 같으면 진행(P가 있으면 지우고 다시 계획). R이 V와 P 사이(V ≤ R ≤ P, P의 조상)의 commit이면 V ← R로 복구하고 R = P면 P를 지운다. 원격이 사라졌거나 뒤로 갔거나 모르는 commit이면 멈춘다.
+3. 원격 연속성: 원격 tip R이 확인 commit V와 같으면 진행한다. 이때 P는 지우지 않는다(코드 리뷰 3 M13): P는 9단계에서 검증을 마친 새 후보(P의 자손)로만 바뀌고, 보낼 것이 없을 때(R = C = V)만 지운다. 그래서 중간에 멈춘 prepare가 다른 실행의 계획된 push를 버리지 않는다. R이 V와 P 사이(V ≤ R ≤ P, P의 조상)의 commit이면 V ← R로 복구하고 R = P면 P를 지운다. 원격이 사라졌거나 뒤로 갔거나 모르는 commit이면 멈춘다.
 4. clone 정리 상태: 증거 경로의 미추적 파일이나 추가만 staged된 파일만 허용(앞 실행이 복사 뒤나 `git add` 뒤 멈춘 경우). 그 밖의 변경은 멈춤.
 5. 선택과 내용 검사(필드별 JSON 타입과 고정값, 실제 달력 날짜·시각, 중복 키·NaN 거부). 문제 있는 파일만 빼고 알린다(종료 코드 3).
 6. HEAD tree에 없는 파일만 복사: `.git\lt_fwd_backup_tmp\`에 다 쓴 뒤 hard link로 제자리에 나타나게 한다(반쯤 쓴 파일이 증거 경로에 생기지 않는다). 이미 있으면 바이트가 같아야 한다.
 7. 새 파일이 있을 때만 `git add`(경로는 stdin으로)와 `commit`. 새 파일이 없으면 commit하지 않는다. 메시지는 `lt-fwd-hash-backup: <n> files`, 이번 commit에 표식이 아직 없는 공개 의도가 있으면 `, <k> intents without a marker yet`이 붙는다.
 8. 보낼 commit C를 한 번 고정하고 검증: V가 C의 조상, V..C의 모든 commit이 부모 하나(첫 실행만 루트 하나), 고정 신원, 고정 메시지, 추가(A)만, mode `100644`만, 증거 경로만, V..C가 새로 더하는 모든 증거 파일이 이번 실행의 선택에 있고 바이트가 같음. C의 tree 전체가 일반 파일이고 내용 검사를 통과하며 원본과 바이트가 같다. 원본은 읽기 직전마다 드라이브 루트부터 모든 상위 폴더를 다시 검사한다(링크·junction 거부).
-9. R = C면 `none`, 아니면 P ← C를 쓰고 `push C`.
+9. R = C면 `none`(남은 P를 지운다), 아니면 P ← C를 쓰고 `push C`.
 
 confirm은 push 뒤 원격 tip이 `--sha`와 같고 그 commit이 V와 P 사이에 있을 때만 V ← sha로 쓴다(sha = P면 P를 지운다). 아니면 멈추고(2) 다음 실행이 다시 본다.
 
@@ -133,6 +133,7 @@ exit /b
 - 저장소 소유자의 저장소 삭제는 막지 못한다. 원본 데이터 복구, G1 증명은 하지 않는다. 도입 전 날짜의 당일 증거는 소급되지 않는다.
 - 경로 문자열 안에 값을 적어 넣는 원본 조작까지는 막지 못한다(정상 기록기 출력에는 성과 값이 없다).
 - 경로 검사와 열기 사이에 같은 PC에서 상위 폴더를 바꿔치기하는 동시 조작은 위협 범위 밖이다(최종 파일은 열린 핸들과 `lstat`이 같은 파일인지 확인한다). prepare의 clone 설정 검사와 같은 실행의 push 사이(수 초)에 같은 PC에서 clone 설정을 바꾸는 조작도 같다.
+- `.cmd`는 `run.lock`을 열지 못한 이유(다른 실행이 쥠, 권한·디스크 문제)를 구분하지 못하고 둘 다 "another backup run is active; skipped"로 적는다. 이 줄이 실행마다 이어지면 다른 실행이 없는지 확인하고 `%WORK%\run.lock`의 권한을 본다.
 - 실행 잠금 파일은 `.cmd`의 자식 프로세스(git, ssh)에도 이어져 열려 있을 수 있다. cmd가 죽고 ssh가 남으면 ssh가 끝날 때(`ConnectTimeout`) 풀린다.
 
 ## 5. 사용자만 할 일 (순서대로, 각 단계 별도 승인)
@@ -172,7 +173,7 @@ exit /b
 
 리뷰 5 MINOR: 잠금(§2, 코드 리뷰 2에서 운영체제 잠금으로 바뀜), `ls-remote` 출력 파싱, 후보 SHA를 commit 직후 고정하고 그 tree로 검사, R = V의 한계(§4), 대상 폴더와 clone 경로의 reparse point 거부, 동시 경로 조작은 범위 밖(§4), SSH `BatchMode`·`StrictHostKeyChecking`(§5-4), `-P`와 `--expect-module-root`(§3), commit 신원·메시지 검사(환경 변수 제거와 고정 신원), 시험 항목 추가.
 
-## 7. Codex 코드 리뷰 1·2의 MAJOR 처리
+## 7. Codex 코드 리뷰 1–3의 MAJOR 처리
 
 | 항목 | 구현 | 테스트 |
 |---|---|---|
@@ -183,5 +184,8 @@ exit /b
 | M10 네트워크 git의 환경·설정, 첫 `ls-remote`가 clone 설정 검사보다 먼저 | `.cmd`가 `GIT_*`를 지우고 시스템·전역 설정을 끔, `protocol` 제한, `--no-follow-tags`. 두 `ls-remote`는 저장소 밖에서(`GIT_CEILING_DIRECTORIES`), push만 prepare의 검사 뒤 clone에서 | 오프라인 `.cmd` 시험(clone에 URL 바꿔 쓰기를 넣어도 첫 조회는 영향 없고 prepare가 멈춤) |
 | M11 잠금 주인이 venv 실행기로 잡힘 | PID 주인 판단을 없앰. `.cmd`가 실행 내내 `run.lock`을 열어 두는 운영체제 잠금. 손 실행이 끼어도 원격 tip이 V와 P 사이면 받아들임 | `test_prepare_between_an_older_prepare_and_its_push_is_recovered_by_confirm`, `..._by_the_next_run`, 오프라인 `.cmd` 동시 실행 시험 |
 | M12 오래된 잠금을 두 실행이 함께 넘겨받음 | 넘겨받기 자체를 없앰. 도구 잠금은 열린 핸들의 바이트 범위 잠금(한 번의 시스템 호출, 프로세스가 끝나면 해제) | `test_lock_held_by_another_handle_skips_the_run`, `test_lock_of_an_ended_process_is_free`, `test_lock_is_released_after_every_command` |
+| M13 (리뷰 3) R = V일 때 P를 지워, 중간에 멈춘 prepare가 다른 실행의 push를 버림 | R = V면 P를 그대로 둔다. P는 검증을 마친 새 후보로만 바뀌고, 보낼 것이 없을 때만 지운다(M11의 남은 부분도 이것으로 닫힘) | `test_prepare_stopping_after_continuity_keeps_the_pending_commit_for_confirm`, `..._for_the_next_run` |
+
+리뷰 3 MINOR: N8 도구 잠금은 "다른 핸들이 쥠"만 4, 그 밖의 실패는 2(`test_lock_failure_other_than_contention_stops`). `.cmd`의 `run.lock`은 구분하지 못해 한계로 적었다(§4). N9 `continuity` 설명을 새 규칙으로.
 
 MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), N2 `git add` 경로를 stdin으로, N3 첫 접속 `BatchMode=no`, N4 종료 코드 설명(§2)과 `Stop` 설명, N5 표식 없는 의도 수를 commit 메시지에(`test_intent_without_a_marker_is_named_in_the_commit_message`), N6 잠금 전에 clone·`.git` 링크 검사, N7 로그 폴더 생성과 실패 처리.

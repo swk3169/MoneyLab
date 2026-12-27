@@ -33,6 +33,7 @@ hand) cannot strand that push: continuity accepts a remote tip between the confi
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -587,6 +588,9 @@ def _lock_fd(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+_LOCK_HELD_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK})
+
+
 class ToolLock:
     """An operating-system lock held while one command runs. Taking it is one atomic system call, and the system
     releases it when the handle closes or the process ends (code review 2 M12: nothing is ever taken over)."""
@@ -603,9 +607,11 @@ class ToolLock:
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
         try:
             _lock_fd(fd)
-        except OSError:
+        except OSError as exc:
             os.close(fd)
-            raise Busy from None
+            if exc.errno in _LOCK_HELD_ERRNOS:  # code review 3 N8: only "held by another" is Busy (exit 4)
+                raise Busy from None
+            raise Stop(f".git/{LOCK_NAME} cannot be locked ({exc})") from exc
         self.fd = fd
         return self
 
@@ -618,16 +624,21 @@ class ToolLock:
 # ---------------------------------------------------------------- the run
 
 def continuity(git: Git, clone: Path, remote: str | None, notes: list[str]) -> str | None:
-    """Design §4.2-3: the remote tip R must be the last confirmed commit V, or the pending commit P of a push that
-    was accepted but not confirmed. Returns V after any recovery. R = V cannot tell a push that never arrived
-    from one that arrived and was then undone on the server (only a writer could do that, §4.2 limit)."""
+    """Design §4.2-3: the remote tip R must be the last confirmed commit V, or a commit on the tool's chain with
+    V <= R <= P, the pending commit (R = P: a push accepted but not confirmed; R < P: a run prepared again before
+    an older planned push arrived). Then V <- R, and P is cleared only when R = P. Returns V.
+
+    Code review 3 M13: when R = V, P is kept as it is. Only prepare replaces it, and only with a newly verified
+    candidate (which descends from P, since the clone's history only grows). So a prepare that stops after this
+    point leaves P in place, and the planned push of another run can still be confirmed or recovered.
+    R = V cannot tell a push that never arrived from one that arrived and was then undone on the server (only a
+    writer could do that, §4.2 limit)."""
     verified, pending = read_state(clone, "verified"), read_state(clone, "pending")
     if remote == verified:
         if remote is not None and not git.is_commit(remote):
             raise Stop("the confirmed commit is not in the clone")
-        if pending is not None:
-            clear_state(clone, "pending")
-            notes.append("the last planned push did not reach the remote; it is planned again")
+        if pending is not None and pending != verified:
+            notes.append("the last planned push has not reached the remote; it is planned again")
         return verified
     if pending is not None and remote is not None and _on_pending_chain(git, verified, remote, pending):
         # remote = P (a push accepted but not confirmed) or an earlier planned commit between V and P (a run
@@ -854,8 +865,11 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
         verify(git, verified, candidate, data_dir, mirror, sel.files)
         if remote == candidate:
             plan = "none"
+            if read_state(clone, "pending") is not None:
+                # candidate = R = V and the history only grows, so any P is V or behind it: nothing is waiting
+                clear_state(clone, "pending")
         else:
-            write_state(clone, "pending", candidate)
+            write_state(clone, "pending", candidate)  # replaces P only now, with a verified descendant of P
             plan = f"push {candidate}"
         write_plan(out, plan + "\n")
         log.append(f"selected {len(sel.files)} files, {len(to_add)} new, {len(sel.unpaired)} intents without a "
