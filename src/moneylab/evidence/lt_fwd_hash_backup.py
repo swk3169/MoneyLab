@@ -20,15 +20,19 @@ value into these three kinds; every key, JSON type and fixed value is checked, ย
 hashes are strings inside the hash file. It never writes to the study folder or the mirror.
 
 Exit codes: 0 done, 3 done but some files were left out (each reported; the design's ยง4.2 said 2, but one bad
-file must not hold back every other day's evidence), 2 stopped (nothing to push; no new pending commit is written,
-although a recovery of the confirmed commit from the remote, which only records what the remote already holds,
-stays), 4 another run holds the lock.
+file must not hold back every other day's evidence), 2 stopped (the plan file says `stop`, so nothing is pushed;
+a recovery of the confirmed commit from the remote, which only records what the remote already holds, stays, and
+in one case a new pending commit stays: code review 4 N10, when writing the plan fails after the verified
+candidate was recorded as P; that P was fully verified, and the next run plans it again or recovers it),
+4 another run holds the lock.
 
 Locks (code review 2 M11/M12): each command holds an operating-system lock on .git/lt_fwd_backup.lock (a byte
 range lock on an open handle; the system drops it when the process ends, so there is no stale lock to take over).
 The whole prepare -> push -> confirm run of the .cmd is serialized by the .cmd itself, which keeps its own lock
 file open for writing for the whole run. A prepare that runs anyway between another run's prepare and push (by
 hand) cannot strand that push: continuity accepts a remote tip between the confirmed and the pending commit.
+Git's own lock files (index.lock, the branch ref lock) are not released by the system when git is killed; a stale
+one is removed under the tool lock (clear_stale_git_locks, code review 4 M14).
 """
 from __future__ import annotations
 
@@ -41,6 +45,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -58,6 +63,12 @@ README = (b"# moneylab-lt-fwd-evidence\n\n"
           b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
 ROOT_FILES = {".gitattributes": b"* -text\n", "README.md": README}
 LOCK_NAME = "lt_fwd_backup.lock"
+# code review 4 M14: the lock files the git writes of this tool (add, commit on branch main) can leave behind when
+# git is killed mid-write. Git never removes them itself, so one crash would stop every later run. Only these
+# names, only plain files, only while the tool lock is held, and only when older than any run takes (a run's git
+# writes take seconds; the scheduled runs are hours apart) are removed. A younger one stops the run.
+GIT_LOCKS = ("index.lock", "HEAD.lock", "refs/heads/main.lock", "packed-refs.lock")
+GIT_LOCK_STALE_S = 30 * 60
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 # local subcommands only: no push, fetch, pull, clone, ls-remote, remote or submodule (a test enforces this)
 GIT_SUBCOMMANDS = frozenset({"add", "cat-file", "commit", "config", "diff", "diff-tree", "for-each-ref",
@@ -436,7 +447,9 @@ class Git:
             raise Stop(f"git {args[0]} is not a local subcommand this tool may run")
         cmd = ["git", "--literal-pathspecs", "--no-replace-objects", "-C", str(self.clone),
                "-c", f"core.hooksPath={self.clone / '.git' / 'lt_fwd_no_hooks'}", "-c", "core.autocrlf=false",
-               "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "protocol.allow=never", *args]
+               "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false", "-c", "protocol.allow=never",
+               # no automatic gc or maintenance after a commit: no repack, pack-refs or gc.pid lock to leave behind
+               "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args]
         res = subprocess.run(cmd, capture_output=True, env=git_env(), check=False, input=stdin or b"")
         if check and res.returncode != 0:
             raise Stop(f"git {args[0]} failed (exit {res.returncode})")
@@ -725,6 +738,35 @@ def clean_tmp(clone: Path) -> None:
                 os.remove(e.path)  # this tool's own unfinished temporary copies
 
 
+def clear_stale_git_locks(clone: Path, log: list[str], now: float | None = None) -> None:
+    """Code review 4 M14: remove a git lock file left by a git process that was killed mid-write. Called only while
+    the tool lock is held, so no git of this tool is running; a git started by hand would hold its lock for
+    seconds, not GIT_LOCK_STALE_S (and on Windows a lock file another process still has open cannot be removed:
+    the removal fails and the run stops)."""
+    dot = clone / ".git"
+    now = time.time() if now is None else now
+    for name in GIT_LOCKS:
+        p = dot / name
+        cur = dot
+        for part in name.split("/")[:-1]:  # refs, refs/heads: plain folders, no link out of .git
+            cur = cur / part
+            if os.path.lexists(cur):
+                st = os.lstat(cur)
+                if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise Stop(f".git/{cur.relative_to(dot).as_posix()} is not a plain folder")
+        if not os.path.lexists(p):
+            continue
+        st = os.lstat(p)
+        if _is_link(st) or not stat.S_ISREG(st.st_mode):
+            raise Stop(f".git/{name} is not a plain file; refused")
+        age = now - st.st_mtime
+        if age < GIT_LOCK_STALE_S:
+            raise Stop(f".git/{name} is {max(age, 0):.0f} s old: another git may be running in the clone (the next "
+                       f"run removes it once it is {GIT_LOCK_STALE_S} s old)")
+        os.remove(p)
+        log.append(f"removed .git/{name} left by an ended git ({age:.0f} s old)")
+
+
 def _commit_headers(git: Git, sha: str) -> tuple[list[str], str]:
     raw = git.out("cat-file", "commit", sha).decode("utf-8")
     head, sep, message = raw.partition("\n\n")
@@ -824,6 +866,7 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
     check_dot(clone)
     with ToolLock(clone):
         git = check_clone(clone)
+        clear_stale_git_locks(clone, log)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
         remote = parse_remote(remote_file)
@@ -904,9 +947,14 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
     with ToolLock(clone):
         git = check_clone(clone)
         remote = parse_remote(remote_file)
-        pending = read_state(clone, "pending")
-        if remote != sha or pending is None or not _on_pending_chain(
-                git, read_state(clone, "verified"), sha, pending):
+        pending, verified = read_state(clone, "pending"), read_state(clone, "verified")
+        if remote == sha and verified == sha and git.is_commit(sha):
+            # code review 4 N11: another run (a prepare by hand) already recorded this push as arrived
+            if pending == sha:
+                clear_state(clone, "pending")
+            log.append(f"already confirmed {sha}")
+            return 0
+        if remote != sha or pending is None or not _on_pending_chain(git, verified, sha, pending):
             raise Stop("the remote branch is not the pushed commit; nothing confirmed (the next run checks again)")
         write_state(clone, "verified", sha)
         if pending == sha:
@@ -919,6 +967,7 @@ def init_root(clone: Path, log: list[str]) -> int:
     check_dot(clone)
     with ToolLock(clone):
         git = check_clone(clone)
+        clear_stale_git_locks(clone, log)
         if git.head() is not None:
             raise Stop("the clone already has commits")
         names = {e.name for e in _entries(clone)} - {".git"}

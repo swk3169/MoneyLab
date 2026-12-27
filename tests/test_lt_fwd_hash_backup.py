@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -289,6 +290,100 @@ def test_temporary_copy_is_cleaned_and_never_at_the_final_path(env: Env) -> None
     _put(tmpdir / "123_partial", b"{\"half")  # a run killed while writing
     assert env.cycle() == 0
     assert list(tmpdir.iterdir()) == []
+
+
+def _leave_git_lock(env: Env, name: str, age_s: float) -> Path:
+    """What git leaves when it is killed mid-write: its lock file, which git itself never removes."""
+    p = _put(env.clone / ".git" / name, b"")
+    t = time.time() - age_s
+    os.utime(p, (t, t))
+    return p
+
+
+def _stage_selection(env: Env) -> list[str]:
+    sel = hb.select(env.data, env.mirror)
+    for rel, data in sel.files.items():
+        hb.place(env.clone, rel, data)
+    _git(env.clone, "add", "--", *sel.files)
+    return sorted(sel.files)
+
+
+def test_index_lock_left_by_a_killed_git_add_is_removed(env: Env) -> None:
+    """Code review 4 M14: git killed during `git add` leaves .git/index.lock; without removal every later
+    `git add` fails and no run could ever back up again."""
+    env.day(TRIAL, "2026-12-26")
+    sel = hb.select(env.data, env.mirror)
+    for rel, data in sel.files.items():  # the copy finished, then git add was killed
+        hb.place(env.clone, rel, data)
+    lock = _leave_git_lock(env, "index.lock", hb.GIT_LOCK_STALE_S + 60)
+    assert _git(env.clone, "add", "--", *sel.files, check=False).returncode != 0  # git itself is blocked
+    assert env.cycle() == 0
+    assert not lock.exists()
+    assert len([f for f in env.remote_files() if f.startswith(TRIAL)]) == 3
+    env.day(TRIAL, "2026-12-27")
+    assert env.cycle() == 0
+
+
+def test_ref_and_index_locks_left_by_a_killed_git_commit_are_removed(env: Env) -> None:
+    """Git killed during `git commit`, after taking the branch ref lock: refs/heads/main.lock and index.lock stay,
+    HEAD and the index are as before the commit (the staged adds), and the next run commits them."""
+    env.day(TRIAL, "2026-12-26")
+    staged = _stage_selection(env)
+    locks = [_leave_git_lock(env, n, hb.GIT_LOCK_STALE_S + 60) for n in ("refs/heads/main.lock", "index.lock")]
+    assert _git(env.clone, "commit", "-q", "-m", "x", check=False).returncode != 0  # git itself is blocked
+    assert env.cycle() == 0
+    assert not any(p.exists() for p in locks)
+    assert set(staged) <= env.remote_files()
+
+
+@pytest.mark.parametrize("name", hb.GIT_LOCKS)
+def test_every_known_git_lock_is_removed_once_stale(env: Env, name: str) -> None:
+    env.day(TRIAL, "2026-12-26")
+    lock = _leave_git_lock(env, name, hb.GIT_LOCK_STALE_S + 1)
+    assert env.cycle() == 0
+    assert not lock.exists()
+
+
+def test_recent_git_lock_stops_and_is_kept(env: Env) -> None:
+    """A lock younger than any run takes may belong to a git still running (by hand): never removed."""
+    env.day(TRIAL, "2026-12-26")
+    staged = _stage_selection(env)
+    lock = _leave_git_lock(env, "index.lock", 5)
+    assert env.prepare() == 2
+    assert env.plan.read_text() == "stop\n" and lock.exists()
+    t = time.time() - hb.GIT_LOCK_STALE_S - 1  # the next run, later
+    os.utime(lock, (t, t))
+    assert env.cycle() == 0
+    assert set(staged) <= env.remote_files()
+
+
+def test_git_lock_is_not_removed_without_the_tool_lock(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26")
+    lock = _leave_git_lock(env, "index.lock", hb.GIT_LOCK_STALE_S + 60)
+    with hb.ToolLock(env.clone):
+        assert env.prepare() == 4
+    assert lock.exists()
+
+
+def test_git_lock_that_is_not_a_plain_file_stops(env: Env) -> None:
+    env.day(TRIAL, "2026-12-26")
+    (env.clone / ".git" / "index.lock").mkdir()
+    assert env.prepare() == 2
+    assert (env.clone / ".git" / "index.lock").is_dir()
+
+
+def test_git_runs_without_automatic_gc(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    real = subprocess.run
+
+    def spy(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        seen.append(list(cmd))
+        return real(cmd, **kw)
+    monkeypatch.setattr(hb.subprocess, "run", spy)
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    commits = [c for c in seen if "commit" in c]
+    assert commits and all("gc.auto=0" in c and "maintenance.auto=false" in c for c in commits)
 
 
 def test_differing_file_in_the_clone_stops(env: Env) -> None:
@@ -576,6 +671,19 @@ def test_prepare_stopping_after_continuity_keeps_the_pending_commit_for_the_next
     assert env.cycle() == 0
     assert env.state("pending") is None
     assert env.state("verified") == _git(None, "--git-dir", str(env.bare), "rev-parse", "main").stdout.decode().strip()
+
+
+def test_confirm_after_another_run_recorded_the_push_succeeds(env: Env) -> None:
+    """Code review 4 N11: run A pushes P; a prepare by hand sees R = P, records V <- P and clears P; A's confirm
+    then finds R = V = sha and reports success, not a failure."""
+    env.day(TRIAL, "2026-12-26")
+    assert env.prepare() == 0
+    sha = env.planned()
+    env.push(sha)
+    assert env.prepare() == 0  # by hand: recovers V <- sha, nothing new
+    assert env.state("verified") == sha and env.state("pending") is None
+    assert env.confirm(sha) == 0
+    assert env.confirm("b" * 40) == 2  # any other sha still fails
 
 
 def test_lock_failure_other_than_contention_stops(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
