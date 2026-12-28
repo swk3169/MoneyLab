@@ -120,6 +120,9 @@ def cmd_snapshot(args: argparse.Namespace, settings: Any) -> int:
     for m in out:
         print(f"  {m['received_utc']} status {m['status_code']} valid {m['valid']} "
               f"{m['rate_limited'] or m['parsed'] or m['parse_error']}")
+    if not out and rec.has_valid_snapshot(roots, datetime.now(UTC) if not fixture else clock[0]):
+        print("  the date already has a valid snapshot: nothing sent")
+        return 0
     return 0 if out and out[-1]["valid"] else 1
 
 
@@ -210,8 +213,23 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
         return 0
     rec.check_standalone_record_time(now)  # after the daily slots only (9.2)
     _print(plan)
-    for p in rec.record(roots, now=now, code_commit=commit, clean=clean, hash_mirror=_mirror(args)):
+    for p in rec.record(roots, now=now, code_commit=commit, clean=clean, hash_mirror=_mirror(args),
+                        deadline=now + rec.RUN_LIMIT):  # the run limit holds for recovery too (9.2)
         print(f"  wrote {p}")
+    return 0
+
+
+def cmd_refill_clear(args: argparse.Namespace, settings: Any) -> int:
+    roots = _roots(args, settings, args.mode)
+    waiting = rec.uncleared_refill_deferrals(roots)
+    lines = [f"{ddc.STUDY_ID} refill deferrals not cleared ({roots.requests}):"]
+    lines += [f"  {w['file']}: {w['request_kind']} {w['refill']} need {w['need']}" for w in waiting] or ["  none"]
+    if args.deferral is None:
+        _print(lines)
+        return 0
+    path = rec.clear_refill_deferral(roots, args.deferral, pulls=args.pull or [], note=args.note or "",
+                                     now=datetime.now(UTC))
+    _print(lines + [f"  wrote {path}"])
     return 0
 
 
@@ -346,6 +364,14 @@ def register(sub: Any) -> None:
     roots_args(p)
     mirror_arg(p)
     p.set_defaults(func=cmd_record)
+    p = sub.add_parser("lt-fwd2-refill-clear", help="LT-FWD-02: list refill deferrals, or clear one after the "
+                                                    "operator collected it again (manual, create-new)")
+    p.add_argument("--mode", choices=rec.MODES, required=True)
+    p.add_argument("--deferral", default=None, help="the deferred_<stamp>_<kind>.json name to clear (omit: list)")
+    p.add_argument("--pull", action="append", help="a refill pull directory that answers it (repeatable)")
+    p.add_argument("--note", default=None, help="what was collected again, or why nothing is needed")
+    roots_args(p)
+    p.set_defaults(func=cmd_refill_clear)
     p = sub.add_parser("lt-fwd2-plan", help="LT-FWD-02: the day's request plan and budget (offline, read-only)")
     p.add_argument("--source", choices=["live", "fixture"], default="live")
     p.add_argument("--json", action="store_true")

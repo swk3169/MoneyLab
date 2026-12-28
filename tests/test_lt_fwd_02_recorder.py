@@ -328,38 +328,62 @@ def test_refill_priority_follows_the_pending_confirmation_window(tmp_path, monke
         rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=inside)
 
 
-def test_a_deferred_risk_refill_keeps_its_room_and_stays_pending(tmp_path):
+def _refill_pull(ro, at, rng):
+    clk = Clock(at, tick=timedelta(milliseconds=1))
+    out = rec.collect(candle_client(ro, "other", clk), ro, now=at, max_pages=5, utcnow=clk.now, refill=rng)
+    return [o["dir"] for o in out]
+
+
+def test_refill_deferral_waits_for_the_operator_clear(tmp_path):
     ro = roots(tmp_path)
-    t = datetime(2026, 6, 10, 16, 0, tzinfo=UTC)  # after the retry slot: no snapshot or daily room kept
+    t = datetime(2026, 6, 10, 16, 10, tzinfo=UTC)  # after the retry slot: no snapshot or daily room kept
     rng = (R_DAY - 3 * DAY, R_DAY - DAY)
     b = rec.RequestBudget(ro, utcnow=lambda: t)
+    with pytest.raises(rec.RecorderError, match="split its range"):  # too large for any day: refused, no record
+        b.admit("other", rec.MAX_REFILL + 1, refill=rng)
+    assert rec.refill_deferrals(ro) == []
+    _fill(ro, t - timedelta(hours=1), rec.DAY_BUDGET - 2)
     with pytest.raises(rec.BudgetDeferred):
-        b.admit("risk_refill", rec.DAY_BUDGET + 1, refill=rng)
-    (pending,) = rec.pending_refills(ro)
-    assert pending["refill"] == [rec.utc_iso(rng[0]), rec.utc_iso(rng[1])] and pending["request_kind"] == "risk_refill"
-    used = b.used(t)
-    assert b.reserved_above("other", t, used) == rec.DAY_BUDGET + 1  # other refills wait behind it (MAJOR 4)
-    assert b.reserved_above("risk_refill", t, used) == 0
-    with pytest.raises(rec.BudgetDeferred):
-        rec.RequestBudget(ro, utcnow=lambda: t + timedelta(minutes=5)).admit(  # deferred again: one pending record
-            "risk_refill", rec.DAY_BUDGET + 1, refill=rng)
-    assert len(rec.pending_refills(ro)) == 1
-    clk = Clock(datetime(2026, 6, 11, 5, 30, tzinfo=UTC))  # the next UTC day: the refill is collected
-    rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
-    assert rec.pending_refills(ro) == []
+        b.admit("other", 4, refill=rng)
+    later = rec.RequestBudget(ro, utcnow=lambda: t + timedelta(hours=2))
+    with pytest.raises(rec.BudgetDeferred, match="already deferred"):  # not again that UTC day (R3 MAJOR 3)
+        later.admit("other", 1, refill=rng)
+    later.admit("daily", 1)  # other work is not held
+    waiting = rec.uncleared_refill_deferrals(ro)
+    assert len(waiting) == 2 and all(w["refill"] == [rec.utc_iso(rng[0]), rec.utc_iso(rng[1])] for w in waiting)
+    pulls = _refill_pull(ro, datetime(2026, 6, 11, 5, 30, tzinfo=UTC), rng)  # the operator collects again
+    first, second = (w["file"] for w in waiting)
+    with pytest.raises(rec.RecorderError, match="needs a note"):
+        rec.clear_refill_deferral(ro, first, pulls=pulls, note=" ", now=t + DAY)
+    with pytest.raises(rec.RecorderError, match="no refill deferral"):
+        rec.clear_refill_deferral(ro, "deferred_x.json", pulls=pulls, note="x", now=t + DAY)
+    with pytest.raises(rec.RecorderError, match="not a finished pull"):
+        rec.clear_refill_deferral(ro, first, pulls=["day_KRW-BTC_20260611T000000Z"], note="x", now=t + DAY)
+    rec.clear_refill_deferral(ro, first, pulls=pulls, note="collected again 2026-06-11", now=t + DAY)
+    with pytest.raises(rec.RecorderError, match="already cleared"):
+        rec.clear_refill_deferral(ro, first, pulls=pulls, note="again", now=t + DAY)
+    assert [w["file"] for w in rec.uncleared_refill_deferrals(ro)] == [second]
+    rec.clear_refill_deferral(ro, second, pulls=[], note="the same range, answered by the first clear", now=t + DAY)
+    assert rec.uncleared_refill_deferrals(ro) == []
 
 
-def test_a_pending_refill_keeps_the_final_check_waiting(tmp_path):
+def test_an_uncleared_refill_deferral_keeps_the_final_check_waiting(tmp_path):
     ro = roots(tmp_path)
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
     cal = lf.Calendar(R_DAY)
     now = cal.j0 + rec.FINAL_AFTER + DAY
     rng = (cal.j0, cal.j0 + DAY)
+    _fill(ro, now - timedelta(minutes=5), rec.DAY_BUDGET)
     with pytest.raises(rec.BudgetDeferred):
-        rec.RequestBudget(ro, utcnow=lambda: now).admit("other", rec.DAY_BUDGET + 1, refill=rng)
-    with pytest.raises(rec.RecorderError, match="deferred refill"):  # 9.1: the check stays pending (MAJOR 3)
+        rec.RequestBudget(ro, utcnow=lambda: now).admit("other", 4, refill=rng)
+    with pytest.raises(rec.RecorderError, match="not cleared"):  # 9.1: the check stays pending
         rec.write_quality(ro, "final", now=now, cal=cal)
     assert not (ro.study / "quality" / "final").exists()
+    (w,) = rec.uncleared_refill_deferrals(ro)
+    rec.clear_refill_deferral(ro, w["file"], pulls=[], note="not needed", now=now)
+    with pytest.raises(rec.RecorderError) as exc:
+        rec.write_quality(ro, "final", now=now, cal=cal)
+    assert "not cleared" not in str(exc.value)  # it now fails only on what a final check needs
 
 
 def test_day_plan_fits_the_budget(tmp_path):
@@ -604,37 +628,7 @@ def test_final_report_grades_ddc_with_the_ddc_order_table(tmp_path, monkeypatch)
     assert "ddc" in g and "b5_d" in g and len(doc["cells"]) == 96
 
 
-# --- review 2 ---------------------------------------------------------------------------------------------------
-
-def test_an_earlier_done_refill_does_not_answer_a_later_deferral(tmp_path):
-    ro = roots(tmp_path)
-    rng = (R_DAY - 3 * DAY, R_DAY - DAY)
-    clk = Clock(datetime(2026, 6, 10, 16, 10, tzinfo=UTC))
-    rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
-    later = datetime(2026, 6, 12, 16, 10, tzinfo=UTC)  # the same dates are needed again (MAJOR 1)
-    with pytest.raises(rec.BudgetDeferred):
-        rec.RequestBudget(ro, utcnow=lambda: later).admit("other", rec.DAY_BUDGET + 1, refill=rng)
-    assert [p["refill"] for p in rec.pending_refills(ro)] == [[rec.utc_iso(rng[0]), rec.utc_iso(rng[1])]]
-    clk2 = Clock(later + DAY)
-    rec.collect(candle_client(ro, "other", clk2), ro, now=clk2.t, max_pages=5, utcnow=clk2.now, refill=rng)
-    assert rec.pending_refills(ro) == []
-
-
-def test_other_work_waits_while_a_risk_stop_is_pending(tmp_path, monkeypatch):
-    ro = roots(tmp_path)
-    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
-    t = datetime(2026, 6, 25, 16, 0, tzinfo=UTC)
-    b = rec.RequestBudget(ro, utcnow=lambda: t)
-    b.admit("other", 4)  # room, and nothing pending
-    st = ddc.initial_state(ddc.CANDIDATE, "E0")
-    st.risk, st.risk_check = lf.RISK_STOP_PENDING, rec.utc_iso(dev.first_weekly_monday(lf.Calendar(R_DAY)))
-    monkeypatch.setattr(rec, "_candidate_states", lambda r: {ddc.CANDIDATE: ("2026-06-20T00:00:00Z", st)})
-    with pytest.raises(rec.BudgetDeferred, match="risk stop is pending"):  # MAJOR 2: the confirmation first
-        b.admit("other", 4)
-    b.admit("risk_refill", 4)
-    (doc,) = [json.loads(p.read_text(encoding="utf-8")) for p in (ro.requests / "2026-06-25").glob("deferred_*")]
-    assert doc["behind_pending_risk_stop"] is True
-
+# --- review 2 and 3 -------------------------------------------------------------------------------------------
 
 def test_an_outstanding_refill_after_the_final_collection_time_is_accounted(tmp_path):
     ro = roots(tmp_path)
@@ -643,10 +637,17 @@ def test_an_outstanding_refill_after_the_final_collection_time_is_accounted(tmp_
     mirror = tmp_path / "mirror"
     now = cal.j0 + rec.FINAL_AFTER + timedelta(hours=1)
     clk = Clock(now, tick=timedelta(milliseconds=1))
-    rec.collect(candle_client(ro, "other", clk), ro, now=now, max_pages=5, utcnow=clk.now,
-                refill=(cal.j0 + 10 * DAY, cal.j0 + 12 * DAY), hash_mirror=mirror)
+    rng = (cal.j0 + 10 * DAY, cal.j0 + 12 * DAY)
+    _fill(ro, now - DAY - timedelta(minutes=5), rec.DAY_BUDGET)
+    with pytest.raises(rec.BudgetDeferred):  # deferred the day before the final-collection time
+        rec.RequestBudget(ro, utcnow=lambda: now - DAY).admit("other", 4, refill=rng)
+    out = rec.collect(candle_client(ro, "other", clk), ro, now=now, max_pages=5, utcnow=clk.now, refill=rng,
+                      hash_mirror=mirror)
     assert rec.refill_pulls_after(ro, cal.j0 + rec.FINAL_AFTER)  # a refill pull after the threshold ...
-    assert rec.unaccounted_final_refills(ro, cal) == []  # ... that its done record accounts for (MAJOR 3)
+    assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED  # ... unexplained until cleared
+    (w,) = rec.uncleared_refill_deferrals(ro)
+    rec.clear_refill_deferral(ro, w["file"], pulls=[o["dir"] for o in out], note="outstanding refill", now=clk.t)
+    assert rec.unaccounted_final_refills(ro, cal) == []  # the operator's clear accounts for it (R2 MAJOR 3)
     assert rec.final_collection_state(ro, cal) is None
 
 
@@ -676,3 +677,13 @@ def test_a_restarted_snapshot_after_a_valid_one_sends_nothing(tmp_path):
     assert out[0]["valid"] and len(session.calls) == 1
     again, session2 = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 15, tzinfo=UTC))
     assert again == [] and session2.calls == []  # MINOR 1
+
+
+def test_a_snapshot_rerun_after_a_valid_one_exits_0(tmp_path, capsys):
+    parser = build_parser()
+    argv = ["lt-fwd2-snapshot", "--source", "fixture", "--raw-root", str(tmp_path / "raw"), "--processed-root",
+            str(tmp_path / "p")]
+    for _ in range(2):
+        args = parser.parse_args(argv)
+        assert args.func(args, None) == 0  # R3 MINOR 1: the rerun sends nothing and is not a failure
+    assert "already has a valid snapshot" in capsys.readouterr().out
