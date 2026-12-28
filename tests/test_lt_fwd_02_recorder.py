@@ -1,5 +1,6 @@
 """LT-FWD-02 recorder (providers/upbit/lt_fwd_02_recorder.py, prereg 9.1 - 9.5): offline, synthetic data only."""
 
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +46,18 @@ class Clock:
 
 def roots(tmp_path, mode="fixture"):
     return rec.Roots(tmp_path / "raw", tmp_path / "processed", mode)
+
+
+@contextlib.contextmanager
+def held_by_other(ro):
+    """The one LT-FWD-02 lock held by another process (its lock file exists; not this context's)."""
+    path = rec.Lt2Lock(ro).path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}", encoding="utf-8")
+    try:
+        yield path
+    finally:
+        path.unlink()
 
 
 def candle_client(ro, kind, clk, *, inner=None, deadline=None):
@@ -251,14 +264,18 @@ def test_admission_checks_the_run_limit_and_blocked_windows(tmp_path):
     assert requests_of(ro, R_DAY) == []  # nothing was counted or sent
 
 
-def test_one_candle_run_at_a_time(tmp_path):
+def test_one_lt_fwd_02_run_at_a_time(tmp_path):
     ro = roots(tmp_path)
-    with rec.CandleRunLock(ro):
-        with pytest.raises(rec.RecorderError, match="another candle run"):
-            with rec.CandleRunLock(ro):
+    assert rec.CandleRunLock is rec.StudyLock is rec.Lt2Lock  # one lock (Y16)
+    with held_by_other(ro):
+        with pytest.raises(rec.RecorderError, match="another LT-FWD-02 run"):
+            with rec.Lt2Lock(ro):
                 pass
-    with rec.CandleRunLock(ro):  # released when the run ends
-        pass
+    with rec.Lt2Lock(ro):  # re-entrant in the same context, released when the outer one ends
+        with rec.Lt2Lock(ro):
+            pass
+        assert rec.Lt2Lock(ro).path.exists()
+    assert not rec.Lt2Lock(ro).path.exists()
 
 
 # --- 9.1 day budget -------------------------------------------------------------------------------------------
@@ -332,7 +349,7 @@ def test_refill_priority_follows_the_pending_confirmation_window(tmp_path, monke
     st.risk_check = rec.utc_iso(monday)
     with pytest.raises(rec.RecorderError, match="confirmation is pending"):  # option (a): ordinary refills wait
         rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=outside)
-    assert not ro.requests.exists() and not ro.candles.exists()  # refused before any record or request
+    assert not list(ro.requests.glob("*/*.json")) and not ro.candles.exists()  # no record or request
     st.risk = lf.RISK_NONE
     st.risk_check = None
     assert rec.pending_risk_windows(ro) == []
@@ -375,8 +392,8 @@ def test_no_trial_or_readiness_collection_after_the_study_start(tmp_path):
 
 def test_the_study_start_waits_for_a_running_collection(tmp_path):
     study = roots(tmp_path, "study")
-    with rec.CandleRunLock(study):  # a trial or readiness collection holds the one lock (review 7 MAJOR 1)
-        with pytest.raises(rec.RecorderError, match="another candle run"):
+    with held_by_other(study):  # a trial or readiness collection holds the one lock (review 7 MAJOR 1)
+        with pytest.raises(rec.RecorderError, match="another LT-FWD-02 run"):
             rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
     assert not (study.study / "start.json").exists()
     rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
@@ -508,16 +525,14 @@ def test_the_final_check_and_rechecks_are_serialized(tmp_path):
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
     cal = lf.Calendar(R_DAY)
     now = cal.j0 + rec.FINAL_AFTER + DAY
-    with rec.CandleRunLock(ro):  # a collection is admitted: the final check waits (review 11 MAJOR 1)
-        with pytest.raises(rec.RecorderError, match="another candle run"):
+    with held_by_other(ro):  # a collection is admitted: the final check waits (review 11 MAJOR 1)
+        with pytest.raises(rec.RecorderError, match="another LT-FWD-02 run"):
             rec.write_quality(ro, "final", now=now, cal=cal)
     monday = dev.first_weekly_monday(cal)
-    held = rec.StudyLock(ro).path  # another process's recheck (or record run) is running (review 11 MAJOR 2)
-    held.write_text("{}", encoding="utf-8")
-    with pytest.raises(rec.RecorderError, match="another record run"):
-        rec.write_quality(ro, "recheck", now=monday + DAY, cal=cal, monday=monday)
-    held.unlink()
-    assert not rec.CandleRunLock(ro).path.exists() and not (ro.study / "record.lock").exists()
+    with held_by_other(ro):  # another process's recheck (or record run) is running (review 11 MAJOR 2)
+        with pytest.raises(rec.RecorderError, match="another LT-FWD-02 run"):
+            rec.write_quality(ro, "recheck", now=monday + DAY, cal=cal, monday=monday)
+    assert not rec.Lt2Lock(ro).path.exists()
 
 
 def test_an_overlapping_snapshot_process_stops_after_the_others_success(tmp_path, monkeypatch):
@@ -535,7 +550,7 @@ def test_weekly_checks_share_the_study_lock_reentrantly(tmp_path):
     lock = rec.StudyLock(ro)  # review 12 MAJOR 1
     lock.path.parent.mkdir(parents=True, exist_ok=True)
     lock.path.write_text("{}", encoding="utf-8")  # another process holds it
-    with pytest.raises(rec.RecorderError, match="another record run"):
+    with pytest.raises(rec.RecorderError, match="another LT-FWD-02 run"):
         rec.write_quality(ro, "weekly", now=monday + rec.QUALITY_AFTER, cal=cal, monday=monday)
     lock.path.unlink()
     with rec.StudyLock(ro):  # our own record run: the weekly check inside it reuses the lock
@@ -566,6 +581,37 @@ def test_a_snapshot_reserved_after_anothers_success_is_not_sent(tmp_path, monkey
     monkeypatch.setattr(rec, "has_valid_snapshot", lambda r, d: next(answers, True))
     out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
     assert out == [] and session.calls == []  # review 12 MINOR 1
+
+
+def test_a_refill_crossing_the_final_collection_time_is_accounted(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    threshold = cal.j0 + rec.FINAL_AFTER
+    start = threshold - timedelta(milliseconds=6)  # starts before 01:05, its later pull after (review 13 MAJOR 1)
+    clk = Clock(start, tick=timedelta(milliseconds=1))
+    rng = (cal.j0 + 10 * DAY, cal.j0 + 12 * DAY)
+    out = rec.collect(candle_client(ro, "other", clk), ro, now=start, max_pages=5, utcnow=clk.now, refill=rng,
+                      hash_mirror=tmp_path / "mirror")
+    created = [rec._pull_created(o["dir"]) for o in out]
+    assert min(created) < threshold <= max(created), created
+    assert rec.unaccounted_final_refills(ro, cal) == [] and rec.final_collection_state(ro, cal) is None
+
+
+def test_the_snapshot_reads_the_clock_after_its_success_check(tmp_path, monkeypatch):
+    clk = Clock(datetime(2026, 6, 10, 0, 59, 55, tzinfo=UTC))
+    calls = []
+
+    def slow_check(r, d):  # the third read (just before the send) takes until 00:59:58.2 (review 13 MINOR 1)
+        calls.append(clk.t)
+        if len(calls) == 3:
+            clk.t = clk.t.replace(second=58, microsecond=200000)
+        return False
+    monkeypatch.setattr(rec, "has_valid_snapshot", slow_check)
+    session = BookSession(clk)
+    out = rec.snapshot_window(HttpClient(REST_BASE_URL, session=session), roots(tmp_path), utcnow=clk.now,
+                              sleep=clk.sleep)
+    assert len(calls) == 3 and out == [] and session.calls == []
 
 
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
@@ -612,7 +658,7 @@ def test_collect_takes_only_an_admitted_client_of_its_own_roots(tmp_path):
         rec.collect(plain, ro, now=t, max_pages=2, utcnow=clk.now)
     with pytest.raises(rec.RecorderError, match="budget is"):
         rec.collect(candle_client(other, "daily", clk), ro, now=t, max_pages=2, utcnow=clk.now)
-    assert not ro.candles.exists() and not ro.requests.exists()
+    assert not ro.candles.exists() and not list(ro.requests.glob("*/*.json"))
 
 
 def test_fixture_mode_never_sends_a_real_request(tmp_path, capsys):

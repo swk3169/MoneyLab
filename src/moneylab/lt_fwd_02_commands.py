@@ -88,6 +88,11 @@ def _client_factory(roots: rec.Roots, settings: Any, fixture: bool, now: datetim
 
 def cmd_init(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
+    with rec.Lt2Lock(roots):  # the one lock first; the clock and the state after it (Y16)
+        return _cmd_init(args, roots)
+
+
+def _cmd_init(args: argparse.Namespace, roots: rec.Roots) -> int:
     r_day = datetime.strptime(args.r_day, "%Y-%m-%d").replace(tzinfo=UTC)
     commit, clean = _git_state()
     if args.mode != "fixture" and (not clean or commit == "unknown"):
@@ -112,6 +117,11 @@ def cmd_snapshot(args: argparse.Namespace, settings: Any) -> int:
         _print(plan + ["  dry run: no request, no file"])
         return 0
     _print(plan)
+    with rec.Lt2Lock(roots):  # Y16
+        return _snapshot_run(roots, settings, fixture)
+
+
+def _snapshot_run(roots: rec.Roots, settings: Any, fixture: bool) -> int:
     if fixture:
         clock = [datetime.now(UTC).replace(hour=0, minute=59, second=0, microsecond=0)]
 
@@ -181,10 +191,13 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
         _print(plan + ["  dry run: no request, no file"])
         return 0
     _print(plan)
-    client = _client_factory(roots, settings, fixture, now)(kind, now + rec.RUN_LIMIT)
-    for r in rec.collect(client, roots, now=now, max_pages=args.max_pages, utcnow=lambda: datetime.now(UTC),
-                         readiness=readiness, refill=refill, hash_mirror=_mirror(args)):  # type: ignore[arg-type]
-        print(f"  {r['interval']}: {r['candles']} candles in {r['dir']}")
+    with rec.Lt2Lock(roots):  # Y16: the clock, the priority and the state only after the one lock
+        now = datetime.now(UTC)
+        kind = rec.request_kind(roots, readiness=readiness, refill=refill)  # type: ignore[arg-type]
+        client = _client_factory(roots, settings, fixture, now)(kind, now + rec.RUN_LIMIT)
+        for r in rec.collect(client, roots, now=now, max_pages=args.max_pages, utcnow=lambda: datetime.now(UTC),
+                             readiness=readiness, refill=refill, hash_mirror=_mirror(args)):  # type: ignore[arg-type]
+            print(f"  {r['interval']}: {r['candles']} candles in {r['dir']}")
     return 0
 
 
@@ -210,8 +223,11 @@ def cmd_daily(args: argparse.Namespace, settings: Any) -> int:
         _print(plan + ["  dry run: no request, no file"])
         return 0
     _print(plan)
-    out = rec.daily_run(roots, _client_factory(roots, settings, fixture, now), now=now, code_commit=commit,
-                        clean=clean, max_pages=args.max_pages, hash_mirror=_mirror(args), enforce_slot=not fixture)
+    with rec.Lt2Lock(roots):  # Y16
+        now = datetime.now(UTC)
+        out = rec.daily_run(roots, _client_factory(roots, settings, fixture, now), now=now, code_commit=commit,
+                            clean=clean, max_pages=args.max_pages, hash_mirror=_mirror(args),
+                            enforce_slot=not fixture)
     print(f"  slot {out['slot']}, limit {out['deadline_utc']}")
     for r in out["collect"] or []:
         print(f"  {r['interval']}: {r['candles']} candles in {r['dir']}")
@@ -233,11 +249,13 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
     if args.dry_run:
         _print(plan + ["  dry run: no file"])
         return 0
-    rec.check_standalone_record_time(now)  # after the daily slots only (9.2)
-    _print(plan)
-    for p in rec.record(roots, now=now, code_commit=commit, clean=clean, hash_mirror=_mirror(args),
-                        deadline=now + rec.RUN_LIMIT):  # the run limit holds for recovery too (9.2)
-        print(f"  wrote {p}")
+    with rec.Lt2Lock(roots):  # Y16
+        now = datetime.now(UTC)
+        rec.check_standalone_record_time(now)  # after the daily slots only (9.2)
+        _print(plan)
+        for p in rec.record(roots, now=now, code_commit=commit, clean=clean, hash_mirror=_mirror(args),
+                            deadline=now + rec.RUN_LIMIT):  # the run limit holds for recovery too (9.2)
+            print(f"  wrote {p}")
     return 0
 
 
@@ -272,12 +290,13 @@ def cmd_plan(args: argparse.Namespace, settings: Any) -> int:
 
 def cmd_quality(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
-    now = datetime.now(UTC)
     commit, clean = _git_state()
-    cal = None if args.kind == "readiness" else rec.load_start(roots)[1]
-    path, doc = rec.write_quality(roots, args.kind, now=now, cal=cal, r_day=_day(args.r_day),
-                                  monday=_day(args.monday), code_commit=commit, clean=clean,
-                                  hash_mirror=_mirror(args))
+    with rec.Lt2Lock(roots):  # Y16: the input cutoff is read under the one lock (review 13 MAJOR 2)
+        now = datetime.now(UTC)
+        cal = None if args.kind == "readiness" else rec.load_start(roots)[1]
+        path, doc = rec.write_quality(roots, args.kind, now=now, cal=cal, r_day=_day(args.r_day),
+                                      monday=_day(args.monday), code_commit=commit, clean=clean,
+                                      hash_mirror=_mirror(args))
     print(f"{ddc.STUDY_ID} quality {args.kind} {doc['label']} window {doc['window'][0]} .. {doc['window'][1]}: "
           f"{doc['status']} (failed {doc['failed'] or 'none'}, refillable {doc['refillable']})")
     for k in ("Q1", "Q2", "Q3", "Q4", "Q6", "Q7"):

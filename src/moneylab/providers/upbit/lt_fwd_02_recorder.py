@@ -398,6 +398,53 @@ class RequestBudget:
              "received_utc": utc_iso(got := _now_utc(self.utcnow())), "received_stamp": _stamp(got)}))
 
 
+_HELD_LOCKS: ContextVar[frozenset[Path]] = ContextVar("lt_fwd_02_locks", default=frozenset())
+
+
+class Lt2Lock:
+    """The one LT-FWD-02 lock (user decision 2026-12-28 after review 13, Y16): every command that sends a request
+    or writes a record (start record, snapshot, collection, daily run, records, quality checks, refill clears,
+    holds, reports) takes it first, and reads the clock and the study state only after it. A create-new file in
+    the request folder, which the trial and the study share (the fixture has its own), removed when the command
+    ends. Re-entrant in the same context (a weekly check inside a record run, a collection inside a daily run).
+    A lock left by a stopped run is not taken over: the operator checks that no run is active and removes it."""
+
+    def __init__(self, roots: Roots):
+        self.path = roots.requests / "lt_fwd_02.lock"
+        self.outer = False
+
+    def __enter__(self) -> Lt2Lock:
+        if self.path in _HELD_LOCKS.get():
+            return self
+        try:
+            _create_plain(self.path, _json_bytes({"pid": os.getpid(), "started_utc": utc_iso(datetime.now(UTC))}))
+        except FileExistsError as exc:
+            raise RecorderError(f"another LT-FWD-02 run holds {self.path} (or a stopped run left it): check that no "
+                                "run is active, then remove the file") from exc
+        self.outer = True
+        self.token = _HELD_LOCKS.set(_HELD_LOCKS.get() | {self.path})
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.outer:
+            _HELD_LOCKS.reset(self.token)
+            self.path.unlink(missing_ok=True)
+
+
+CandleRunLock = StudyLock = Lt2Lock  # the former two locks are this one lock (Y16)
+
+
+def _locked(roots_at: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Run the command under the one lock (Y16), taken before anything else (journal and restore checks too)."""
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def run(*args: Any, **kwargs: Any) -> Any:
+            with Lt2Lock(args[roots_at]):
+                return fn(*args, **kwargs)
+        return run
+    return wrap
+
+
 REFILL_ORIGIN = f"{ddc.STUDY_ID} refill"
 
 
@@ -477,6 +524,7 @@ def _pull_complete(d: Path) -> bool:
     return doc.get("status") == "complete" and bool(doc.get("finished_utc"))
 
 
+@_locked(0)
 def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: str, now: datetime,
                           partial: bool = False, failed_pulls: list[str] | None = None) -> Path:
     """The operator's record that a deferred refill was handled (decision Y7, manual): after collecting the range
@@ -510,9 +558,6 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
             raise RecorderError(f"{p}: not a complete pull under {roots.candles} (a failed pull answers nothing)")
         if _read_json(d / PULL_FILE).get("origin") != REFILL_ORIGIN or _pull_created(p) < deferred:
             raise RecorderError(f"{p}: not a refill pull of this study made after the deferral")
-    if failed_pulls and _exists(CandleRunLock(roots).path):
-        raise RecorderError("a candle run is active (or its lock was left): failed attempts are named only when no "
-                            "run can still finish them")
     for p in failed_pulls:
         d = roots.candles / p
         if _PULL_DIR.match(p) is None or not _is_dir(d) or _pull_created(p) < deferred:
@@ -532,23 +577,6 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
         raise RecorderError(f"{name} is already cleared") from exc
 
 
-class CandleRunLock:
-    """One LT-FWD-02 candle run at a time (9.1): a create-new lock file under the request root, removed when
-    the run ends. A lock left by a stopped run is not taken over: the operator checks and removes it."""
-
-    def __init__(self, roots: Roots):
-        self.path = roots.requests / "candle_run.lock"
-
-    def __enter__(self) -> CandleRunLock:
-        try:
-            _create_plain(self.path, _json_bytes({"pid": os.getpid(), "started_utc": utc_iso(datetime.now(UTC))}))
-        except FileExistsError as exc:
-            raise RecorderError(f"another candle run holds {self.path} (or a stopped run left it): check that no "
-                                "run is active, then remove the file") from exc
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.path.unlink(missing_ok=True)
 
 
 class CandleAdmission(requests.Session):
@@ -697,6 +725,11 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
     if has_valid_snapshot(roots, sent):  # another process stored one meanwhile: stop after success (9.2)
         budget.result(req, "snapshot", None, None, "not sent: the date has a valid snapshot")
         raise SnapshotTooLate(f"{utc_iso(sent)}: the date already has a valid snapshot (review 12 MINOR 1); not sent")
+    sent = _now_utc(utcnow())  # after that read too (review 13 MINOR 1)
+    if (sent.hour, sent.minute) != SNAPSHOT_MINUTE or sent.second * 1_000_000 + sent.microsecond >= (
+            60 * 1_000_000 - SNAPSHOT_MARGIN // timedelta(microseconds=1)):
+        budget.result(req, "snapshot", None, None, "not sent: past 00:59 less the Y15 margin")
+        raise SnapshotTooLate(f"{utc_iso(sent)}: past 00:59:58 UTC (Y15); not sent")
     meta: dict[str, Any] = {"schema": SCHEMA, "kind": "orderbook_snapshot", "mode": roots.mode,
                             "url": ORDERBOOK_PATH, "params": {"markets": lf.MARKET}, "sent_utc": utc_iso(sent),
                             "body_sha256": None, "parsed": None, "parse_error": None, "valid": False,
@@ -742,6 +775,7 @@ def has_valid_snapshot(roots: Roots, date: datetime) -> bool:
                for f in _files(roots.orderbook / date.strftime("%Y-%m-%d"), "*.json"))
 
 
+@_locked(1)
 def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], datetime],
                     sleep: Callable[[float], None], attempts_at: tuple[int, ...] = SNAPSHOT_SLOTS
                     ) -> list[dict[str, Any]]:
@@ -924,6 +958,7 @@ def journal_problems(roots: Roots, mirror: Path) -> list[str]:
     return out
 
 
+@_locked(0)
 @_journaled(0)
 def create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: str,
                  hash_mirror: Path | None = None) -> Path:
@@ -997,6 +1032,7 @@ def check_refill_priority(roots: Roots, kind: str, refill: tuple[datetime, datet
                             "requested")
 
 
+@_locked(1)
 @_journaled(1)
 def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_pages: int,
             utcnow: Callable[[], datetime], readiness: datetime | None = None,
@@ -1058,8 +1094,9 @@ def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_page
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": REFILL_RESERVED, "reserved_utc": utc_iso(now),
              "range": [utc_iso(refill[0]), utc_iso(refill[1])]}))
     out = []
-    outstanding = (state is None and refill is not None and _is_file(roots.study / "start.json")
-                   and now >= load_start(roots)[1].j0 + FINAL_AFTER)
+    # every refill run before the initial final check: the record is written when any of its pulls was created at
+    # or after the final-collection time, whenever the run started (review 13 MAJOR 1)
+    outstanding = state is None and refill is not None and _is_file(roots.study / "start.json")
     try:
         for p in plans:
             pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
@@ -1076,7 +1113,9 @@ def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_page
     finally:
         if outstanding:
             assert refill is not None
-            write_outstanding_record(roots, now, refill, utcnow())
+            threshold = load_start(roots)[1].j0 + FINAL_AFTER
+            if any(_pull_created(d) >= threshold for d in refill_pulls_after(roots, now)):
+                write_outstanding_record(roots, now, refill, utcnow())
     if state == FINAL_REFILL_OPEN:
         _create(roots.study / "quality" / "final" / f"{REFILL_DONE}_{_stamp(now)}.json", _json_bytes(
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": REFILL_DONE, "pulls": [
@@ -1277,6 +1316,7 @@ def latest_quality(roots: Roots, label: str, kind: str) -> tuple[Path, dict[str,
     return (files[-1], _read_json(files[-1])) if files else None
 
 
+@_locked(0)
 @_journaled(0)
 def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | None = None,
                   r_day: datetime | None = None, monday: datetime | None = None,
@@ -1726,6 +1766,7 @@ def write_cancel_hold(roots: Roots, c: str, qc: tuple[Path, dict[str, Any]], ext
     return _create(roots.study / "holds" / f"hold_{c}_{_stamp(_now_utc(now))}.json", _json_bytes(doc))
 
 
+@_locked(0)
 @_journaled(0)
 def write_hold(roots: Roots, c: str, *, reason: str, interpretations: Path, now: datetime, code_commit: str,
                clean: bool, hash_mirror: Path | None = None) -> Path:
@@ -2001,36 +2042,6 @@ def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[st
     return out
 
 
-_HELD_STUDY_LOCKS: ContextVar[frozenset[Path]] = ContextVar("lt_fwd_02_study_locks", default=frozenset())
-
-
-class StudyLock:
-    """One record run per study at a time (D14): a create-new lock file, removed when the run ends. A lock left
-    by a stopped run is not taken over: the operator checks that no run is active and removes it. Re-entrant in
-    the same context: a weekly check inside a record run uses the run's lock (review 12 MAJOR 1)."""
-
-    def __init__(self, roots: Roots):
-        self.path = roots.study / "record.lock"
-        self.outer = False
-
-    def __enter__(self) -> StudyLock:
-        if self.path in _HELD_STUDY_LOCKS.get():
-            return self
-        self.outer = True
-        try:
-            _create(self.path, _json_bytes({"pid": os.getpid(), "started_utc": utc_iso(datetime.now(UTC))}))
-        except FileExistsError as exc:
-            raise RecorderError(f"another record run holds {self.path} (or a stopped run left it): check that "
-                                "no run is active, then remove the file") from exc
-        self.token = _HELD_STUDY_LOCKS.set(_HELD_STUDY_LOCKS.get() | {self.path})
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self.outer:
-            _HELD_STUDY_LOCKS.reset(self.token)
-            self.path.unlink(missing_ok=True)
-
-
 # required fields of the four G1 items by status ("일별 기록 항목과 상태 값"); a missing, null or empty field,
 # or a status not in the table, makes the item empty
 _DECISION_RESULTS = {lf.TARGET, lf.NOT_DECISION_DAY, lf.INPUT_MISSING, lf.EXIT_PLAN}
@@ -2252,6 +2263,7 @@ def _parse(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+@_locked(0)
 @_journaled(0)
 def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
            utcnow: Callable[[], datetime] = lambda: datetime.now(UTC), hash_mirror: Path | None = None,
@@ -2393,6 +2405,7 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
     return written
 
 
+@_locked(0)
 def daily_run(roots: Roots, client_for: Callable[[str, datetime], UpbitCandleClient], *, now: datetime,
               code_commit: str, clean: bool, max_pages: int, utcnow: Callable[[], datetime] = lambda: datetime.now(UTC),
               hash_mirror: Path | None = None, enforce_slot: bool = True) -> dict[str, Any]:
@@ -2848,6 +2861,7 @@ def daily_fills(daily: dict[str, dict[str, Any]], through: datetime) -> list[dic
     return out
 
 
+@_locked(0)
 @_journaled(0)
 def write_interim_report(roots: Roots, t: int, *, now: datetime, code_commit: str, clean: bool,
                          hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
@@ -2982,6 +2996,7 @@ def ledger_differences(daily: dict[str, Any], final: list[dict[str, Any]],
     return out
 
 
+@_locked(0)
 @_journaled(0)
 def write_final_report(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
                        declaration: dict[str, Any], hash_mirror: Path | None = None) -> tuple[Path, dict[str, Any]]:
