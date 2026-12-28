@@ -614,6 +614,47 @@ def test_the_snapshot_reads_the_clock_after_its_success_check(tmp_path, monkeypa
     assert len(calls) == 3 and out == [] and session.calls == []
 
 
+def test_writing_commands_read_the_clock_only_under_the_lock(tmp_path, monkeypatch):
+    import moneylab.lt_fwd_02_commands as cmds
+    reads = []
+
+    class Clockless(datetime):
+        @classmethod
+        def now(cls, tz=None):  # every clock read of the command records whether the one lock is held (Y16)
+            reads.append(bool(rec._HELD_LOCKS.get()))
+            return datetime(2026, 6, 20, 16, 0, tzinfo=UTC)
+    monkeypatch.setattr(cmds, "datetime", Clockless)
+    monkeypatch.setattr(cmds, "_git_state", lambda: (COMMIT, True))
+    parser = build_parser()
+    common = ["--raw-root", str(tmp_path / "raw"), "--processed-root", str(tmp_path / "p")]
+    (tmp_path / "i.json").write_text("[]", encoding="utf-8")
+    for argv in (["lt-fwd2-report", "--mode", "fixture", "--interim", "90", *common],  # review 14 MAJOR 1
+                 ["lt-fwd2-hold", "--mode", "fixture", "--candidate", "DDC", "--reason", "x", "--interpretations",
+                  str(tmp_path / "i.json"), *common],
+                 ["lt-fwd2-refill-clear", "--mode", "fixture", "--deferral", "deferred_x.json", "--note", "n", *common]):
+        args = parser.parse_args(argv)
+        try:
+            args.func(args, None)
+        except (rec.RecorderError, lf.LtFwdError, OSError, ValueError):
+            pass  # the fixture folders are empty; only the order of lock and clock matters here
+    assert reads and all(reads)
+
+
+def test_an_out_of_range_server_time_is_an_invalid_attempt(tmp_path):
+    clk = Clock(datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
+
+    class Huge(BookSession):
+        def request(self, method, url, params=None, **kw):  # type: ignore[override]
+            r = super().request(method, url, params=params, **kw)
+            r._content = r._content.replace(b'"timestamp":', b'"timestamp":9' + b"9" * 30 + b",\"x\":")
+            return r
+    session = Huge(clk)
+    out = rec.snapshot_window(HttpClient(REST_BASE_URL, session=session), roots(tmp_path), utcnow=clk.now,
+                              sleep=clk.sleep)
+    assert len(out) == 3 and not any(m["valid"] for m in out)  # review 14 MINOR 1: recorded, next slot tried
+    assert all(m["parse_error"] for m in out)
+
+
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
     ro = roots(tmp_path)
     t = datetime(2026, 6, 10, 12, 10, tzinfo=UTC)

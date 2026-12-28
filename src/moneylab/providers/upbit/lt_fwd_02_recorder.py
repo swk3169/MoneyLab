@@ -760,7 +760,7 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
         try:
             meta["parsed"] = parse_orderbook(body)
             meta["valid"] = snapshot_valid(meta["parsed"]["server_ms"], sent) and meta["rate_limited"] is None
-        except (RecorderError, ValueError, UnicodeDecodeError) as exc:
+        except (RecorderError, ValueError, UnicodeDecodeError, OverflowError, OSError) as exc:  # R14 MINOR 1
             meta["parse_error"] = f"{type(exc).__name__}: {exc}"
     meta_path = _create(day_dir / f"{stamp}.json", _json_bytes(meta))
     return meta_path, meta

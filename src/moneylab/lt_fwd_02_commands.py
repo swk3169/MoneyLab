@@ -260,6 +260,11 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_refill_clear(args: argparse.Namespace, settings: Any) -> int:
+    with rec.Lt2Lock(_roots(args, settings, args.mode)):  # Y16: the clock and the state only after the lock
+        return _cmd_refill_clear(args, settings)
+
+
+def _cmd_refill_clear(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     waiting = rec.uncleared_refill_deferrals(roots)
     lines = [f"{ddc.STUDY_ID} refill deferrals not cleared ({roots.requests}):"]
@@ -325,6 +330,11 @@ def cmd_status(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_hold(args: argparse.Namespace, settings: Any) -> int:
+    with rec.Lt2Lock(_roots(args, settings, args.mode)):  # Y16: the clock and the state only after the lock
+        return _cmd_hold(args, settings)
+
+
+def _cmd_hold(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     commit, clean = _git_state()
     path = rec.write_hold(roots, args.candidate, reason=args.reason, interpretations=args.interpretations,
@@ -335,6 +345,11 @@ def cmd_hold(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_report(args: argparse.Namespace, settings: Any) -> int:
+    with rec.Lt2Lock(_roots(args, settings, args.mode)):  # Y16: the clock and the state only after the lock
+        return _cmd_report(args, settings)
+
+
+def _cmd_report(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     now = datetime.now(UTC)
     commit, clean = _git_state()
