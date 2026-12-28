@@ -392,16 +392,43 @@ def clear_record(roots: Roots, deferral: Path) -> Path:
     return roots.requests / "refills" / f"cleared_{deferral.stem}.json"
 
 
-def uncleared_refill_deferrals(roots: Roots) -> list[dict[str, Any]]:
-    """Refill deferrals the operator has not cleared: the recheck and final checks wait for them (9.1)."""
-    return [doc | {"file": f.name} for f, doc in refill_deferrals(roots) if not _is_file(clear_record(roots, f))]
+def uncleared_refill_deferrals(roots: Roots, window: tuple[datetime, datetime] | None = None
+                               ) -> list[dict[str, Any]]:
+    """Refill deferrals the operator has not cleared: the recheck and final checks wait for them (9.1). With
+    `window`, only those whose range overlaps it (the deferrals that check depends on)."""
+    out = []
+    for f, doc in refill_deferrals(roots):
+        if _is_file(clear_record(roots, f)):
+            continue
+        if window is not None and not (_parse(doc["refill"][0]) < window[1] and window[0] < _parse(doc["refill"][1])):
+            continue
+        out.append(doc | {"file": f.name})
+    return out
 
 
-def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: str, now: datetime) -> Path:
+def refill_handling_records(roots: Roots) -> list[dict[str, Any]]:
+    """Every clear record and partial progress record of the operator (raw request folder, outside the study)."""
+    base = roots.requests / "refills"
+    return [_read_json(f) for f in [*_files(base, "cleared_*.json"), *_files(base, "progress_*.json")]]
+
+
+def _pull_complete(d: Path) -> bool:
+    try:
+        doc = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return doc.get("status") == "complete" and bool(doc.get("finished_utc"))
+
+
+def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: str, now: datetime,
+                          partial: bool = False) -> Path:
     """The operator's record that a deferred refill was handled (decision Y7, manual): after collecting the range
     again with `lt-fwd2-collect --refill-start/--refill-end` (in one or more ranges), the operator names the
     deferral and the refill pulls that answer it, or none with a note (e.g. no longer needed). Each pull must be
-    a finished refill pull of this study made after the deferral. Create-new; never changed."""
+    a complete (not failed) refill pull of this study made after the deferral (review 4 MINOR 1). Create-new;
+    never changed. `partial`: a progress record of the pulls of one piece of a range collected in several pieces
+    (`progress_<deferral>_<stamp>.json`, any number, at least one pull each); it accounts for those pulls but
+    does not clear the deferral, so the next piece can be collected (review 4 MAJOR 1)."""
     now = _now_utc(now)
     match = [(f, doc) for f, doc in refill_deferrals(roots) if f.name == name]
     if not match:
@@ -409,17 +436,24 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
     f, doc = match[0]
     if not note.strip():
         raise RecorderError("a clear record needs a note (what was collected again, or why nothing is needed)")
+    if _is_file(clear_record(roots, f)):
+        raise RecorderError(f"{name} is already cleared")
+    if partial and not pulls:
+        raise RecorderError("a partial (progress) record names at least one pull")
     deferred = _parse(doc["deferred_utc"])
     for p in pulls:
         d = roots.candles / p
-        if _PULL_DIR.match(p) is None or not _pull_finished(d):
-            raise RecorderError(f"{p}: not a finished pull under {roots.candles}")
+        if _PULL_DIR.match(p) is None or not _pull_complete(d):
+            raise RecorderError(f"{p}: not a complete pull under {roots.candles} (a failed pull answers nothing)")
         if _read_json(d / PULL_FILE).get("origin") != REFILL_ORIGIN or _pull_created(p) < deferred:
             raise RecorderError(f"{p}: not a refill pull of this study made after the deferral")
+    body = {"schema": SCHEMA, "study": ddc.STUDY_ID, "deferral": f.name, "refill": doc["refill"],
+            "pulls": sorted(pulls), "note": note, "cleared_utc": utc_iso(now)}
+    if partial:
+        return _create_plain(roots.requests / "refills" / f"progress_{f.stem}_{_stamp(now)}.json",
+                             _json_bytes(body | {"kind": "refill_deferral_progress"}))
     try:
-        return _create_plain(clear_record(roots, f), _json_bytes(
-            {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "refill_deferral_cleared", "deferral": f.name,
-             "refill": doc["refill"], "pulls": sorted(pulls), "note": note, "cleared_utc": utc_iso(now)}))
+        return _create_plain(clear_record(roots, f), _json_bytes(body | {"kind": "refill_deferral_cleared"}))
     except FileExistsError as exc:
         raise RecorderError(f"{name} is already cleared") from exc
 
@@ -518,7 +552,11 @@ def admitted_candle_client(roots: Roots, kind: str, *, timeout: float, user_agen
                            monotonic: Callable[[], float] = time.monotonic,
                            inner: requests.Session | None = None) -> UpbitCandleClient:
     """A candle client whose every request passes the admission device; no same-run retry (max_retries=0).
-    HttpClient with a given session mounts no retry adapter and sends no Origin header."""
+    HttpClient with a given session mounts no retry adapter and sends no Origin header. Fixture-mode roots need
+    the synthetic `inner` session: a fixture run never sends a real request (review 4 BLOCKER 1)."""
+    if roots.mode == "fixture" and inner is None:
+        raise RecorderError("fixture mode is offline: the candle client needs the synthetic session (--source "
+                            "fixture); nothing requested")
     session = CandleAdmission(roots, kind, utcnow=utcnow, deadline=deadline, sleep=sleep, monotonic=monotonic,
                               inner=inner)
     return UpbitCandleClient(HttpClient(REST_BASE_URL, timeout=timeout, retries=0, user_agent=user_agent,
@@ -798,19 +836,40 @@ def request_kind(roots: Roots, *, readiness: datetime | None = None,
     MAJOR 4: a refill of unrelated dates does not take the risk confirmation's priority)."""
     if refill is None:
         return "other" if readiness is not None else "daily"
-    if _is_file(roots.study / "start.json"):
-        cal = load_start(roots)[1]
-        for v in _candidate_states(roots).values():
-            if v is None or v[1].risk != lf.RISK_STOP_PENDING or v[1].risk_check is None:
-                continue
-            check = str(v[1].risk_check)
-            try:
-                lo, hi = dev.final_window(cal) if check == "final" else dev.weekly_window(cal, _parse(check))
-            except lf.LtFwdError:  # not a weekly check Monday: no weekly check decides it
-                continue
-            if refill[0] < hi and lo < refill[1]:
-                return "risk_refill"
+    if any(refill[0] < hi and lo < refill[1] for lo, hi in pending_risk_windows(roots)):
+        return "risk_refill"
     return "other"
+
+
+def pending_risk_windows(roots: Roots) -> list[tuple[datetime, datetime]]:
+    """The check windows of the pending risk stops' confirmation checks (their Monday's weekly window, or the
+    final window); empty before the start record or with no risk stop pending."""
+    if not _is_file(roots.study / "start.json"):
+        return []
+    cal = load_start(roots)[1]
+    out = []
+    for v in _candidate_states(roots).values():
+        if v is None or v[1].risk != lf.RISK_STOP_PENDING or v[1].risk_check is None:
+            continue
+        check = str(v[1].risk_check)
+        try:
+            out.append(dev.final_window(cal) if check == "final" else dev.weekly_window(cal, _parse(check)))
+        except lf.LtFwdError:  # not a weekly check Monday: no weekly check decides it
+            continue
+    return out
+
+
+def check_refill_priority(roots: Roots, kind: str, refill: tuple[datetime, datetime] | None) -> None:
+    """9.1, risk-confirmation refills ahead of ordinary ones (user decision 2026-12-28, option (a) after review 4
+    MAJOR 4): while a risk stop's confirmation is pending, an ordinary refill (one outside every pending check
+    window) is refused before any request or record. The operator still chooses when and which ranges to collect;
+    the refused range waits until no risk stop is pending. Nothing a pending check needs is refused: a refill
+    overlapping its window is risk_refill, and an ordinary deferral outside it does not block that check."""
+    if refill is not None and kind == "other" and (windows := pending_risk_windows(roots)):
+        raise RecorderError("a risk stop's confirmation is pending (check window "
+                            f"{', '.join(f'[{utc_iso(lo)}, {utc_iso(hi)})' for lo, hi in windows)}): an ordinary "
+                            "refill outside it waits until no risk stop is pending (9.1); nothing recorded or "
+                            "requested")
 
 
 @_journaled(1)
@@ -828,10 +887,16 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_pages
         raise RecorderError(problem)
     kind = request_kind(roots, readiness=readiness, refill=refill)
     session = getattr(getattr(client, "http", None), "session", None)
-    if isinstance(session, CandleAdmission) and session.kind != kind:
+    if not isinstance(session, CandleAdmission):  # every candle request passes the device (9.1, review 4 MAJOR 2)
+        raise RecorderError("the candle client must be admitted_candle_client(...): every request passes the "
+                            "admission device and the day budget (9.1)")
+    if session.budget.roots.requests.absolute() != roots.requests.absolute():
+        raise RecorderError(f"the candle client's budget is {session.budget.roots.requests}, not this collection's "
+                            f"{roots.requests}")
+    if session.kind != kind:
         raise RecorderError(f"the candle client admits {session.kind} requests; this collection is {kind}")
-    if isinstance(session, CandleAdmission):
-        session.refill = refill
+    check_refill_priority(roots, kind, refill)
+    session.refill = refill
     with CandleRunLock(roots):
         if refill is not None and _is_file(roots.study / "start.json") \
                 and latest_quality(roots, "final", "final") is not None:
@@ -1147,7 +1212,7 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
             raise RecorderError("a final recheck is allowed only once, after the one final re-collection, when the "
                                 "final check doubles as a risk confirmation and is INVALID with missing candles "
                                 "(prereg 데이터 품질)")
-    if kind in ("recheck", "final", "final_recheck") and (waiting := uncleared_refill_deferrals(roots)):
+    if kind in ("recheck", "final", "final_recheck") and (waiting := uncleared_refill_deferrals(roots, (lo, hi))):
         raise RecorderError(f"refill deferrals not cleared ({[w['file'] for w in waiting]}): the {kind} check stays "
                             "pending; collect the range again and run lt-fwd2-refill-clear (9.1, decision Y7)")
     if kind == "final" and cal is not None and final_collection_state(roots, cal) == FINAL_REFILL_UNRESOLVED:
@@ -1340,11 +1405,11 @@ def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
     listed = {x["dir"] for f in quality_files(roots, "final", REFILL_DONE) for x in _read_json(f).get("pulls", [])}
     # an outstanding (deferred) refill finished before the final check starts (9.1) is not the final
     # re-collection: the operator's clear record, in the raw request folder outside the study folder, names its
-    # pulls (review 2 MAJOR 3); a clear made after the initial final check does not account for anything
+    # pulls (review 2 MAJOR 3), as do its partial progress records of a range collected in pieces (review 4
+    # MAJOR 1); a record made after the initial final check does not account for anything
     first = latest_quality(roots, "final", "final")
     cutoff = None if first is None else datetime.fromisoformat(first[1]["input_cutoff_utc"])
-    for f in _files(roots.requests / "refills", "cleared_*.json"):
-        doc = _read_json(f)
+    for doc in refill_handling_records(roots):
         if cutoff is None or _parse(doc["cleared_utc"]) < cutoff:
             listed |= set(doc.get("pulls", []))
     return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
@@ -2122,10 +2187,10 @@ def record(roots: Roots, *, now: datetime, code_commit: str, clean: bool,
         if deadline is not None and _now_utc(utcnow()) >= deadline:
             raise RecorderError(f"run limit: {utc_iso(deadline)} passed before the hash file; nothing is published "
                                 "(the retry slot or the next run recovers, 9.2)")
-        manifest = write_daily_hashes(roots, utcnow=utcnow)
+        manifest = write_daily_hashes(roots, utcnow=utcnow, deadline=deadline)
         if hash_mirror is not None:  # outside the study folder before the local publication (review 15)
             written.append(write_publication_intent(roots, manifest, runs, hash_mirror, utcnow=utcnow))
-        marker = commit_run(roots, manifest, runs, utcnow=utcnow)
+        marker = commit_run(roots, manifest, runs, utcnow=utcnow, deadline=deadline)
         written += [manifest, marker]
     if hash_mirror is not None:
         written += mirror_hashes(roots, [manifest, marker], hash_mirror)
@@ -2314,12 +2379,21 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
     return run_file, _create(date_dir / f"end_state_{stamp}.json", _json_bytes(end_doc))
 
 
+def _check_deadline(deadline: datetime | None, t: datetime, what: str) -> None:
+    if deadline is not None and t >= deadline:
+        raise RecorderError(f"run limit: {utc_iso(deadline)} passed before the {what}; nothing is published (the "
+                            "retry slot or the next run recovers, 9.2)")
+
+
 def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
-               utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+               utcnow: Callable[[], datetime] = lambda: datetime.now(UTC), deadline: datetime | None = None
+               ) -> Path:
     """The commit marker (D14): written after the hash file, with the clock read after that write, so its
     `published_utc` is not before the hash file was complete. A run's records count only through a marker; a
-    run that stops before it leaves files that are listed later but never start a run."""
+    run that stops before it leaves files that are listed later but never start a run. With `deadline` (the run
+    limit) no marker is written at or after it (review 4 MAJOR 3)."""
     published = _now_utc(utcnow())
+    _check_deadline(deadline, published, "commit marker")
     doc: dict[str, Any] = {"schema": SCHEMA, "study": ddc.STUDY_ID, "manifest": _rel(manifest, roots),
            "manifest_sha256": sha256_file(manifest), "runs": runs, "published_utc": utc_iso(published)}
     if not runs:  # an execution that wrote only quality checks (e.g. a Monday check after 03:30): no run is committed
@@ -2453,11 +2527,14 @@ def unlisted_files(roots: Roots) -> list[Path]:
     return sorted(p for p in out if _rel(p, roots) not in listed)
 
 
-def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Path:
+def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda: datetime.now(UTC),
+                       deadline: datetime | None = None) -> Path:
     """The daily hash file. Files are listed and hashed first, then the clock is read for its date and
-    `created_utc`. G1 credit comes from the commit marker written after it (commit_run, D14)."""
+    `created_utc`. G1 credit comes from the commit marker written after it (commit_run, D14). With `deadline`
+    no hash file is written at or after it, however long the hashing took (review 4 MAJOR 3)."""
     files = [{"path": _rel(p, roots), "sha256": sha256_file(p)} for p in unlisted_files(roots)]
     now = _now_utc(utcnow())
+    _check_deadline(deadline, now, "hash file")
     doc = {"schema": SCHEMA, "study": ddc.STUDY_ID, "mode": roots.mode, "date": utc_iso(_day0(now)),
            "created_utc": utc_iso(now), "files": files}
     return _create(roots.study / "hashes" / now.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",

@@ -10,6 +10,7 @@
     lt-fwd2-status    --mode M [--hash-mirror DIR] [--json]           alerts; exit 2 when there is one
     lt-fwd2-report    --mode M (--interim 90|180|270 | --final)       reports (offline, create-new)
     lt-fwd2-hold      --mode M --candidate DDC --reason TEXT --interpretations FILE   user hold (D18)
+    lt-fwd2-refill-clear --mode M [--deferral NAME [--pull DIR]... --note TEXT [--partial]]   manual (Y7)
 
 --dry-run prints what the step would request or write and does neither. A live step sends only GET requests to
 the public endpoints /v1/orderbook and /v1/candles/*, each through the LT-FWD-02 admission device and day budget
@@ -141,8 +142,19 @@ def _collect_lines(roots: rec.Roots, plans: list[dict[str, Any]], kind: str, max
     return out
 
 
+def _fixture_source(args: argparse.Namespace) -> bool | None:
+    """True for the synthetic source; None (refused) for --mode fixture with a live source: fixture mode is
+    offline and its folders are outside the real budget and lock (review 4 BLOCKER 1)."""
+    if args.mode == "fixture" and args.source != "fixture":
+        print("refused: --mode fixture runs only with --source fixture (offline); nothing requested")
+        return None
+    return args.source == "fixture"
+
+
 def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
-    fixture = args.source == "fixture"
+    fixture = _fixture_source(args)
+    if fixture is None:
+        return 1
     roots = _roots(args, settings, "fixture" if fixture else args.mode)
     now = datetime.now(UTC)
     if (args.refill_start is None) != (args.refill_end is None) or (args.refill_start and args.readiness) \
@@ -169,7 +181,9 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_daily(args: argparse.Namespace, settings: Any) -> int:
-    fixture = args.source == "fixture"
+    fixture = _fixture_source(args)
+    if fixture is None:
+        return 1
     roots = _roots(args, settings, "fixture" if fixture else args.mode)
     now = datetime.now(UTC)
     commit, clean = _git_state()
@@ -228,7 +242,7 @@ def cmd_refill_clear(args: argparse.Namespace, settings: Any) -> int:
         _print(lines)
         return 0
     path = rec.clear_refill_deferral(roots, args.deferral, pulls=args.pull or [], note=args.note or "",
-                                     now=datetime.now(UTC))
+                                     now=datetime.now(UTC), partial=args.partial)
     _print(lines + [f"  wrote {path}"])
     return 0
 
@@ -370,6 +384,8 @@ def register(sub: Any) -> None:
     p.add_argument("--deferral", default=None, help="the deferred_<stamp>_<kind>.json name to clear (omit: list)")
     p.add_argument("--pull", action="append", help="a refill pull directory that answers it (repeatable)")
     p.add_argument("--note", default=None, help="what was collected again, or why nothing is needed")
+    p.add_argument("--partial", action="store_true", help="a range collected in pieces: record this piece's "
+                                                          "pulls without clearing (the last piece clears)")
     roots_args(p)
     p.set_defaults(func=cmd_refill_clear)
     p = sub.add_parser("lt-fwd2-plan", help="LT-FWD-02: the day's request plan and budget (offline, read-only)")

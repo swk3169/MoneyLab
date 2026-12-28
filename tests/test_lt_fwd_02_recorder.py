@@ -15,6 +15,7 @@ from moneylab.cli import build_parser
 from moneylab.core.exceptions import ProviderError
 from moneylab.core.http import HttpClient
 from moneylab.providers.upbit import lt_fwd_02_recorder as rec
+from moneylab.providers.upbit.candles import UpbitCandleClient
 from moneylab.providers.upbit.endpoints import REST_BASE_URL
 
 DAY = timedelta(days=1)
@@ -326,6 +327,54 @@ def test_refill_priority_follows_the_pending_confirmation_window(tmp_path, monke
     clk = Clock(datetime(2026, 6, 25, 5, 30, tzinfo=UTC))
     with pytest.raises(rec.RecorderError, match="admits other"):  # the client must carry the same priority
         rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=inside)
+    st.risk_check = rec.utc_iso(monday)
+    with pytest.raises(rec.RecorderError, match="confirmation is pending"):  # option (a): ordinary refills wait
+        rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=outside)
+    assert not ro.requests.exists() and not ro.candles.exists()  # refused before any record or request
+    st.risk = lf.RISK_NONE
+    st.risk_check = None
+    assert rec.pending_risk_windows(ro) == []
+    rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=outside)
+
+
+def test_an_ordinary_deferral_blocks_only_the_checks_it_overlaps(tmp_path):
+    ro = roots(tmp_path)
+    cal = lf.Calendar(R_DAY)
+    lo, hi = dev.weekly_window(cal, dev.first_weekly_monday(cal))
+    t = hi + 2 * DAY + timedelta(hours=16, minutes=10)
+    _fill(ro, t - timedelta(hours=1), rec.DAY_BUDGET)
+    with pytest.raises(rec.BudgetDeferred):
+        rec.RequestBudget(ro, utcnow=lambda: t).admit("other", 4, refill=(hi + DAY, hi + 2 * DAY))
+    assert len(rec.uncleared_refill_deferrals(ro)) == 1
+    assert rec.uncleared_refill_deferrals(ro, (lo, hi)) == []  # that Monday's recheck does not wait for it
+    assert len(rec.uncleared_refill_deferrals(ro, dev.final_window(cal))) == 1  # the final check does
+
+
+def test_collect_takes_only_an_admitted_client_of_its_own_roots(tmp_path):
+    ro, other = roots(tmp_path), roots(tmp_path / "elsewhere")
+    t = datetime(2026, 6, 10, 2, 20, tzinfo=UTC)
+    clk = Clock(t)
+    plain = UpbitCandleClient(HttpClient("https://example.invalid", session=rec.fixture_candle_session(t)),
+                              max_retries=0, sleep=clk.sleep, utcnow=clk.now)
+    with pytest.raises(rec.RecorderError, match="admission device"):  # review 4 MAJOR 2
+        rec.collect(plain, ro, now=t, max_pages=2, utcnow=clk.now)
+    with pytest.raises(rec.RecorderError, match="budget is"):
+        rec.collect(candle_client(other, "daily", clk), ro, now=t, max_pages=2, utcnow=clk.now)
+    assert not ro.candles.exists() and not ro.requests.exists()
+
+
+def test_fixture_mode_never_sends_a_real_request(tmp_path, capsys):
+    ro = roots(tmp_path)
+    with pytest.raises(rec.RecorderError, match="fixture mode is offline"):  # review 4 BLOCKER 1
+        rec.admitted_candle_client(ro, "other", timeout=5, user_agent="t", utcnow=lambda: R_DAY, deadline=None)
+    parser = build_parser()
+    common = ["--raw-root", str(tmp_path / "raw"), "--processed-root", str(tmp_path / "p")]
+    for argv in (["lt-fwd2-collect", "--mode", "fixture", "--readiness", "2026-06-10", *common],
+                 ["lt-fwd2-daily", "--mode", "fixture", *common]):
+        args = parser.parse_args(argv)
+        assert args.func(args, None) == 1
+    assert capsys.readouterr().out.count("--mode fixture runs only with --source fixture") == 2
+    assert not (tmp_path / "raw").exists() and not (tmp_path / "p").exists()
 
 
 def _refill_pull(ro, at, rng):
@@ -357,7 +406,7 @@ def test_refill_deferral_waits_for_the_operator_clear(tmp_path):
         rec.clear_refill_deferral(ro, first, pulls=pulls, note=" ", now=t + DAY)
     with pytest.raises(rec.RecorderError, match="no refill deferral"):
         rec.clear_refill_deferral(ro, "deferred_x.json", pulls=pulls, note="x", now=t + DAY)
-    with pytest.raises(rec.RecorderError, match="not a finished pull"):
+    with pytest.raises(rec.RecorderError, match="not a complete pull"):
         rec.clear_refill_deferral(ro, first, pulls=["day_KRW-BTC_20260611T000000Z"], note="x", now=t + DAY)
     rec.clear_refill_deferral(ro, first, pulls=pulls, note="collected again 2026-06-11", now=t + DAY)
     with pytest.raises(rec.RecorderError, match="already cleared"):
@@ -551,6 +600,30 @@ def test_run_limit_stops_before_publication(tmp_path):
     assert len(list((ro.study / "hashes").glob("**/published_*.json"))) == 1  # only the normal run's
 
 
+def test_the_run_limit_holds_through_hashing_and_publication(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    daily(ro, j0, enforce=False)
+    hashes = ro.study / "hashes"
+    before = sorted(hashes.glob("**/*.json"))
+    late = j0 + DAY + timedelta(hours=3)
+    (ro.study / "holds").mkdir(parents=True, exist_ok=True)
+    (ro.study / "holds" / "x.json").write_text("{}", encoding="utf-8")  # an unlisted file to hash
+    with pytest.raises(rec.RecorderError, match="before the hash file"):  # the hashing took past the limit
+        rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late)
+    manifest = rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late + timedelta(seconds=1))
+    with pytest.raises(rec.RecorderError, match="before the commit marker"):  # review 4 MAJOR 3
+        rec.commit_run(ro, manifest, [], utcnow=lambda: late + timedelta(seconds=1), deadline=late)
+    assert not [f for f in sorted(hashes.glob("**/published_*.json")) if f not in before]
+    seen = []
+    real = rec.commit_run
+    monkeypatch.setattr(rec, "commit_run", lambda *a, **k: (seen.append(k.get("deadline")), real(*a, **k))[1])
+    clk = Clock(late + timedelta(minutes=1), tick=timedelta(milliseconds=1))
+    rec.record(ro, now=clk.t, code_commit=COMMIT, clean=False, utcnow=clk.now, deadline=late + rec.RUN_LIMIT)
+    assert seen == [late + rec.RUN_LIMIT]  # record passes its deadline to the publication steps
+
+
 def test_ddc_state_after_recovery_equals_the_uninterrupted_run(tmp_path):
     cal = lf.Calendar(R_DAY)
     ends = {}
@@ -649,6 +722,36 @@ def test_an_outstanding_refill_after_the_final_collection_time_is_accounted(tmp_
     rec.clear_refill_deferral(ro, w["file"], pulls=[o["dir"] for o in out], note="outstanding refill", now=clk.t)
     assert rec.unaccounted_final_refills(ro, cal) == []  # the operator's clear accounts for it (R2 MAJOR 3)
     assert rec.final_collection_state(ro, cal) is None
+
+
+def test_a_deferred_refill_collected_in_pieces_after_the_final_collection_time(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    mirror = tmp_path / "mirror"
+    now = cal.j0 + rec.FINAL_AFTER + timedelta(hours=1)
+    clk = Clock(now, tick=timedelta(milliseconds=1))
+    a, b, c = cal.j0 + 10 * DAY, cal.j0 + 11 * DAY, cal.j0 + 12 * DAY
+    _fill(ro, now - DAY - timedelta(minutes=5), rec.DAY_BUDGET)
+    with pytest.raises(rec.BudgetDeferred):
+        rec.RequestBudget(ro, utcnow=lambda: now - DAY).admit("other", 4, refill=(a, c))
+    (w,) = rec.uncleared_refill_deferrals(ro)
+    first = [o["dir"] for o in rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5,
+                                           utcnow=clk.now, refill=(a, b), hash_mirror=mirror)]
+    assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED
+    with pytest.raises(rec.RecorderError, match="at least one pull"):
+        rec.clear_refill_deferral(ro, w["file"], pulls=[], note="piece", now=clk.t, partial=True)
+    rec.clear_refill_deferral(ro, w["file"], pulls=first, note="piece 1 of 2", now=clk.t, partial=True)
+    assert rec.final_collection_state(ro, cal) is None  # the progress record accounts for piece 1 (R4 MAJOR 1)
+    assert len(rec.uncleared_refill_deferrals(ro)) == 1  # ... and the deferral still waits
+    later = clk.t + timedelta(minutes=10)
+    clk2 = Clock(later, tick=timedelta(milliseconds=1))
+    second = [o["dir"] for o in rec.collect(candle_client(ro, "other", clk2), ro, now=later, max_pages=5,
+                                            utcnow=clk2.now, refill=(b, c), hash_mirror=mirror)]
+    rec.clear_refill_deferral(ro, w["file"], pulls=second, note="piece 2 of 2", now=clk2.t)
+    assert rec.unaccounted_final_refills(ro, cal) == [] and rec.uncleared_refill_deferrals(ro) == []
+    with pytest.raises(rec.RecorderError, match="already cleared"):
+        rec.clear_refill_deferral(ro, w["file"], pulls=second, note="more", now=clk2.t, partial=True)
 
 
 def test_the_regular_slot_runs_once(tmp_path):
