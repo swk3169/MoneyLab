@@ -714,3 +714,14 @@ def test_a_study_row_without_its_required_mirror_copy_is_not_ok(data, tmp_path, 
         assert day.mirror == "missing copy" and day.why_not == ["mirror: missing copy (required in study mode)"]
         trial_day = _one_day(data, mirror)
         assert trial_day.mirror == "missing copy" and trial_day.counts  # trial: the mirror came later; unchanged
+
+
+def test_a_study_row_with_no_mirror_configured_is_not_ok(data, monkeypatch):
+    # PR #84 follow-up: the case where no mirror is given at all (D22 requires one in study mode)
+    make_day(data, "2026-12-25")
+    monkeypatch.setitem(dash.STUDY_DIRS, "study", "lt_fwd_01-trial")  # the synthetic folder, read as a study
+    (day,) = dash.collect(data, "study", None, CODE)["days"]
+    assert day.mirror == "no mirror" and day.why_not == ["mirror: no mirror (required in study mode)"]
+    assert not day.counts
+    trial_day = _one_day(data)  # trial: no mirror is allowed and still counts
+    assert trial_day.mirror == "no mirror" and trial_day.counts
