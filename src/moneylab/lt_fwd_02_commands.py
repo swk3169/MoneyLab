@@ -27,8 +27,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import requests
-
 from moneylab.backtest import lt_fwd as lf
 from moneylab.backtest import lt_fwd_ddc as ddc
 from moneylab.backtest import lt_fwd_eval as ev
@@ -117,7 +115,7 @@ def cmd_snapshot(args: argparse.Namespace, settings: Any) -> int:
         out = rec.snapshot_window(client, roots, utcnow=utcnow, sleep=sleep)
     else:
         client = HttpClient(REST_BASE_URL, timeout=settings.http_timeout, retries=0, user_agent=settings.user_agent,
-                            session=requests.Session())  # no retry adapter: one request per slot
+                            session=rec.NoRedirectSession())  # no retry adapter, no redirect: one request per slot
         out = rec.snapshot_window(client, roots, utcnow=lambda: datetime.now(UTC), sleep=time.sleep)
     for m in out:
         print(f"  {m['received_utc']} status {m['status_code']} valid {m['valid']} "

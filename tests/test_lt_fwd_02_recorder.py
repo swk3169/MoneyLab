@@ -10,6 +10,7 @@ from requests.structures import CaseInsensitiveDict
 
 from moneylab.backtest import lt_fwd as lf
 from moneylab.backtest import lt_fwd_ddc as ddc
+from moneylab.backtest import lt_fwd_ddc_eval as dev
 from moneylab.cli import build_parser
 from moneylab.core.exceptions import ProviderError
 from moneylab.core.http import HttpClient
@@ -136,6 +137,21 @@ def test_snapshot_429_and_sec0_fail_the_slot_and_move_on(tmp_path):
     assert [r["remaining_sec"] for r in res] == [5, 0, 4]
 
 
+def test_a_restarted_snapshot_never_reuses_a_claimed_slot(tmp_path):
+    ro = roots(tmp_path)
+
+    def window(start, slots=rec.SNAPSHOT_SLOTS):
+        clk = Clock(start)
+        session = BookSession(clk, statuses=[429, 429, 429])
+        rec.snapshot_window(HttpClient(REST_BASE_URL, session=session), ro, utcnow=clk.now, sleep=clk.sleep,
+                            attempts_at=slots)
+        return [t.second for t in session.calls]
+    assert window(datetime(2026, 6, 10, 0, 59, 25, tzinfo=UTC), (30,)) == [30]  # 429 at :30, then the process stops
+    assert window(datetime(2026, 6, 10, 0, 59, 35, tzinfo=UTC)) == [50]  # restarted: not :30 again, not :10 (MAJOR 6)
+    assert window(datetime(2026, 6, 10, 0, 59, 55, tzinfo=UTC)) == []
+    assert len(requests_of(ro, R_DAY)) == 2
+
+
 @pytest.mark.parametrize("status", [401, 403, 451])
 def test_snapshot_stops_at_once_on_401_403_451(tmp_path, status):
     with pytest.raises(rec.RecorderError, match=str(status)):
@@ -188,6 +204,36 @@ def test_429_or_sec0_ends_the_run_without_retry(tmp_path, answers, first_error):
     with pytest.raises(rec.RateLimited):
         c.fetch_page("KRW-BTC", "day", count=2)
     assert len(stub.calls) == 1  # never retried or resent in the run
+
+
+def test_admission_spacing_holds_across_runs(tmp_path):
+    ro = roots(tmp_path)
+    clk = Clock(datetime(2026, 6, 10, 2, 20, tzinfo=UTC))
+    first = CandleSession(clk, [])
+    c = candle_client(ro, "daily", clk, inner=first)
+    for _ in range(2):
+        c.fetch_page("KRW-BTC", "hour", count=2)
+    second = CandleSession(clk, [])  # a new run right after: its own client, limiter and gap
+    candle_client(ro, "other", clk, inner=second).fetch_page("KRW-BTC", "hour", count=2)
+    times = [t for t, _ in first.calls + second.calls]
+    assert times[2] - times[1] >= timedelta(seconds=rec.CANDLE_MIN_GAP)  # MAJOR 2
+    assert times[2] - times[0] >= timedelta(seconds=1)  # window (2, 1.0) over both runs
+
+
+def test_no_redirect_is_followed(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    clk = Clock(datetime(2026, 6, 10, 2, 20, tzinfo=UTC))
+    seen = []
+
+    class Stub(CandleSession):
+        def request(self, method, url, params=None, **kw):  # type: ignore[override]
+            seen.append(kw.get("allow_redirects"))
+            return super().request(method, url, params, **kw)
+    candle_client(ro, "daily", clk, inner=Stub(clk, [])).fetch_page("KRW-BTC", "day", count=2)
+    got = {}
+    monkeypatch.setattr(requests.Session, "request", lambda self, m, u, *a, **kw: got.update(kw))
+    rec.NoRedirectSession().request("GET", "https://example.invalid/v1/orderbook")
+    assert seen == [False] and got["allow_redirects"] is False  # MAJOR 5
 
 
 def test_admission_checks_the_run_limit_and_blocked_windows(tmp_path):
@@ -261,19 +307,59 @@ def test_collect_is_deferred_before_any_request(tmp_path):
     assert list((ro.requests / "2026-06-10").glob("deferred_*_daily.json"))
 
 
-def test_refill_priority_follows_a_pending_risk_stop(tmp_path, monkeypatch):
+def test_refill_priority_follows_the_pending_confirmation_window(tmp_path, monkeypatch):
     ro = roots(tmp_path)
-    rng = (R_DAY, R_DAY + DAY)
+    cal = lf.Calendar(R_DAY)
+    monday = dev.first_weekly_monday(cal)
+    lo, hi = dev.weekly_window(cal, monday)
+    inside, outside = (lo, lo + DAY), (hi + DAY, hi + 2 * DAY)
     assert rec.request_kind(ro) == "daily" and rec.request_kind(ro, readiness=R_DAY) == "other"
-    assert rec.request_kind(ro, refill=rng) == "other"
+    assert rec.request_kind(ro, refill=inside) == "other"
     rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
     st = ddc.initial_state(ddc.CANDIDATE, "E0")
-    st.risk = lf.RISK_STOP_PENDING
+    st.risk, st.risk_check = lf.RISK_STOP_PENDING, rec.utc_iso(monday)
     monkeypatch.setattr(rec, "_candidate_states", lambda r: {ddc.CANDIDATE: ("2026-06-20T00:00:00Z", st)})
-    assert rec.request_kind(ro, refill=rng) == "risk_refill"
+    assert rec.request_kind(ro, refill=inside) == "risk_refill"
+    assert rec.request_kind(ro, refill=outside) == "other"  # unrelated dates do not take its priority (MAJOR 4)
+    st.risk_check = "final"
+    assert rec.request_kind(ro, refill=outside) == "risk_refill"  # the final window covers every date
     clk = Clock(datetime(2026, 6, 25, 5, 30, tzinfo=UTC))
     with pytest.raises(rec.RecorderError, match="admits other"):  # the client must carry the same priority
-        rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
+        rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=inside)
+
+
+def test_a_deferred_risk_refill_keeps_its_room_and_stays_pending(tmp_path):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 16, 0, tzinfo=UTC)  # after the retry slot: no snapshot or daily room kept
+    rng = (R_DAY - 3 * DAY, R_DAY - DAY)
+    b = rec.RequestBudget(ro, utcnow=lambda: t)
+    with pytest.raises(rec.BudgetDeferred):
+        b.admit("risk_refill", rec.DAY_BUDGET + 1, refill=rng)
+    (pending,) = rec.pending_refills(ro)
+    assert pending["refill"] == [rec.utc_iso(rng[0]), rec.utc_iso(rng[1])] and pending["request_kind"] == "risk_refill"
+    used = b.used(t)
+    assert b.reserved_above("other", t, used) == rec.DAY_BUDGET + 1  # other refills wait behind it (MAJOR 4)
+    assert b.reserved_above("risk_refill", t, used) == 0
+    with pytest.raises(rec.BudgetDeferred):
+        rec.RequestBudget(ro, utcnow=lambda: t + timedelta(minutes=5)).admit(  # deferred again: one pending record
+            "risk_refill", rec.DAY_BUDGET + 1, refill=rng)
+    assert len(rec.pending_refills(ro)) == 1
+    clk = Clock(datetime(2026, 6, 11, 5, 30, tzinfo=UTC))  # the next UTC day: the refill is collected
+    rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
+    assert rec.pending_refills(ro) == []
+
+
+def test_a_pending_refill_keeps_the_final_check_waiting(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    now = cal.j0 + rec.FINAL_AFTER + DAY
+    rng = (cal.j0, cal.j0 + DAY)
+    with pytest.raises(rec.BudgetDeferred):
+        rec.RequestBudget(ro, utcnow=lambda: now).admit("other", rec.DAY_BUDGET + 1, refill=rng)
+    with pytest.raises(rec.RecorderError, match="deferred refill"):  # 9.1: the check stays pending (MAJOR 3)
+        rec.write_quality(ro, "final", now=now, cal=cal)
+    assert not (ro.study / "quality" / "final").exists()
 
 
 def test_day_plan_fits_the_budget(tmp_path):
@@ -387,6 +473,42 @@ def test_regular_slot_failure_leaves_no_records_and_the_retry_records(tmp_path):
     assert run["cells"]["DDC/E0"]["decision"]["result"] == lf.INPUT_MISSING
     with pytest.raises(rec.RecorderError, match="retry slot"):
         daily(ro, d1, at=timedelta(hours=14, minutes=40))
+
+
+def test_sec0_on_the_last_page_fails_the_regular_run(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    start = j0 + timedelta(hours=2, minutes=20)
+
+    class LastSecZero(requests.Session):
+        def __init__(self, last=None):
+            super().__init__()
+            self.inner, self.n, self.last = rec.fixture_candle_session(start), 0, last
+
+        def request(self, method, url, *a, **kw):  # type: ignore[override]
+            r = self.inner.request(method, url, *a, **kw)
+            self.n += 1
+            if self.n == self.last:  # a good last page that still says sec=0
+                r.headers["Remaining-Req"] = "group=candles; min=1800; sec=0"
+            return r
+    count, cro, cclk = LastSecZero(), roots(tmp_path / "count"), Clock(start, tick=timedelta(milliseconds=1))
+    rec.collect(candle_client(cro, "daily", cclk, inner=count), cro, now=start, max_pages=2, utcnow=cclk.now)
+    clk = Clock(start, tick=timedelta(milliseconds=1))
+    out = rec.daily_run(ro, lambda k, dl: candle_client(ro, k, clk, inner=LastSecZero(count.n), deadline=dl), now=clk.t,
+                        code_commit=COMMIT, clean=False, max_pages=2, utcnow=clk.now)
+    assert "sec=0" in out["collect_error"] and out["written"] == []  # MAJOR 1: the retry slot stays open
+    assert rec.daily_slot(ro, j0 + timedelta(hours=14, minutes=20)) == "retry"
+
+
+@pytest.mark.parametrize("status", [401, 403, 451])
+def test_the_retry_slot_stops_on_401_403_451(tmp_path, status):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    with pytest.raises(rec.RecorderError, match=str(status)):  # MAJOR 7: no records on top of a stop status
+        daily(ro, j0, at=timedelta(hours=14, minutes=20), answers=[(status, "5")])
+    assert not (ro.study / "records").exists() or not list((ro.study / "records").rglob("run_*.json"))
 
 
 def test_run_limit_stops_before_publication(tmp_path):
