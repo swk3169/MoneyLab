@@ -1302,6 +1302,13 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
                                 "rechecked (stop rule 1)")
         if kind == "recheck" and quality_files(roots, label, "recheck"):
             raise RecorderError(f"the weekly check of {label} was already rechecked once")
+        if kind == "recheck" and weekly is not None and weekly[1].get("refillable") and not refill_pulls_since(
+                roots, datetime.fromisoformat(weekly[1]["input_cutoff_utc"]), (lo, hi)):
+            # 9.1: the one re-collection counts through a recheck after its requests finished; the operator
+            # still chooses the ranges (option B), but a recheck of unchanged data would use it up for nothing
+            raise RecorderError(f"the weekly check of {label} is INVALID with refillable gaps and no complete "
+                                "refill pull overlapping its window was made after it: collect again first "
+                                "(lt-fwd2-collect --refill-start/--refill-end), then recheck (9.1)")
     else:
         if cal is None:
             raise RecorderError("the final check needs the study calendar")
@@ -1372,6 +1379,20 @@ def final_recheck_pulls(pulls: list[ev.PullData], first: dict[str, Any], done: d
     and the names of every other pull left out (review 6 MAJOR 2)."""
     allowed = {x["dir"] for x in first["inputs"]} | {x["dir"] for x in done["pulls"]}
     return [p for p in pulls if p.dir in allowed], sorted(p.dir for p in pulls if p.dir not in allowed)
+
+
+def refill_pulls_since(roots: Roots, t: datetime, window: tuple[datetime, datetime]) -> list[str]:
+    """Complete refill pulls of this study created at or after `t` whose requested range overlaps `window`."""
+    out = []
+    for d in _subdirs(roots.candles):
+        if _PULL_DIR.match(d.name) is None or _pull_created(d.name) < t or not _pull_complete(d):
+            continue
+        head = _read_json(d / PULL_FILE)
+        if head.get("origin") != REFILL_ORIGIN:
+            continue
+        if _parse(head["requested_start"]) < window[1] and window[0] < _parse(head["requested_end"]):
+            out.append(d.name)
+    return out
 
 
 def recheck_lost_inputs(roots: Roots, have: dict[str, str]) -> list[str]:
