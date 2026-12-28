@@ -512,9 +512,11 @@ def test_the_final_check_and_rechecks_are_serialized(tmp_path):
         with pytest.raises(rec.RecorderError, match="another candle run"):
             rec.write_quality(ro, "final", now=now, cal=cal)
     monday = dev.first_weekly_monday(cal)
-    with rec.StudyLock(ro):  # another recheck (or a record run) is running (review 11 MAJOR 2)
-        with pytest.raises(rec.RecorderError, match="another record run"):
-            rec.write_quality(ro, "recheck", now=monday + DAY, cal=cal, monday=monday)
+    held = rec.StudyLock(ro).path  # another process's recheck (or record run) is running (review 11 MAJOR 2)
+    held.write_text("{}", encoding="utf-8")
+    with pytest.raises(rec.RecorderError, match="another record run"):
+        rec.write_quality(ro, "recheck", now=monday + DAY, cal=cal, monday=monday)
+    held.unlink()
     assert not rec.CandleRunLock(ro).path.exists() and not (ro.study / "record.lock").exists()
 
 
@@ -523,6 +525,47 @@ def test_an_overlapping_snapshot_process_stops_after_the_others_success(tmp_path
     monkeypatch.setattr(rec, "has_valid_snapshot", lambda r, d: next(answers, True))
     out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
     assert out == [] and session.calls == []  # review 11 MINOR 1: nothing sent after the success
+
+
+def test_weekly_checks_share_the_study_lock_reentrantly(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    monday = dev.first_weekly_monday(cal)
+    lock = rec.StudyLock(ro)  # review 12 MAJOR 1
+    lock.path.parent.mkdir(parents=True, exist_ok=True)
+    lock.path.write_text("{}", encoding="utf-8")  # another process holds it
+    with pytest.raises(rec.RecorderError, match="another record run"):
+        rec.write_quality(ro, "weekly", now=monday + rec.QUALITY_AFTER, cal=cal, monday=monday)
+    lock.path.unlink()
+    with rec.StudyLock(ro):  # our own record run: the weekly check inside it reuses the lock
+        with rec.StudyLock(ro):
+            assert lock.path.exists()
+        assert lock.path.exists()
+    assert not lock.path.exists()
+
+
+def test_a_non_deferred_refill_after_the_final_collection_time_is_accounted(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    now = cal.j0 + rec.FINAL_AFTER + timedelta(hours=1)
+    clk = Clock(now, tick=timedelta(milliseconds=1))
+    rng = (cal.j0 + 10 * DAY, cal.j0 + 12 * DAY)
+    out = rec.collect(candle_client(ro, "other", clk), ro, now=now, max_pages=5, utcnow=clk.now, refill=rng,
+                      hash_mirror=tmp_path / "mirror")  # fits the budget: never deferred (review 12 MAJOR 2)
+    assert rec.uncleared_refill_deferrals(ro) == []
+    assert rec.unaccounted_final_refills(ro, cal) == []  # the run's own outstanding record explains it
+    assert rec.final_collection_state(ro, cal) is None
+    (doc,) = [d for d in rec.refill_handling_records(ro) if d["kind"] == "outstanding_refill"]
+    assert set(doc["pulls"]) == {o["dir"] for o in out}
+
+
+def test_a_snapshot_reserved_after_anothers_success_is_not_sent(tmp_path, monkeypatch):
+    answers = iter([False, False, True])  # entry, slot check, then success appears before the send
+    monkeypatch.setattr(rec, "has_valid_snapshot", lambda r, d: next(answers, True))
+    out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
+    assert out == [] and session.calls == []  # review 12 MINOR 1
 
 
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
@@ -947,7 +990,8 @@ def test_an_outstanding_refill_after_the_final_collection_time_is_accounted(tmp_
     out = rec.collect(candle_client(ro, "other", clk), ro, now=now, max_pages=5, utcnow=clk.now, refill=rng,
                       hash_mirror=mirror)
     assert rec.refill_pulls_after(ro, cal.j0 + rec.FINAL_AFTER)  # a refill pull after the threshold ...
-    assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED  # ... unexplained until cleared
+    assert rec.final_collection_state(ro, cal) is None  # ... explained by the run's own record (R12 MAJOR 2)
+    assert rec.uncleared_refill_deferrals(ro)  # the deferral itself still waits for the operator's clear
     (w,) = rec.uncleared_refill_deferrals(ro)
     rec.clear_refill_deferral(ro, w["file"], pulls=[o["dir"] for o in out], note="outstanding refill", now=clk.t)
     assert rec.unaccounted_final_refills(ro, cal) == []  # the operator's clear accounts for it (R2 MAJOR 3)
@@ -968,7 +1012,7 @@ def test_a_deferred_refill_collected_in_pieces_after_the_final_collection_time(t
     (w,) = rec.uncleared_refill_deferrals(ro)
     first = [o["dir"] for o in rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5,
                                            utcnow=clk.now, refill=(a, b), hash_mirror=mirror)]
-    assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED
+    assert rec.final_collection_state(ro, cal) is None  # the run's own outstanding record (R12 MAJOR 2)
     with pytest.raises(rec.RecorderError, match="at least one pull"):
         rec.clear_refill_deferral(ro, w["file"], pulls=[], note="piece", now=clk.t, partial=True)
     rec.clear_refill_deferral(ro, w["file"], pulls=first, note="piece 1 of 2", now=clk.t, partial=True)

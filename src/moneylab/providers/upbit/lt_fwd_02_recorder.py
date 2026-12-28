@@ -433,7 +433,26 @@ def uncleared_refill_deferrals(roots: Roots, window: tuple[datetime, datetime] |
 def refill_handling_records(roots: Roots) -> list[dict[str, Any]]:
     """Every clear record and partial progress record of the operator (raw request folder, outside the study)."""
     base = roots.requests / "refills"
-    return [_read_json(f) for f in [*_files(base, "cleared_*.json"), *_files(base, "progress_*.json")]]
+    return [_read_json(f) for f in [*_files(base, "cleared_*.json"), *_files(base, "progress_*.json"),
+                                    *_files(base, "outstanding_*.json")]]
+
+
+def write_outstanding_record(roots: Roots, run_start: datetime, refill: tuple[datetime, datetime],
+                             now: datetime) -> Path:
+    """An ordinary (outstanding) refill run after the final-collection time and before the initial final check
+    (9.1: outstanding re-collections finish before the final check) records the pulls it made, so the
+    final-refill accounting explains them whether or not the refill was ever deferred (review 12 MAJOR 2).
+    The run holds the candle lock, which the final checks also take, so every refill pull created since the
+    run started is this run's. Complete pulls are listed as pulls, known failed attempts as failed_pulls; an
+    unreadable pull.json is not listed (fail closed: the user reconciles)."""
+    dirs = refill_pulls_after(roots, run_start)
+    done = [d for d in dirs if _pull_complete(roots.candles / d)]
+    failed = [d for d in dirs if d not in done and failed_attempt(roots.candles / d)]
+    t = _now_utc(now)
+    return _create_plain(roots.requests / "refills" / f"outstanding_{_stamp(t)}.json", _json_bytes(
+        {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "outstanding_refill", "deferral": None,
+         "refill": [utc_iso(refill[0]), utc_iso(refill[1])], "pulls": sorted(done), "failed_pulls": sorted(failed),
+         "note": "recorded by the refill run itself (before the initial final check)", "cleared_utc": utc_iso(t)}))
 
 
 def failed_attempt(d: Path) -> bool:
@@ -675,6 +694,9 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
             60 * 1_000_000 - SNAPSHOT_MARGIN // timedelta(microseconds=1)):
         budget.result(req, "snapshot", None, None, "not sent: past 00:59 less the Y15 margin")
         raise SnapshotTooLate(f"{utc_iso(sent)}: past 00:59:58 UTC (Y15); not sent")
+    if has_valid_snapshot(roots, sent):  # another process stored one meanwhile: stop after success (9.2)
+        budget.result(req, "snapshot", None, None, "not sent: the date has a valid snapshot")
+        raise SnapshotTooLate(f"{utc_iso(sent)}: the date already has a valid snapshot (review 12 MINOR 1); not sent")
     meta: dict[str, Any] = {"schema": SCHEMA, "kind": "orderbook_snapshot", "mode": roots.mode,
                             "url": ORDERBOOK_PATH, "params": {"markets": lf.MARKET}, "sent_utc": utc_iso(sent),
                             "body_sha256": None, "parsed": None, "parse_error": None, "valid": False,
@@ -1036,18 +1058,25 @@ def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_page
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": REFILL_RESERVED, "reserved_utc": utc_iso(now),
              "range": [utc_iso(refill[0]), utc_iso(refill[1])]}))
     out = []
-    for p in plans:
-        pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
-                                    provenance=provenance,
-                                    origin=f"{ddc.STUDY_ID} {'refill' if refill else ('readiness' if readiness else 'collect')}", max_pages=max_pages,
-                                    utcnow=utcnow)
-        out.append({"interval": p["interval"], "dir": store.dir.name, "candles": len(pull.candles)})
-    session = getattr(getattr(client, "http", None), "session", None)
-    if isinstance(session, CandleAdmission) and session.ended is not None:
-        # the pages are kept, but a run that saw 429 or sec = 0 is a failed collection (9.1, review 1 MAJOR 1),
-        # with no done record: a final re-collection stopped this way is left unresolved for the user
-        # (FINAL_REFILL_UNRESOLVED, as one stopped by a transport error; review 2 MAJOR 4)
-        raise RateLimited(f"{session.ended} in this run: the collection failed (its pages are kept)")
+    outstanding = (state is None and refill is not None and _is_file(roots.study / "start.json")
+                   and now >= load_start(roots)[1].j0 + FINAL_AFTER)
+    try:
+        for p in plans:
+            pull, store = pull_to_store(client, roots.candles, lf.MARKET, p["interval"], p["start"], p["end"],
+                                        provenance=provenance,
+                                        origin=f"{ddc.STUDY_ID} {'refill' if refill else ('readiness' if readiness else 'collect')}",
+                                        max_pages=max_pages, utcnow=utcnow)
+            out.append({"interval": p["interval"], "dir": store.dir.name, "candles": len(pull.candles)})
+        session = getattr(getattr(client, "http", None), "session", None)
+        if isinstance(session, CandleAdmission) and session.ended is not None:
+            # the pages are kept, but a run that saw 429 or sec = 0 is a failed collection (9.1, review 1 MAJOR
+            # 1), with no done record: a final re-collection stopped this way is left unresolved for the user
+            # (FINAL_REFILL_UNRESOLVED, as one stopped by a transport error; review 2 MAJOR 4)
+            raise RateLimited(f"{session.ended} in this run: the collection failed (its pages are kept)")
+    finally:
+        if outstanding:
+            assert refill is not None
+            write_outstanding_record(roots, now, refill, utcnow())
     if state == FINAL_REFILL_OPEN:
         _create(roots.study / "quality" / "final" / f"{REFILL_DONE}_{_stamp(now)}.json", _json_bytes(
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": REFILL_DONE, "pulls": [
@@ -1262,7 +1291,7 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
         with CandleRunLock(roots), StudyLock(roots):
             return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
                                   code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
-    if kind == "recheck":
+    if kind in ("weekly", "recheck"):  # inside a record run this is the run's own lock (re-entrant)
         with StudyLock(roots):
             return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
                                   code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
@@ -1972,23 +2001,34 @@ def cell_checkpoints(roots: Roots, committed: list[tuple[dict[str, Any], dict[st
     return out
 
 
+_HELD_STUDY_LOCKS: ContextVar[frozenset[Path]] = ContextVar("lt_fwd_02_study_locks", default=frozenset())
+
+
 class StudyLock:
     """One record run per study at a time (D14): a create-new lock file, removed when the run ends. A lock left
-    by a stopped run is not taken over: the operator checks that no run is active and removes it."""
+    by a stopped run is not taken over: the operator checks that no run is active and removes it. Re-entrant in
+    the same context: a weekly check inside a record run uses the run's lock (review 12 MAJOR 1)."""
 
     def __init__(self, roots: Roots):
         self.path = roots.study / "record.lock"
+        self.outer = False
 
     def __enter__(self) -> StudyLock:
+        if self.path in _HELD_STUDY_LOCKS.get():
+            return self
+        self.outer = True
         try:
             _create(self.path, _json_bytes({"pid": os.getpid(), "started_utc": utc_iso(datetime.now(UTC))}))
         except FileExistsError as exc:
             raise RecorderError(f"another record run holds {self.path} (or a stopped run left it): check that "
                                 "no run is active, then remove the file") from exc
+        self.token = _HELD_STUDY_LOCKS.set(_HELD_STUDY_LOCKS.get() | {self.path})
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self.path.unlink(missing_ok=True)
+        if self.outer:
+            _HELD_STUDY_LOCKS.reset(self.token)
+            self.path.unlink(missing_ok=True)
 
 
 # required fields of the four G1 items by status ("일별 기록 항목과 상태 값"); a missing, null or empty field,
