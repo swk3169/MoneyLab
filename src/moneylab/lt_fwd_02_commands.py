@@ -43,19 +43,15 @@ HASH_MIRROR_ENV = "MONEYLAB_LT_FWD2_HASH_MIRROR"  # a folder of its own, not LT-
 
 
 def _roots(args: argparse.Namespace, settings: Any, mode: str) -> rec.Roots:
+    """The data folders. In trial and study mode every command (collection, start record, quality checks,
+    records, holds, reports, status) uses only the configured folders: the request journal, the candle lock, the
+    deferrals and the study start record are found by path, so another --raw-root or --processed-root would be a
+    second budget, lock or study state for the same IP (Y15, review 9 MAJOR 1, review 10 MAJOR 1). Fixture
+    runs and dry runs may point anywhere."""
+    if mode in ("trial", "study") and not getattr(args, "dry_run", False) and (args.raw_root or args.processed_root):
+        raise rec.RecorderError(f"{mode} mode uses the configured data folders: --raw-root / --processed-root are "
+                                "for fixture runs and --dry-run only")
     return rec.Roots(args.raw_root or settings.raw_dir, args.processed_root or settings.processed_dir, mode)
-
-
-def _real_roots_refused(args: argparse.Namespace, real: bool) -> bool:
-    """A real run (live requests, or the trial / study start record) uses only the configured data folders: the
-    request journal, the candle lock and the study start record are found by path, so another --raw-root or
-    --processed-root would be a second budget and lock for the same IP (Y15, review 9 MAJOR 1). Fixture runs and
-    dry runs may point anywhere."""
-    if real and not getattr(args, "dry_run", False) and (args.raw_root or args.processed_root):
-        print("refused: a real run uses the configured data folders; --raw-root / --processed-root are for "
-              "--source fixture (or --mode fixture) and --dry-run only")
-        return True
-    return False
 
 
 def _both(t: datetime) -> str:
@@ -91,8 +87,6 @@ def _client_factory(roots: rec.Roots, settings: Any, fixture: bool, now: datetim
 
 
 def cmd_init(args: argparse.Namespace, settings: Any) -> int:
-    if _real_roots_refused(args, args.mode != "fixture"):
-        return 1
     roots = _roots(args, settings, args.mode)
     r_day = datetime.strptime(args.r_day, "%Y-%m-%d").replace(tzinfo=UTC)
     commit, clean = _git_state()
@@ -107,8 +101,6 @@ def cmd_init(args: argparse.Namespace, settings: Any) -> int:
 
 def cmd_snapshot(args: argparse.Namespace, settings: Any) -> int:
     fixture = args.source == "fixture"
-    if _real_roots_refused(args, not fixture):
-        return 1
     roots = _roots(args, settings, "fixture" if fixture else "study")
     plan = [f"{ddc.STUDY_ID} snapshot ({'SYNTHETIC fixture' if fixture else 'LIVE public REST'})",
             f"  request: GET {REST_BASE_URL}{rec.ORDERBOOK_PATH}?markets={lf.MARKET} (no key, no order, no account)",
@@ -169,7 +161,7 @@ def _fixture_source(args: argparse.Namespace) -> bool | None:
 
 def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
     fixture = _fixture_source(args)
-    if fixture is None or _real_roots_refused(args, not fixture):
+    if fixture is None:
         return 1
     roots = _roots(args, settings, "fixture" if fixture else args.mode)
     now = datetime.now(UTC)
@@ -198,7 +190,7 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
 
 def cmd_daily(args: argparse.Namespace, settings: Any) -> int:
     fixture = _fixture_source(args)
-    if fixture is None or _real_roots_refused(args, not fixture):
+    if fixture is None:
         return 1
     roots = _roots(args, settings, "fixture" if fixture else args.mode)
     now = datetime.now(UTC)

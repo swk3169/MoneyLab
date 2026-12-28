@@ -1302,13 +1302,7 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
                                 "rechecked (stop rule 1)")
         if kind == "recheck" and quality_files(roots, label, "recheck"):
             raise RecorderError(f"the weekly check of {label} was already rechecked once")
-        if kind == "recheck" and weekly is not None and weekly[1].get("refillable") and not refill_pulls_since(
-                roots, datetime.fromisoformat(weekly[1]["input_cutoff_utc"]), (lo, hi)):
-            # 9.1: the one re-collection counts through a recheck after its requests finished; the operator
-            # still chooses the ranges (option B), but a recheck of unchanged data would use it up for nothing
-            raise RecorderError(f"the weekly check of {label} is INVALID with refillable gaps and no complete "
-                                "refill pull overlapping its window was made after it: collect again first "
-                                "(lt-fwd2-collect --refill-start/--refill-end), then recheck (9.1)")
+
     else:
         if cal is None:
             raise RecorderError("the final check needs the study calendar")
@@ -1333,6 +1327,18 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
         raise RecorderError(f"integrity: committed evidence is missing or changed (a partial restore?): {lost[:5]}"
                             f"{' ...' if len(lost) > 5 else ''} ({len(lost)} files)")
     pulls, excluded = pull_data(roots, before=now)
+    if kind == "recheck":
+        weekly_doc = latest_quality(roots, label, "weekly")
+        assert weekly_doc is not None
+        if weekly_doc[1].get("refillable") and not (set(refill_pulls_since(
+                roots, datetime.fromisoformat(weekly_doc[1]["input_cutoff_utc"]), (lo, hi))) & {p.dir for p in pulls}):
+            # 9.1: the one re-collection counts through a recheck after its requests finished, so the refill must
+            # be in this recheck's own data set (finished before its cutoff; review 10 MAJOR 2); the operator
+            # still chooses the ranges (option B), but a recheck of unchanged data would use it up for nothing
+            raise RecorderError(f"the weekly check of {label} is INVALID with refillable gaps and no complete "
+                                "refill pull overlapping its window finished after it and before this recheck: "
+                                "collect again first (lt-fwd2-collect --refill-start/--refill-end), then recheck "
+                                "(9.1)")
     if kind == "final":
         assert cal is not None
         if missing := final_collection_problems(roots, pulls, cal):

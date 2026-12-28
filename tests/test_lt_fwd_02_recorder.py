@@ -460,15 +460,18 @@ def test_the_hash_file_rechecks_after_its_mirror_copy(tmp_path):
     assert not list(journal.glob("**/daily_hashes_*.json")) and not list(ro.study.glob("hashes/**/daily_*.json"))
 
 
-def test_real_runs_refuse_other_data_folders(tmp_path, capsys):
+def test_real_runs_refuse_other_data_folders(tmp_path):
     parser = build_parser()
     common = ["--raw-root", str(tmp_path / "raw"), "--processed-root", str(tmp_path / "p")]
-    for argv in (["lt-fwd2-collect", "--readiness", "2026-06-10", *common],  # review 9 MAJOR 1
+    for argv in (["lt-fwd2-collect", "--readiness", "2026-06-10", *common],  # review 9 / 10 MAJOR 1
                  ["lt-fwd2-daily", "--mode", "study", *common], ["lt-fwd2-snapshot", *common],
-                 ["lt-fwd2-init", "--mode", "trial", "--r-day", "2026-06-10", "--raw-root", str(tmp_path / "raw")]):
+                 ["lt-fwd2-init", "--mode", "trial", "--r-day", "2026-06-10", "--raw-root", str(tmp_path / "raw")],
+                 ["lt-fwd2-quality", "--mode", "study", "--kind", "recheck", "--monday", "2026-06-15", *common],
+                 ["lt-fwd2-record", "--mode", "trial", "--raw-root", str(tmp_path / "raw")],
+                 ["lt-fwd2-refill-clear", "--mode", "study", *common], ["lt-fwd2-status", "--mode", "study", *common]):
         args = parser.parse_args(argv)
-        assert args.func(args, None) == 1
-    assert capsys.readouterr().out.count("uses the configured data folders") == 4
+        with pytest.raises(rec.RecorderError, match="configured data folders"):
+            args.func(args, None)
     assert not (tmp_path / "raw").exists() and not (tmp_path / "p").exists()
     args = parser.parse_args(["lt-fwd2-collect", "--readiness", "2026-06-10", "--dry-run", *common])
     assert args.func(args, None) == 0  # a dry run may point anywhere
@@ -490,13 +493,14 @@ def test_a_refillable_weekly_recheck_waits_for_a_recollection(tmp_path):
     with pytest.raises(rec.RecorderError, match="collect again first"):  # review 9 MAJOR 2
         rec.write_quality(ro, "recheck", now=now, cal=cal, monday=monday)
     assert not list((ro.study / "quality" / label).glob("recheck_*.json"))  # the one recheck is not used up
-    _refill_pull(ro, checked + timedelta(hours=1, minutes=10), (lo, lo + DAY))  # the operator collects again
-    assert rec.refill_pulls_since(ro, checked, (lo, hi))
+    pulls = _refill_pull(ro, checked + timedelta(hours=1, minutes=10), (lo, lo + DAY))  # collected again
+    assert set(rec.refill_pulls_since(ro, checked, (lo, hi))) == set(pulls)
     assert rec.refill_pulls_since(ro, checked, (hi, hi + DAY)) == []  # a range outside the window does not count
-    try:
-        rec.write_quality(ro, "recheck", now=now, cal=cal, monday=monday)
-    except rec.RecorderError as exc:
-        assert "collect again first" not in str(exc)  # past the new check (synthetic inputs may fail later)
+    with pytest.raises(rec.RecorderError, match="collect again first"):  # finished after this recheck's cutoff
+        rec.write_quality(ro, "recheck", now=checked + timedelta(hours=1, minutes=10), cal=cal, monday=monday)
+    path, doc = rec.write_quality(ro, "recheck", now=now, cal=cal, monday=monday)  # review 10 MINOR 1
+    assert path.exists() and doc["kind"] == "recheck"
+    assert set(pulls) <= {x["dir"] for x in doc["inputs"]}  # the refill is in the recheck's own inputs
 
 
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
