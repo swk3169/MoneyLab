@@ -644,15 +644,20 @@ def test_a_pull_without_a_listed_digest_does_not_qualify(data, monkeypatch):
 
 
 @pytest.mark.parametrize("key", ["run_utc", "record_date"])
-def test_a_run_and_end_state_both_without_their_identity_do_not_pair(data, monkeypatch, key):
-    # PR #91 Codex review 2 MINOR: a field missing from both documents is not a match
+@pytest.mark.parametrize("value", [None, "2026-12-25T99:99:99Z"])
+def test_a_run_and_end_state_both_without_their_identity_do_not_pair(data, monkeypatch, key, value):
+    # PR #91 Codex reviews 2 and 3 MINOR: a field missing from both documents, or the same impossible time in
+    # both, is not a match
     make_day(data, "2026-12-25")
     real = dash._doc
 
     def strip(path):
         doc = real(path)
         if isinstance(doc, dict) and ("run_file" in doc or "inputs" in doc):  # the end state and the run
-            doc.pop(key, None)
+            if value is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = value
         return doc
     monkeypatch.setattr(dash, "_doc", strip)
     s = dash.collect(data, "trial", None, CODE)

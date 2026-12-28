@@ -234,8 +234,7 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
             if end.get("run_file") != run_rel or end.get("run_sha256") != files[run_rel] \
                     or run.get("record_date") != end.get("record_date") or run.get("run_utc") != end.get("run_utc") \
                     or run.get("study") != STUDY_ID or end.get("study") != STUDY_ID \
-                    or not all(isinstance(run.get(k), str) and _UTC.fullmatch(run[k])
-                               for k in ("record_date", "run_utc")):  # both present: no None == None
+                    or not all(_parse_utc(run.get(k)) for k in ("record_date", "run_utc")):  # real times only
                 problems.append(f"{_ref(rel)}: an end state and run of it do not belong to the same run")
             elif start_sha is None or run.get("start_record_sha256") != start_sha:
                 problems.append(f"{_ref(rel)}: a run of it was made under another start record")
