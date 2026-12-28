@@ -1,0 +1,482 @@
+"""LT-FWD-02 recorder (providers/upbit/lt_fwd_02_recorder.py, prereg 9.1 - 9.5): offline, synthetic data only."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+import requests
+from requests.structures import CaseInsensitiveDict
+
+from moneylab.backtest import lt_fwd as lf
+from moneylab.backtest import lt_fwd_ddc as ddc
+from moneylab.cli import build_parser
+from moneylab.core.exceptions import ProviderError
+from moneylab.core.http import HttpClient
+from moneylab.providers.upbit import lt_fwd_02_recorder as rec
+from moneylab.providers.upbit.endpoints import REST_BASE_URL
+
+DAY = timedelta(days=1)
+R_DAY = datetime(2026, 6, 10, tzinfo=UTC)  # a Wednesday
+COMMIT = "0" * 40
+
+
+class Clock:
+    """A virtual UTC clock and monotonic clock that move only by sleep (and `tick` per read, if set)."""
+
+    def __init__(self, t, tick=timedelta(0)):
+        self.t, self.mono, self.tick, self.sleeps = t, 1000.0, tick, []
+
+    def now(self):
+        self.t += self.tick
+        return self.t
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.t += timedelta(seconds=s)
+        self.mono += s
+
+    def monotonic(self):
+        return self.mono
+
+
+def roots(tmp_path, mode="fixture"):
+    return rec.Roots(tmp_path / "raw", tmp_path / "processed", mode)
+
+
+def candle_client(ro, kind, clk, *, inner=None, deadline=None):
+    return rec.admitted_candle_client(ro, kind, timeout=5, user_agent="test", utcnow=clk.now, deadline=deadline,
+                                      sleep=clk.sleep, monotonic=clk.monotonic,
+                                      inner=inner if inner is not None else rec.fixture_candle_session(clk.t))
+
+
+class BookSession(requests.Session):
+    """Answers /v1/orderbook with a server time `server_ms(now)`, a status and a Remaining-Req header."""
+
+    def __init__(self, clk, statuses=(), sec="9"):
+        super().__init__()
+        self.clk, self.statuses, self.sec, self.calls = clk, list(statuses), sec, []
+
+    def request(self, method, url, params=None, **kw):  # type: ignore[override]
+        self.calls.append(self.clk.t)
+        status = self.statuses.pop(0) if self.statuses else 200
+        sec = self.sec.pop(0) if isinstance(self.sec, list) else self.sec
+        ms = int(self.clk.t.timestamp() * 1000)
+        r = requests.Response()
+        r.status_code, r.url = status, url
+        r._content = ('[{"market":"KRW-BTC","timestamp":%d,"orderbook_units":[{"ask_price":90010000.0,'
+                      '"bid_price":90000000.0,"ask_size":0.1,"bid_size":0.2}]}]' % ms).encode()
+        r.headers = CaseInsensitiveDict({"Date": "Wed, 10 Jun 2026 00:59:03 GMT",
+                                         "Remaining-Req": f"group=orderbook; min=1800; sec={sec}"})
+        return r
+
+
+def snap(tmp_path, start, **kw):
+    clk = Clock(start)
+    session = BookSession(clk, **kw)
+    out = rec.snapshot_window(HttpClient(REST_BASE_URL, session=session), roots(tmp_path), utcnow=clk.now,
+                              sleep=clk.sleep)
+    return out, session
+
+
+def requests_of(ro, day, prefix="req_"):
+    return sorted(p.name for p in (ro.requests / day.strftime("%Y-%m-%d")).glob(f"{prefix}*.json"))
+
+
+# --- 9.1 Remaining-Req ----------------------------------------------------------------------------------------
+
+def test_remaining_sec_and_rate_limited():
+    assert rec.remaining_sec("group=candles; min=1800; sec=9") == 9
+    assert rec.remaining_sec("group=candles; min=1800; sec=0") == 0
+    assert rec.remaining_sec("sec=3") == 3
+    assert rec.remaining_sec(None) is None and rec.remaining_sec("group=x; min=5") is None
+    assert rec.remaining_sec("group=x; secs=4") is None
+    assert rec.rate_limited(429, 5) == "HTTP 429"
+    assert rec.rate_limited(200, 0) == "Remaining-Req sec=0"
+    assert rec.rate_limited(200, None) is None and rec.rate_limited(200, 1) is None
+
+
+# --- 9.2 snapshot slots ---------------------------------------------------------------------------------------
+
+def test_snapshot_slots_stop_at_the_first_valid(tmp_path):
+    out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 58, 50, tzinfo=UTC))
+    assert len(out) == 1 and out[0]["valid"]
+    assert session.calls == [datetime(2026, 6, 10, 0, 59, 10, tzinfo=UTC)]
+    assert out[0]["remaining_req"].endswith("sec=9") and out[0]["rate_limited"] is None
+
+
+@pytest.mark.parametrize(("start", "expected"), [
+    (datetime(2026, 6, 10, 0, 59, 35, tzinfo=UTC), [(0, 59, 35), (0, 59, 50)]),  # late: :30 now, then :50
+    (datetime(2026, 6, 10, 0, 59, 55, tzinfo=UTC), [(0, 59, 55)]),  # later: only the latest passed slot (:50)
+    (datetime(2026, 6, 10, 0, 59, 59, 999000, tzinfo=UTC), [(0, 59, 59)]),
+])
+def test_late_wake_takes_only_the_latest_passed_slot(tmp_path, start, expected):
+    out, session = snap(tmp_path, start, statuses=[429, 429, 429])
+    assert [(t.hour, t.minute, t.second) for t in session.calls] == expected
+    assert all(not m["valid"] and m["rate_limited"] == "HTTP 429" for m in out)
+
+
+def test_no_request_once_the_minute_is_over(tmp_path):
+    with pytest.raises(rec.RecorderError):
+        snap(tmp_path, datetime(2026, 6, 10, 1, 0, 0, tzinfo=UTC))
+    with pytest.raises(rec.RecorderError):
+        snap(tmp_path, datetime(2026, 6, 10, 0, 57, 59, tzinfo=UTC))
+
+
+def test_snapshot_429_and_sec0_fail_the_slot_and_move_on(tmp_path):
+    out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 0, tzinfo=UTC), statuses=[429, 200, 200],
+                        sec=["5", "0", "4"])
+    assert [m["rate_limited"] for m in out] == ["HTTP 429", "Remaining-Req sec=0", None]
+    assert [m["valid"] for m in out] == [False, False, True]  # sec=0 is a failure even with a good body
+    assert [t.second for t in session.calls] == [10, 30, 50]  # one request per slot, never resent in a slot
+    ro = roots(tmp_path)
+    assert len(requests_of(ro, R_DAY)) == 3 and len(requests_of(ro, R_DAY, "res_")) == 3
+    res = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(
+        (ro.requests / "2026-06-10").glob("res_*.json"))]
+    assert [r["remaining_sec"] for r in res] == [5, 0, 4]
+
+
+@pytest.mark.parametrize("status", [401, 403, 451])
+def test_snapshot_stops_at_once_on_401_403_451(tmp_path, status):
+    with pytest.raises(rec.RecorderError, match=str(status)):
+        snap(tmp_path, datetime(2026, 6, 10, 0, 59, 0, tzinfo=UTC), statuses=[status])
+
+
+# --- 9.1 candle admission -------------------------------------------------------------------------------------
+
+class CandleSession(requests.Session):
+    """A candle endpoint stub: a fixed status / Remaining-Req per call, an empty list body."""
+
+    def __init__(self, clk, answers):
+        super().__init__()
+        self.clk, self.answers, self.calls = clk, list(answers), []
+
+    def request(self, method, url, params=None, **kw):  # type: ignore[override]
+        self.calls.append((self.clk.t, self.clk.mono))
+        status, sec = self.answers.pop(0) if self.answers else (200, "9")
+        r = requests.Response()
+        r.status_code, r.url, r._content = status, url, b"[]"
+        r.request = requests.Request(method, url).prepare()
+        r.headers = CaseInsensitiveDict({"Remaining-Req": f"group=candles; min=1800; sec={sec}"})
+        return r
+
+
+def test_admission_keeps_half_a_second_and_the_window(tmp_path):
+    ro = roots(tmp_path)
+    clk = Clock(datetime(2026, 6, 10, 2, 20, tzinfo=UTC))
+    stub = CandleSession(clk, [])
+    c = candle_client(ro, "daily", clk, inner=stub)
+    for _ in range(5):
+        c.fetch_page("KRW-BTC", "hour", count=2)
+    monos = [m for _, m in stub.calls]
+    assert all(b - a >= rec.CANDLE_MIN_GAP for a, b in zip(monos, monos[1:]))
+    assert all(sum(1 for x in monos if t <= x < t + 1.0) <= 2 for t in monos)  # sliding window (2, 1.0)
+    assert len(requests_of(ro, R_DAY)) == 5
+
+
+@pytest.mark.parametrize(("answers", "first_error"), [([(429, "3")], ProviderError), ([(200, "0")], None)])
+def test_429_or_sec0_ends_the_run_without_retry(tmp_path, answers, first_error):
+    ro = roots(tmp_path)
+    clk = Clock(datetime(2026, 6, 10, 2, 20, tzinfo=UTC))
+    stub = CandleSession(clk, answers)
+    c = candle_client(ro, "daily", clk, inner=stub)
+    if first_error is None:
+        c.fetch_page("KRW-BTC", "day", count=2)  # the page itself is kept; the run ends after it
+    else:
+        with pytest.raises(first_error):
+            c.fetch_page("KRW-BTC", "day", count=2)
+    with pytest.raises(rec.RateLimited):
+        c.fetch_page("KRW-BTC", "day", count=2)
+    assert len(stub.calls) == 1  # never retried or resent in the run
+
+
+def test_admission_checks_the_run_limit_and_blocked_windows(tmp_path):
+    ro = roots(tmp_path)
+    clk = Clock(datetime(2026, 6, 10, 3, 20, tzinfo=UTC))
+    c = candle_client(ro, "daily", clk, inner=CandleSession(clk, []), deadline=clk.t)
+    with pytest.raises(rec.RecorderError, match="run limit"):
+        c.fetch_page("KRW-BTC", "day", count=2)
+    clk2 = Clock(datetime(2026, 6, 10, 4, 1, tzinfo=UTC))
+    with pytest.raises(rec.RecorderError, match="blocked window"):
+        candle_client(ro, "daily", clk2, inner=CandleSession(clk2, [])).fetch_page("KRW-BTC", "day", count=2)
+    assert requests_of(ro, R_DAY) == []  # nothing was counted or sent
+
+
+def test_one_candle_run_at_a_time(tmp_path):
+    ro = roots(tmp_path)
+    with rec.CandleRunLock(ro):
+        with pytest.raises(rec.RecorderError, match="another candle run"):
+            with rec.CandleRunLock(ro):
+                pass
+    with rec.CandleRunLock(ro):  # released when the run ends
+        pass
+
+
+# --- 9.1 day budget -------------------------------------------------------------------------------------------
+
+def _fill(ro, t, n, kind="other"):
+    d = ro.requests / t.strftime("%Y-%m-%d")
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        (d / f"req_{(t + timedelta(microseconds=i)).strftime(rec.STAMP)}_{kind}.json").write_text("{}")
+
+
+def test_budget_keeps_room_for_higher_priorities(tmp_path):
+    ro = roots(tmp_path)
+    early = datetime(2026, 6, 10, 0, 30, tzinfo=UTC)
+    b = rec.RequestBudget(ro, utcnow=lambda: early)
+    used = b.used(early)
+    assert b.reserved_above("snapshot", early, used) == 0
+    assert b.reserved_above("daily", early, used) == rec.SNAPSHOT_RESERVE
+    assert b.reserved_above("risk_refill", early, used) == rec.SNAPSHOT_RESERVE + rec.daily_reserve()
+    assert b.reserved_above("other", early, used) == rec.SNAPSHOT_RESERVE + rec.daily_reserve()
+    late = datetime(2026, 6, 10, 15, 30, tzinfo=UTC)  # after the retry slot's limit: nothing is kept
+    assert rec.RequestBudget(ro, utcnow=lambda: late).reserved_above("other", late, used) == 0
+
+
+def test_budget_defers_and_records_lower_priority_work(tmp_path):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 5, 30, tzinfo=UTC)
+    _fill(ro, t, rec.DAY_BUDGET - rec.daily_reserve())
+    b = rec.RequestBudget(ro, utcnow=lambda: t)
+    b.admit("daily", 2)  # the daily collection still fits
+    with pytest.raises(rec.BudgetDeferred):
+        b.admit("other", 1)  # the room left is kept for the daily collections
+    (deferred,) = (ro.requests / "2026-06-10").glob("deferred_*_other.json")
+    doc = json.loads(deferred.read_text(encoding="utf-8"))
+    assert doc["need"] == 1 and doc["reserved_for_higher"] == rec.daily_reserve()
+    _fill(ro, t + timedelta(seconds=1), rec.daily_reserve(), "daily")
+    with pytest.raises(rec.BudgetDeferred):
+        b.take("snapshot", "GET", "/v1/orderbook", {})  # 40 used: even the highest priority waits a day
+
+
+def test_collect_is_deferred_before_any_request(tmp_path):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 2, 20, tzinfo=UTC)
+    _fill(ro, t - timedelta(hours=1), rec.DAY_BUDGET - 3, "snapshot")
+    clk = Clock(t)
+    with pytest.raises(rec.BudgetDeferred):
+        rec.collect(candle_client(ro, "daily", clk), ro, now=t, max_pages=2, utcnow=clk.now)
+    assert not ro.candles.exists()  # no pull directory, no request
+    assert list((ro.requests / "2026-06-10").glob("deferred_*_daily.json"))
+
+
+def test_refill_priority_follows_a_pending_risk_stop(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rng = (R_DAY, R_DAY + DAY)
+    assert rec.request_kind(ro) == "daily" and rec.request_kind(ro, readiness=R_DAY) == "other"
+    assert rec.request_kind(ro, refill=rng) == "other"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    st = ddc.initial_state(ddc.CANDIDATE, "E0")
+    st.risk = lf.RISK_STOP_PENDING
+    monkeypatch.setattr(rec, "_candidate_states", lambda r: {ddc.CANDIDATE: ("2026-06-20T00:00:00Z", st)})
+    assert rec.request_kind(ro, refill=rng) == "risk_refill"
+    clk = Clock(datetime(2026, 6, 25, 5, 30, tzinfo=UTC))
+    with pytest.raises(rec.RecorderError, match="admits other"):  # the client must carry the same priority
+        rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
+
+
+def test_day_plan_fits_the_budget(tmp_path):
+    doc = rec.day_plan(roots(tmp_path), datetime(2026, 6, 10, 0, 10, tzinfo=UTC))
+    assert doc["planned_max"] == rec.SNAPSHOT_RESERVE + rec.daily_reserve() <= rec.DAY_BUDGET
+    assert doc["kept_for_higher_by_other"] == rec.SNAPSHOT_RESERVE + rec.daily_reserve()
+    assert {"01:40", "11:00", "02:20"}.isdisjoint(rec.HASH_BACKUP_TIMES)
+
+
+# --- 9.2 slots, 9.3 windows -----------------------------------------------------------------------------------
+
+def test_daily_slot(tmp_path):
+    ro = roots(tmp_path)
+    d = R_DAY
+    assert rec.daily_slot(ro, d + timedelta(hours=2, minutes=20)) == "regular"
+    assert rec.daily_slot(ro, d + timedelta(hours=3, minutes=19)) == "regular"
+    assert rec.daily_slot(ro, d + timedelta(hours=14, minutes=20)) == "retry"
+    for bad in (timedelta(hours=1, minutes=10), timedelta(hours=3, minutes=20), timedelta(hours=15, minutes=20)):
+        with pytest.raises(rec.RecorderError):
+            rec.daily_slot(ro, d + bad)
+    hashes = ro.study / "hashes" / "2026-06-10"
+    hashes.mkdir(parents=True)
+    (hashes / "daily_hashes_x.json").write_text("{}")
+    with pytest.raises(rec.RecorderError, match="retry slot"):
+        rec.daily_slot(ro, d + timedelta(hours=14, minutes=30))
+
+
+def test_readiness_plan_and_weekly_mondays():
+    plan = rec.collect_plan(R_DAY + timedelta(hours=1), readiness=R_DAY)
+    assert [(p["start"], p["end"]) for p in plan] == [(R_DAY - 32 * DAY, R_DAY)] * 2
+    assert [rec.pages_needed(p) for p in plan] == [2, 5]
+    with pytest.raises(rec.RecorderError):
+        rec.collect_plan(R_DAY + timedelta(minutes=4), readiness=R_DAY)
+    cal = lf.Calendar(R_DAY)  # D_0 = R = Wednesday 2026-06-10: the first weekly Monday is 06-22 (12 days)
+    ms = rec.weekly_mondays(cal, datetime(2026, 6, 29, 3, 30, tzinfo=UTC))
+    assert ms == [datetime(2026, 6, 22, tzinfo=UTC), datetime(2026, 6, 29, tzinfo=UTC)]
+    assert rec.weekly_mondays(cal, datetime(2026, 6, 29, 3, 29, tzinfo=UTC)) == ms[:1]
+
+
+# --- daily runs, DDC records and recovery ---------------------------------------------------------------------
+
+def daily(ro, date, *, at=timedelta(hours=2, minutes=20), answers=None, enforce=True):
+    clk = Clock(date + at, tick=timedelta(milliseconds=1))  # time moves on between steps
+
+    def make(kind, deadline):
+        inner = CandleSession(clk, answers) if answers is not None else rec.fixture_candle_session(clk.t)
+        return candle_client(ro, kind, clk, inner=inner, deadline=deadline)
+    return rec.daily_run(ro, make, now=clk.t, code_commit=COMMIT, clean=False, max_pages=2, utcnow=clk.now,
+                         enforce_slot=enforce)
+
+
+def _run_doc(written):
+    return json.loads(next(p for p in written if p.name.startswith("run_")).read_text(encoding="utf-8"))
+
+
+def _end_doc(written):
+    return json.loads([p for p in written if p.name.startswith("end_state_")][-1].read_text(encoding="utf-8"))
+
+
+def test_daily_run_records_the_ddc_cells(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    out = daily(ro, cal.j0)
+    assert out["slot"] == "regular" and out["collect_error"] is None and len(out["collect"]) == 2
+    run = _run_doc(out["written"])
+    assert set(run["cells"]) == {f"{s}/{e}" for s in ddc.STRATEGIES for e in lf.SCENARIOS_DAILY}
+    assert run["decisions"] == list(rec.DECISIONS) and any(d.startswith("X1 ") for d in run["decisions"])
+    cell = run["cells"]["DDC/E0"]
+    assert cell["strategy_state"]["before"] == ddc.INITIAL
+    assert rec.candidate_problems(cell, "DDC", trial=False) == []
+    assert run["g1"] == {"DDC": {"recorded": True, "problems": []}}
+    end = _end_doc(out["written"])
+    assert end["cells"]["DDC/E0"]["ddc"]["state"] in (ddc.INITIAL, ddc.ACTIVE_RISK)
+    manifest = next(p for p in out["written"] if p.name.startswith("daily_hashes_"))
+    listed = {f["path"] for f in json.loads(manifest.read_text(encoding="utf-8"))["files"]}
+    assert any("/lt_fwd_02_requests-fixture/" in p for p in listed)  # the budget journal is evidence too
+    out2 = daily(ro, cal.j0 + DAY)
+    cell2 = _run_doc(out2["written"])["cells"]["DDC/E0"]
+    assert cell2["decision"]["result"] == lf.TARGET and cell2["decision"]["rule"] in ddc.RULES
+    assert rec.candidate_problems(cell2, "DDC") == []
+
+
+def test_candidate_problems_needs_the_ddc_strategy_state(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    out = daily(ro, lf.Calendar(R_DAY).j0)
+    cell = _run_doc(out["written"])["cells"]["DDC/E0"]
+    assert "strategy_state" in rec.candidate_problems({k: v for k, v in cell.items() if k != "strategy_state"}, "DDC")
+    bad = json.loads(json.dumps(cell))
+    bad["strategy_state"]["after"] = "SOMETHING"
+    assert "strategy_state" in rec.candidate_problems(bad, "DDC")
+    sig = json.loads(json.dumps(cell))
+    sig["decision"] |= {"result": lf.TARGET, "target": "0.4", "current_weight": "0", "decision_price": "1",
+                        "rule": ddc.INITIAL_ENTRY, "signal": {"equity": "1"}}
+    assert "decision TARGET fields" in rec.candidate_problems(sig, "DDC")
+
+
+def test_regular_slot_failure_leaves_no_records_and_the_retry_records(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    daily(ro, j0)
+    d1 = j0 + DAY
+    out = daily(ro, d1, answers=[(429, "2")])
+    assert "429" in out["collect_error"] and out["written"] == []
+    assert not (ro.study / "hashes" / "2026-06-12").exists()  # the regular slot published nothing
+    retry = daily(ro, d1, at=timedelta(hours=14, minutes=20), answers=[(429, "2")])
+    assert retry["slot"] == "retry" and "429" in retry["collect_error"]
+    run = _run_doc(retry["written"])  # no later slot that day: recorded with the data there is
+    assert run["cells"]["DDC/E0"]["decision"]["result"] == lf.INPUT_MISSING
+    with pytest.raises(rec.RecorderError, match="retry slot"):
+        daily(ro, d1, at=timedelta(hours=14, minutes=40))
+
+
+def test_run_limit_stops_before_publication(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    clk = Clock(j0 + timedelta(hours=2, minutes=20), tick=timedelta(minutes=20))  # a slow run
+    out = rec.daily_run(ro, lambda k, dl: candle_client(ro, k, clk, deadline=dl), now=clk.t, code_commit=COMMIT,
+                        clean=False, max_pages=2, utcnow=clk.now)
+    assert "run limit" in out["collect_error"] and out["written"] == []  # no request past start + 1 h
+    daily(ro, j0)  # the collection of a normal run, then records written past the limit are not published
+    late = j0 + DAY + timedelta(hours=3)  # the next date (INPUT_MISSING records), past its run limit
+    with pytest.raises(rec.RecorderError, match="run limit"):
+        rec.record(ro, now=late, code_commit=COMMIT, clean=False, utcnow=lambda: late,
+                   deadline=late - timedelta(seconds=1))
+    assert len(list((ro.study / "hashes").glob("**/published_*.json"))) == 1  # only the normal run's
+
+
+def test_ddc_state_after_recovery_equals_the_uninterrupted_run(tmp_path):
+    cal = lf.Calendar(R_DAY)
+    ends = {}
+    for name, dates in (("all", [0, 1, 2, 3, 4]), ("gap", [0, 1, 4])):
+        ro = roots(tmp_path / name)
+        rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+        for k in dates:
+            out = daily(ro, cal.j0 + k * DAY)
+        ends[name] = _end_doc(out["written"])["cells"]
+    for key in ends["all"]:
+        a, b = ends["all"][key], ends["gap"][key]
+        assert a.get("ddc") == b.get("ddc"), key  # 4.8: the DDC state is restored and continued
+        assert (a["cash"], a["quantity"], a["pending"]) == (b["cash"], b["quantity"], b["pending"]), key
+    assert ends["gap"]["DDC/E0"]["g1"]["missing_dates"] == ["2026-06-13", "2026-06-14"]  # recovered (G1)
+
+
+def test_cli_registers_the_lt_fwd2_commands(tmp_path, capsys):
+    parser = build_parser()
+    for argv in (["lt-fwd2-daily", "--mode", "trial", "--dry-run"], ["lt-fwd2-snapshot", "--dry-run"],
+                 ["lt-fwd2-collect", "--readiness", "2026-06-10", "--dry-run"], ["lt-fwd2-plan"],
+                 ["lt-fwd2-status", "--mode", "study"], ["lt-fwd2-hold", "--mode", "study", "--candidate", "DDC",
+                                                         "--reason", "x", "--interpretations", "f.json"]):
+        assert parser.parse_args(argv).func is not None
+    with pytest.raises(SystemExit):
+        parser.parse_args(["lt-fwd2-hold", "--mode", "study", "--candidate", "A", "--reason", "x",
+                           "--interpretations", "f.json"])
+    args = parser.parse_args(["lt-fwd2-snapshot", "--dry-run", "--source", "fixture", "--raw-root",
+                              str(tmp_path / "raw"), "--processed-root", str(tmp_path / "p")])
+    assert args.func(args, None) == 0
+    assert "00:59:10, 00:59:30, 00:59:50" in capsys.readouterr().out
+    assert not (tmp_path / "raw").exists()  # a dry run writes nothing
+
+
+def test_the_lt_fwd_01_recorder_is_not_imported_for_state():
+    src = Path(rec.__file__).read_text(encoding="utf-8")
+    assert "import lt_fwd_recorder" not in src and "lt_fwd_01" not in src
+    assert "MONEYLAB_LT_FWD_HASH_MIRROR" not in src.replace("MONEYLAB_LT_FWD2_HASH_MIRROR", "")
+
+
+# --- reports (the adapted DDC evaluation calls) -----------------------------------------------------------------
+
+DECL = {"peeked_before_j0": False, "user_stopped_after_quality_alert": False, "ambiguities": []}
+
+
+def test_interim_report_runs_on_the_ddc_evaluation(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    daily(ro, cal.j0)
+    fake = ddc.initial_state(ddc.CANDIDATE, "E0")
+    monkeypatch.setattr(rec, "_require_records_through", lambda *a: {c: ("x", fake) for c in rec.CANDIDATES})
+    path, doc = rec.write_interim_report(ro, 90, now=cal.j0 + 90 * DAY + timedelta(hours=2), code_commit=COMMIT,
+                                         clean=False)
+    assert set(doc["cells"]) == {"DDC", "B2", "B3", "B5-D"} and "ddc" in doc and path.is_file()
+    assert set(doc["operational_review"]["g3_provisional"]) == {"DDC"}
+
+
+def test_final_report_grades_ddc_with_the_ddc_order_table(tmp_path, monkeypatch):
+    ro, mirror = roots(tmp_path), tmp_path / "mirror"
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    daily(ro, cal.j0)
+    end = cal.j0 + lf.PERIOD_DAYS * DAY
+    clk = Clock(end + timedelta(hours=2, minutes=20), tick=timedelta(milliseconds=1))  # the quality-only collection
+    rec.collect(candle_client(ro, "daily", clk), ro, now=clk.t, max_pages=2, utcnow=clk.now, hash_mirror=mirror)
+    _, q = rec.write_quality(ro, "final", now=end + timedelta(hours=4), cal=cal, hash_mirror=mirror)
+    assert q["window"] == [lf.utc_iso(cal.d0), lf.utc_iso(end)]  # 9.3: [D_0, J0 + 365 d)
+    fake = ddc.initial_state(ddc.CANDIDATE, "E0")
+    monkeypatch.setattr(rec, "_require_records_through", lambda *a: {c: ("x", fake) for c in rec.CANDIDATES})
+    _, doc = rec.write_final_report(ro, now=end + timedelta(hours=5), code_commit=COMMIT, clean=False,
+                                    declaration=DECL, hash_mirror=mirror)
+    g = doc["grades"]["DDC"]
+    assert set(doc["grades"]) == {"DDC"} and "promotion_order" not in doc
+    assert g["grade"] == "NOT_EVALUABLE" and g["grading_row"] == 2  # final quality INVALID (sparse synthetic data)
+    assert "ddc" in g and "b5_d" in g and len(doc["cells"]) == 96

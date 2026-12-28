@@ -180,8 +180,9 @@ def test_lock_with_no_holding_and_with_a_refused_sale():
     st = state(8_000_000, "0.00005")  # 2,500 KRW of BTC: below the minimum order
     out = decide(st)
     assert (out["new"], st.ddc) == (lf.REFUSED, ddc.LOCKED) and out["control"]["counted"] is True
-    # LOCKED: no order afterwards, also with a positive target
-    out = decide(st, DAY_X + DAY, c_d=PRICE * 100)
+    # LOCKED: no order afterwards, also with a positive target (E = 8,500,000 > 16/19 H: target 0.1176)
+    out = decide(st, DAY_X + DAY, c_d=PRICE * 200)
+    assert Decimal(out["target"]) > 0 and out["result"] == lf.TARGET  # PR #86 review 2 MINOR: really positive
     assert out["rule"] == ddc.NO_ORDER_RULE and out["new"] == lf.NO_ORDER and st.ddc == ddc.LOCKED
 
 

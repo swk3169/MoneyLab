@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from moneylab import __version__, lt_fwd_commands
+from moneylab import __version__, lt_fwd_02_commands, lt_fwd_commands
 from moneylab.config import Settings, load_settings
 from moneylab.core.clock_monitor import ClockMonitor, ClockThresholds
 from moneylab.core.diagnostics import run_diagnostics
@@ -1555,6 +1555,7 @@ def build_parser() -> argparse.ArgumentParser:
     cv.set_defaults(func=cmd_candles_verify)
 
     lt_fwd_commands.register(sub)  # LT-FWD-01 recorder: lt-fwd-init / -snapshot / -collect / -record
+    lt_fwd_02_commands.register(sub)  # LT-FWD-02 recorder: lt-fwd2-init / -snapshot / -daily / -collect / ...
 
     vs = sub.add_parser("research-v06-sim", help="v0.6 DRAFT rules on SYNTHETIC paths (Monte Carlo, offline)")
     vs.add_argument("--scenario", action="append", help="scenario name (repeatable) or 'all'")

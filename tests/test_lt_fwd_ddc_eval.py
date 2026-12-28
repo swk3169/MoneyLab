@@ -112,6 +112,9 @@ def test_row_2_measurement_count():
     short = {ev.cell_key("DDC", e): dev.run_cell("DDC", e, *FLAT, CAL, until=R + 10 * DAY) for e in lf.SCENARIOS_DAILY}
     g = dev.grade(short, CAL, quality_status=dev.PASS, g3=G3_OK, f=F_PASS, facts=dev.Facts())
     assert g["grading_row"] == 2 and any("N != 365" in r for r in g["not_evaluable_conditions"])
+    # F12: no N_ctrl (and no CONTROL_NOT_ACTIVATED label) on an incomplete reconstruction (PR #86 review 2 MINOR)
+    assert g["ddc"]["n_ctrl"] == dev.UNAVAILABLE and g["ddc"]["n_ctrl_on_incomplete_ledger"] == 0
+    assert g["control_not_activated"] is None and g["grade_label"] == dev.NOT_EVALUABLE
 
 
 def test_row_2_exit_bar_missing():
