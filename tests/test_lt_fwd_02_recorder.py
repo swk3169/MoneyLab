@@ -111,7 +111,8 @@ def test_snapshot_slots_stop_at_the_first_valid(tmp_path):
 @pytest.mark.parametrize(("start", "expected"), [
     (datetime(2026, 6, 10, 0, 59, 35, tzinfo=UTC), [(0, 59, 35), (0, 59, 50)]),  # late: :30 now, then :50
     (datetime(2026, 6, 10, 0, 59, 55, tzinfo=UTC), [(0, 59, 55)]),  # later: only the latest passed slot (:50)
-    (datetime(2026, 6, 10, 0, 59, 59, 999000, tzinfo=UTC), [(0, 59, 59)]),
+    (datetime(2026, 6, 10, 0, 59, 57, tzinfo=UTC), [(0, 59, 57)]),
+    (datetime(2026, 6, 10, 0, 59, 59, 999000, tzinfo=UTC), []),  # Y15: nothing after 00:59:58
 ])
 def test_late_wake_takes_only_the_latest_passed_slot(tmp_path, start, expected):
     out, session = snap(tmp_path, start, statuses=[429, 429, 429])
@@ -370,6 +371,55 @@ def test_no_trial_or_readiness_collection_after_the_study_start(tmp_path):
                     readiness=R_DAY, hash_mirror=tmp_path / "mirror")
     assert not study.candles.exists() and not list(study.requests.glob("*/req_*.json"))
     rec.check_mode_after_start(roots(tmp_path), readiness=R_DAY)  # the fixture is separate
+
+
+def test_the_study_start_waits_for_a_running_collection(tmp_path):
+    study = roots(tmp_path, "study")
+    with rec.CandleRunLock(study):  # a trial or readiness collection holds the one lock (review 7 MAJOR 1)
+        with pytest.raises(rec.RecorderError, match="another candle run"):
+            rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
+    assert not (study.study / "start.json").exists()
+    rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
+    assert not rec.CandleRunLock(study).path.exists()
+
+
+def test_a_slow_reservation_write_is_checked_before_the_send(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 12, 59, 50, tzinfo=UTC)  # 10 s before the hour's blocked window
+    clk = Clock(t)
+    real_take = rec.RequestBudget.take
+
+    def slow_take(self, *a, **k):  # the reservation write stalls 6 s (review 7 MAJOR 3, 4)
+        out = real_take(self, *a, **k)
+        clk.t += timedelta(seconds=6)
+        return out
+    monkeypatch.setattr(rec.RequestBudget, "take", slow_take)
+    calls = []
+
+    class Count(requests.Session):
+        def request(self, method, url, **kw):  # type: ignore[override]
+            calls.append(url)
+            raise AssertionError("must not be sent")
+    client = candle_client(ro, "other", clk, inner=Count())
+    with pytest.raises(rec.RecorderError, match="blocked window"):
+        client.http.session.request("GET", "https://x/v1/candles/days", params={})
+    assert calls == []
+    (res,) = requests_of(ro, t, "res_")
+    assert json.loads((ro.requests / "2026-06-10" / res).read_text(encoding="utf-8"))["transport_error"].startswith(
+        "not sent")
+
+
+def test_cross_run_spacing_counts_from_the_response(tmp_path):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 12, 10, tzinfo=UTC)
+    b = rec.RequestBudget(ro, utcnow=lambda: t)
+    stamp = b.take("other", "GET", "/v1/candles/days", {})
+    b.utcnow = lambda: t + timedelta(milliseconds=450)  # the previous run's write and send took 450 ms
+    b.result(stamp, "other", 200, "group=candles; min=600; sec=9")
+    adm = rec.CandleAdmission(ro, "other", utcnow=lambda: t, deadline=None, sleep=lambda s: None,
+                              monotonic=lambda: 0.0)
+    wait = adm.journal_wait(t + timedelta(milliseconds=550))
+    assert wait == pytest.approx(0.4)  # 0.5 s from the response at .450, not from the reservation (Y15)
 
 
 def test_the_final_recheck_takes_exactly_the_initial_inputs_and_the_refill():
@@ -655,7 +705,9 @@ def test_the_run_limit_holds_through_hashing_and_publication(tmp_path, monkeypat
     (ro.study / "holds" / "x.json").write_text("{}", encoding="utf-8")  # an unlisted file to hash
     with pytest.raises(rec.RecorderError, match="before the hash file"):  # the hashing took past the limit
         rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late)
-    manifest = rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late + timedelta(seconds=1))
+    with pytest.raises(rec.RecorderError, match="before the hash file"):  # Y15: inside the margin
+        rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late + rec.RUN_MARGIN)
+    manifest = rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late + rec.RUN_MARGIN + timedelta(seconds=1))
     with pytest.raises(rec.RecorderError, match="before the commit marker"):  # review 4 MAJOR 3
         rec.commit_run(ro, manifest, [], utcnow=lambda: late + timedelta(seconds=1), deadline=late)
     clock = [late - timedelta(seconds=1)]
@@ -666,14 +718,14 @@ def test_the_run_limit_holds_through_hashing_and_publication(tmp_path, monkeypat
         return real_sha(f)
     monkeypatch.setattr(rec, "sha256_file", slow_sha)
     with pytest.raises(rec.RecorderError, match="before the commit marker"):
-        rec.commit_run(ro, manifest, [], utcnow=lambda: clock[0], deadline=late)
+        rec.commit_run(ro, manifest, [], utcnow=lambda: clock[0], deadline=late + rec.RUN_MARGIN)
     monkeypatch.setattr(rec, "sha256_file", real_sha)
     reads = iter([late - timedelta(seconds=1), late + timedelta(seconds=5)])  # the mirror copy stalls
     journal = tmp_path / "journal"
     token = rec._JOURNAL.set((ro.study, journal))
     try:
         with pytest.raises(rec.RecorderError, match="before the commit marker"):  # review 6 MAJOR 4
-            rec.commit_run(ro, manifest, [], utcnow=lambda: next(reads), deadline=late)
+            rec.commit_run(ro, manifest, [], utcnow=lambda: next(reads), deadline=late + rec.RUN_MARGIN)
     finally:
         rec._JOURNAL.reset(token)
     assert not list(journal.glob("**/published_*.json"))  # its journal copy is taken back: no restore evidence

@@ -93,6 +93,12 @@ PRIORITIES = ("snapshot", "daily", "risk_refill", "other")  # highest first (9.1
 SNAPSHOT_RESERVE = len(SNAPSHOT_SLOTS)
 CANDLE_WINDOW = ((2, 1.0),)  # sliding window of the admission device
 CANDLE_MIN_GAP = 0.5  # seconds between two candle requests
+# Y15 safety margins (user decision 2026-12-28 after review 7): every time limit is kept with a margin, the clock
+# is read again after each disk write just before the action, and spacing runs from the actual send (the
+# response record). The margins only stop earlier than the preregistered limits.
+RUN_MARGIN = timedelta(seconds=5)  # no request or publication in the last 5 s before a run limit
+SNAPSHOT_MARGIN = timedelta(seconds=2)  # no snapshot request after 00:59:58 UTC
+WINDOW_MARGIN = timedelta(seconds=5)  # no candle request within 5 s before a blocked window
 
 
 class RecorderError(ValueError):
@@ -232,7 +238,10 @@ def _create_start(roots: Roots, r_day: datetime, *, now: datetime, code_commit: 
            "label": "DRY_RUN" if roots.mode == "trial" else ("NOT_EVIDENCE" if roots.mode == "fixture" else "STUDY"),
            "r_day": utc_iso(cal.r_day), "j0": utc_iso(cal.j0), "created_utc": utc_iso(_now_utc(now)),
            "code_commit": code_commit}
-    return _create(roots.study / "start.json", _json_bytes(doc))
+    if roots.mode == "fixture":
+        return _create(roots.study / "start.json", _json_bytes(doc))
+    with CandleRunLock(roots):  # the trial and the study share it: no collection runs while R is set (Y15)
+        return _create(roots.study / "start.json", _json_bytes(doc))
 
 
 def load_start(roots: Roots) -> tuple[dict[str, Any], lf.Calendar]:
@@ -348,15 +357,24 @@ class RequestBudget:
             f"{total} used today and {above} kept for higher priorities of {DAY_BUDGET}")
         raise BudgetDeferred(f"request budget: {kind} needs {need}, {why}: deferred to a later UTC day (recorded)")
 
-    def candle_sends(self, t: datetime) -> list[datetime]:
-        """Send times of the day's candle requests (every kind but snapshot), oldest first: the admission
-        spacing holds across runs and processes, not only inside one run (review 1 MAJOR 2). The UTC day is
-        enough: no candle request is sent in 00:00-00:05 (check_collect_time)."""
+    def candle_sends(self, t: datetime, skip: str | None = None) -> list[datetime]:
+        """Times no earlier than each send of the day's candle requests (every kind but snapshot), oldest first:
+        the admission spacing holds across runs and processes, not only inside one run (review 1 MAJOR 2). A
+        request with a response record counts from its `received_utc` (after the actual send, Y15); one without
+        counts from its reservation. The UTC day is enough: no candle request is sent in 00:00-00:05."""
         out = []
         for f in _files(self.day_dir(t), "req_*.json"):
             m = _REQ_NAME.match(f.name)
-            if m is not None and m.group("kind") != "snapshot":
-                out.append(datetime.strptime(m.group("stamp"), STAMP).replace(tzinfo=UTC))
+            if m is None or m.group("kind") == "snapshot" or m.group("stamp") == skip:
+                continue
+            at = datetime.strptime(m.group("stamp"), STAMP).replace(tzinfo=UTC)
+            res = f.with_name("res" + f.name[3:])
+            if _is_file(res):  # full precision (received_utc is whole seconds)
+                doc = _read_json(res)
+                got = doc.get("received_stamp")
+                at = max(at, datetime.strptime(got, STAMP).replace(tzinfo=UTC) if got
+                         else _parse(doc["received_utc"]) + timedelta(seconds=1))  # whole seconds: the upper bound
+            out.append(at)
         return sorted(out)
 
     def take(self, kind: str, method: str, url: str, params: Any,
@@ -377,7 +395,7 @@ class RequestBudget:
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": kind, "status_code": status,
              "remaining_req": remaining, "remaining_sec": remaining_sec(remaining),
              "rate_limited": rate_limited(status, remaining_sec(remaining)), "transport_error": error,
-             "received_utc": utc_iso(_now_utc(self.utcnow()))}))
+             "received_utc": utc_iso(got := _now_utc(self.utcnow())), "received_stamp": _stamp(got)}))
 
 
 REFILL_ORIGIN = f"{ddc.STUDY_ID} refill"
@@ -543,11 +561,15 @@ class CandleAdmission(requests.Session):
         self.limiter.acquire()
         while (wait := self.journal_wait(_now_utc(self.utcnow()))) > 0:  # the earlier runs of the day too
             self.sleep(wait)
-        now = _now_utc(self.utcnow())
-        check_collect_time(now)
-        if self.deadline is not None and now >= self.deadline:
-            raise RecorderError(f"run limit: no request after {utc_iso(self.deadline)} (start + 1 h, 9.2)")
+        self.check_time(_now_utc(self.utcnow()))
         stamp = self.budget.take(self.kind, method, url, kwargs.get("params"), refill=self.refill)
+        try:  # Y15: the clock again after the reservation write, just before the send
+            self.check_time(_now_utc(self.utcnow()))
+            if (wait := self.journal_wait(_now_utc(self.utcnow()), skip=stamp)) > 0:
+                raise RecorderError(f"the previous candle request answered less than {CANDLE_MIN_GAP} s ago")
+        except RecorderError as exc:
+            self.budget.result(stamp, self.kind, None, None, f"not sent: {exc}")
+            raise
         self.last = self.monotonic()
         self.sent += 1
         send = self.inner.request if self.inner is not None else super().request
@@ -562,10 +584,19 @@ class CandleAdmission(requests.Session):
         self.ended = rate_limited(resp.status_code, remaining_sec(remaining))
         return resp
 
-    def journal_wait(self, now: datetime) -> float:
+    def check_time(self, now: datetime) -> None:
+        """Blocked windows and the run limit, each with its Y15 margin."""
+        check_collect_time(now)
+        check_collect_time(now + WINDOW_MARGIN)
+        if self.deadline is not None and now >= self.deadline - RUN_MARGIN:
+            raise RecorderError(f"run limit: no request after {utc_iso(self.deadline - RUN_MARGIN)} (start + 1 h "
+                                "less the Y15 margin, 9.2)")
+
+    def journal_wait(self, now: datetime, skip: str | None = None) -> float:
         """Seconds to wait so that the day's journaled candle requests (every run) keep the 0.5 s gap and the
-        window (2, 1.0) (review 1 MAJOR 2)."""
-        sends = self.budget.candle_sends(now)
+        window (2, 1.0) (review 1 MAJOR 2), measured from each request's response record, which is after its
+        actual send (Y15, review 7 MAJOR 4). `skip`: the stamp of the request being sent now."""
+        sends = self.budget.candle_sends(now, skip=skip)
         waits = [0.0]
         if sends:
             waits.append((sends[-1] - now).total_seconds() + CANDLE_MIN_GAP)
@@ -638,7 +669,11 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
     (`rate_limited`, never valid) and nothing is sent again in that slot (9.1)."""
     budget = RequestBudget(roots, utcnow=utcnow)
     req = budget.take("snapshot", "GET", ORDERBOOK_PATH, {"markets": lf.MARKET})
-    sent = _now_utc(utcnow())
+    sent = _now_utc(utcnow())  # Y15: after the slot claim and the reservation writes, just before the send
+    if (sent.hour, sent.minute) != SNAPSHOT_MINUTE or sent.second * 1_000_000 + sent.microsecond >= (
+            60 * 1_000_000 - SNAPSHOT_MARGIN // timedelta(microseconds=1)):
+        budget.result(req, "snapshot", None, None, "not sent: past 00:59 less the Y15 margin")
+        raise SnapshotTooLate(f"{utc_iso(sent)}: past 00:59:58 UTC (Y15); not sent")
     meta: dict[str, Any] = {"schema": SCHEMA, "kind": "orderbook_snapshot", "mode": roots.mode,
                             "url": ORDERBOOK_PATH, "params": {"markets": lf.MARKET}, "sent_utc": utc_iso(sent),
                             "body_sha256": None, "parsed": None, "parse_error": None, "valid": False,
@@ -675,6 +710,10 @@ def take_snapshot(client: HttpClient, roots: Roots, *, utcnow: Callable[[], date
     return meta_path, meta
 
 
+class SnapshotTooLate(RecorderError):
+    """The writes before a snapshot request ended past 00:59 less the Y15 margin: nothing was sent."""
+
+
 def has_valid_snapshot(roots: Roots, date: datetime) -> bool:
     return any(_read_json(f).get("valid") is True
                for f in _files(roots.orderbook / date.strftime("%Y-%m-%d"), "*.json"))
@@ -707,7 +746,7 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
     out = []
     while True:
         now = _now_utc(utcnow())
-        if now >= base + timedelta(minutes=1):
+        if now >= base + timedelta(minutes=1) - SNAPSHOT_MARGIN:  # Y15
             break
         passed = [t for t in slots if t <= now and t not in used]
         if not passed:
@@ -723,7 +762,10 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
                                                               "claimed_utc": utc_iso(now), "pid": os.getpid()}))
         except FileExistsError:
             continue  # another process took this slot
-        out.append(take_snapshot(client, roots, utcnow=utcnow)[1])
+        try:
+            out.append(take_snapshot(client, roots, utcnow=utcnow)[1])
+        except SnapshotTooLate:
+            break
         if out[-1]["status_code"] in STOP_STATUSES:
             raise RecorderError(f"HTTP {out[-1]['status_code']} from {ORDERBOOK_PATH}: stopped, not retried "
                                 "(the response is kept; the cause is not assumed)")
@@ -954,9 +996,11 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_pages
     if session.kind != kind:
         raise RecorderError(f"the candle client admits {session.kind} requests; this collection is {kind}")
     check_refill_priority(roots, kind, refill)
-    check_mode_after_start(roots, readiness=readiness)
     session.refill = refill
     with CandleRunLock(roots):
+        # inside the lock the study start also takes: it cannot be created between this check and the
+        # requests (review 7 MAJOR 1)
+        check_mode_after_start(roots, readiness=readiness)
         if refill is not None and _is_file(roots.study / "start.json") \
                 and latest_quality(roots, "final", "final") is not None:
             with StudyLock(roots):
@@ -2455,7 +2499,7 @@ def _write_confirmation(roots: Roots, start_doc: dict[str, Any], key: str, befor
 
 
 def _check_deadline(deadline: datetime | None, t: datetime, what: str) -> None:
-    if deadline is not None and t >= deadline:
+    if deadline is not None and t >= deadline - RUN_MARGIN:  # Y15
         raise RecorderError(f"run limit: {utc_iso(deadline)} passed before the {what}; nothing is published (the "
                             "retry slot or the next run recovers, 9.2)")
 
