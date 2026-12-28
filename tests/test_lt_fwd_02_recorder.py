@@ -660,7 +660,7 @@ def test_an_out_of_range_server_time_is_an_invalid_attempt(tmp_path):
     assert all(m["parse_error"] for m in out)
 
 
-@pytest.mark.parametrize("ts", [b"1e5000", b"253402300800000", b"1e15"])
+@pytest.mark.parametrize("ts", [b"1e5000", b"253402300800000", b"1e15", b"1e1000000000000000000"])
 def test_a_huge_server_time_is_refused_before_conversion(tmp_path, ts):
     clk = Clock(datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
 

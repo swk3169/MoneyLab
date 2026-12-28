@@ -38,7 +38,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
@@ -686,7 +686,10 @@ def parse_orderbook(body: bytes) -> dict[str, Any]:
     of one object with market, timestamp in ms and orderbook_units[0].bid_price / ask_price) follows the
     documentation and the verified WebSocket message, not a stored real REST response; the body is kept as
     received so it can be parsed again once a real response has been checked (CLAUDE.md rule 5)."""
-    doc = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=Decimal)
+    try:
+        doc = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=Decimal)
+    except InvalidOperation as exc:  # a number beyond Decimal's exponent range, e.g. 1e1000000000000000000
+        raise RecorderError("orderbook response has a number out of range") from exc
     if not isinstance(doc, list) or len(doc) != 1 or not isinstance(doc[0], dict):
         raise RecorderError("orderbook response is not a list of one object")
     o = doc[0]
