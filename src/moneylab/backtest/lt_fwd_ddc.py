@@ -78,6 +78,9 @@ DECISIONS = (
     "X8 the exit plan (J0 + 363) is LT-FWD-01 _exit_step unchanged: it uses C_D or the last measured price, "
     "cancels an open order with reason VIRTUAL_EXIT and records rule EXIT_PLAN; LOCKED cells run it too",
     "X9 the decision price of every other DDC decision is C_D only (4.4); no C_D is INPUT_MISSING no_daily_close",
+    "X10 the stop rule 1 confirmation check is the first weekly check (9.3: a Monday M with M - D_0 >= 7 days) whose "
+    "exclusive end is later than the exceeding measurement, or the final check if that Monday is not before "
+    "J0 + 365 days (LT-FWD-01 D6 with the LT-FWD-02 first weekly check)",
 )
 
 
@@ -101,6 +104,23 @@ class DdcState(lf.CellState):
         if scenario not in lf.SCENARIOS_DAILY:
             raise DdcError(f"unknown scenario {scenario}")
         return cls(CANDIDATE, scenario, capital, entry_phase=True, capital=capital, high=capital)
+
+
+def first_weekly_monday(cal: lf.Calendar) -> datetime:
+    """9.3: the first Monday whose window [D_0, Monday) has at least 7 expected daily buckets."""
+    day = cal.d0 + 7 * DAY
+    while day.weekday() != 0:
+        day += DAY
+    return day
+
+
+def scheduled_check(cal: lf.Calendar, exceed_time: datetime) -> str:
+    """X10: LT-FWD-01 Calendar.scheduled_check, never before the first weekly check."""
+    day = exceed_time.replace(hour=0, minute=0, second=0, microsecond=0) + DAY
+    while day.weekday() != 0:
+        day += DAY
+    day = max(day, first_weekly_monday(cal))
+    return "final" if day >= cal.j0 + lf.PERIOD_DAYS * DAY else utc_iso(day)
 
 
 def target_weight(equity: Decimal, high: Decimal) -> Decimal:
@@ -484,7 +504,7 @@ def _step(st0: DdcState, day: datetime, daily: BarSeries, hourly: BarSeries, cal
 
 
 def watch(st: lf.CellState, equity: Decimal, val_time: datetime, cal: lf.Calendar) -> None:
-    """LT-FWD-01 `_watch` (stop rule 1, inherited unchanged) with DDC as the candidate."""
+    """LT-FWD-01 `_watch` (stop rule 1, inherited) with DDC as the candidate and the X10 check date."""
     level = float(equity)
     prev = st.prev_equity if st.prev_equity is not None else float(st.capital)
     st.logcum += math.log(level / prev)
@@ -495,7 +515,7 @@ def watch(st: lf.CellState, equity: Decimal, val_time: datetime, cal: lf.Calenda
     if (st.strategy == CANDIDATE and st.scenario == lf.SCENARIO_JUDGED and st.progress == lf.ACTIVE
             and st.risk == lf.RISK_NONE and st.mdd > lf.RISK_STOP_MDD):
         st.risk, st.risk_exceed_time = lf.RISK_STOP_PENDING, val_time
-        st.risk_check = cal.scheduled_check(val_time)
+        st.risk_check = scheduled_check(cal, val_time)
 
 
 # --- end state documents --------------------------------------------------------------------------------------

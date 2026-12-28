@@ -25,7 +25,7 @@ COSTS = lf.costs_for("E0")
 RULES = order_rules()
 
 
-def bars(closes, start=START, skip_days=()):
+def bars(closes, start=START, skip_days=(), skip_hours=()):
     days, hours = [], []
     for i, c in enumerate(closes):
         t = start + i * DAY
@@ -33,7 +33,8 @@ def bars(closes, start=START, skip_days=()):
         if t not in skip_days:
             days.append(Bar("KRW-BTC", "day", t, p, p, p, p, p, Decimal(1)))
         for h in range(24):
-            hours.append(Bar("KRW-BTC", "hour", t + h * HOUR, p, p, p, p, p, Decimal(1)))
+            if t + h * HOUR not in skip_hours:
+                hours.append(Bar("KRW-BTC", "hour", t + h * HOUR, p, p, p, p, p, Decimal(1)))
     return days, hours
 
 
@@ -300,6 +301,28 @@ def test_exit_plan_cancels_an_open_order_with_virtual_exit():
     assert r.state.terminal == {"status": lf.LIQUIDATED} and r.state.progress == lf.TERMINAL
 
 
+def test_exit_day_equity_does_not_enter_the_peak():
+    st = state(5_000_000, "0.1")
+    st = replace(st, last_day=CAL.final - DAY, last_price=PRICE)
+    high_path = series(*bars([P0 * 3] * N))
+    r = ddc.step(st, CAL.final, *high_path, CAL, now=None)
+    assert r.state.high == st.high and r.state.high_day is None and "signal" not in r.records["decision"]
+
+
+def test_a_searching_entry_resolved_on_a_signal_missing_day():
+    days, hours = bars(prices([]), skip_days=(R + DAY,))
+    late = R + DAY  # the entry's fill bars arrive only after the first run
+    now0 = R + DAY + timedelta(hours=2, minutes=20)
+    first = _visible(days, [b for b in hours if b.start_utc < late], now0)
+    r0 = ddc.step(ddc.DdcState.initial_ddc("E0"), R, *first, CAL, now=now0)
+    assert r0.records["e0_fill"]["status"] == lf.SEARCHING and r0.state.ddc == ddc.INITIAL
+    now = R + 2 * DAY + timedelta(hours=2, minutes=20)
+    r1 = ddc.step(r0.state, R + DAY, *_visible(days, hours, now), CAL, now=now)
+    assert r1.records["resolutions"][0]["status"] == lf.FILLED
+    assert r1.records["decision"]["result"] == lf.INPUT_MISSING
+    assert r1.records["strategy_state"]["transitions"] == [{"from": ddc.INITIAL, "to": ddc.ACTIVE_RISK, "step": 1}]
+
+
 def test_locked_cell_runs_the_exit_plan():
     st = state(8_000_000, "0.00005", ddc_state=ddc.LOCKED)
     st = replace(st, last_day=CAL.final - DAY, last_price=PRICE)
@@ -315,13 +338,24 @@ def test_force_missing_on_d0_retries_the_entry_next_day():
     assert r2.records["decision"]["rule"] == ddc.INITIAL_ENTRY and r2.records["decision"]["new"] == lf.ORDER
 
 
-def test_risk_watch_names_ddc_e0_only():
+def test_risk_watch_names_ddc_e0_only_and_waits_for_the_first_weekly_check():
     for strategy, scenario, pending_ in (("DDC", "E0", True), ("DDC", "E1", False), ("B2", "E0", False)):
         st = (ddc.DdcState.initial_ddc(scenario) if strategy == "DDC"
               else lf.CellState(strategy, scenario, lf.CAPITAL))
         ddc.watch(st, Decimal(10_000_000), R + DAY + HOUR, CAL)
         ddc.watch(st, Decimal(6_500_000), R + 2 * DAY + HOUR, CAL)
         assert (st.risk == lf.RISK_STOP_PENDING) is pending_
+        if pending_:  # exceeded Sunday 2023-01-08; the next Monday 01-09 has only 3 daily buckets since D_0
+            assert st.risk_check == "2023-01-16T00:00:00Z" == lf.utc_iso(ddc.first_weekly_monday(CAL))
+
+
+def test_scheduled_check_dates():
+    assert ddc.first_weekly_monday(CAL) == datetime(2023, 1, 16, tzinfo=UTC)  # D_0 Friday 01-06 + 7 d -> Monday
+    assert ddc.scheduled_check(CAL, datetime(2023, 1, 13, 1, tzinfo=UTC)) == "2023-01-16T00:00:00Z"
+    assert ddc.scheduled_check(CAL, datetime(2023, 1, 16, 1, tzinfo=UTC)) == "2023-01-23T00:00:00Z"
+    assert ddc.scheduled_check(CAL, CAL.j0 + 362 * DAY + HOUR) == "final"
+    wed = lf.Calendar(datetime(2027, 1, 6, tzinfo=UTC))  # the reviewer's case: D_0 Wednesday, exceeded Friday
+    assert ddc.scheduled_check(wed, datetime(2027, 1, 8, 1, tzinfo=UTC)) == "2027-01-18T00:00:00Z"
 
 
 def test_end_state_documents_round_trip():

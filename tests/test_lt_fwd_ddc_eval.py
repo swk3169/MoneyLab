@@ -10,7 +10,7 @@ from moneylab.backtest import lt_fwd_ddc as ddc
 from moneylab.backtest import lt_fwd_ddc_eval as dev
 from moneylab.backtest import lt_fwd_eval as ev
 
-from tests.test_lt_fwd_ddc import CAL, CRASH, DAY, FLAT, LOCK_PATH, R, REBOUND_PATH
+from tests.test_lt_fwd_ddc import CAL, CRASH, DAY, FLAT, LOCK_PATH, R, REBOUND_PATH, bars, prices, series
 
 
 @pytest.fixture(scope="module")
@@ -108,10 +108,28 @@ def test_row_2_not_evaluable_conditions(flat_cells):
     assert g["grading_row"] == 5
 
 
-def test_row_2_measurement_count_and_exit_bar():
+def test_row_2_measurement_count():
     short = {ev.cell_key("DDC", e): dev.run_cell("DDC", e, *FLAT, CAL, until=R + 10 * DAY) for e in lf.SCENARIOS_DAILY}
     g = dev.grade(short, CAL, quality_status=dev.PASS, g3=G3_OK, f=F_PASS, facts=dev.Facts())
     assert g["grading_row"] == 2 and any("N != 365" in r for r in g["not_evaluable_conditions"])
+
+
+def test_row_2_exit_bar_missing():
+    exit_bar = lf.MEASURE.bar_start(CAL.final)  # the E0 exit fill bar J0 + 364 00:00
+    path = series(*bars(prices([]), skip_hours=(exit_bar,)))
+    cells = {ev.cell_key("DDC", e): dev.run_cell("DDC", e, *path, CAL) for e in lf.SCENARIOS_DAILY}
+    assert cells[ev.cell_key("DDC", "E0")].state.terminal["status"] == lf.EXIT_BAR_MISSING
+    g = dev.grade(cells, CAL, quality_status=dev.PASS, g3=G3_OK, f=F_PASS, facts=dev.Facts())
+    assert g["grading_row"] == 2 and "exit_bar_missing" in g["not_evaluable_conditions"]
+
+
+def test_grade_without_a_judged_final_ledger_keeps_the_row_order():
+    g = dev.grade({}, CAL, quality_status=dev.PASS, g3=G3_OK, f=F_PASS, facts=dev.Facts(progress=lf.STOPPED_RISK))
+    assert (g["grade"], g["grading_row"]) == (dev.NOT_MET_RISK, 1) and g["ddc"]["n_ctrl"] == dev.UNAVAILABLE
+    assert g["control_not_activated"] is None
+    g = dev.grade({}, CAL, quality_status=dev.PASS, g3=G3_OK, f=F_PASS, facts=dev.Facts())
+    assert (g["grade"], g["grading_row"]) == (dev.NOT_EVALUABLE, 2)
+    assert g["not_evaluable_conditions"][0].startswith("final_ledger_unavailable")
 
 
 def test_rows_3_and_4_p2_not_evaluated(flat_cells, monkeypatch):

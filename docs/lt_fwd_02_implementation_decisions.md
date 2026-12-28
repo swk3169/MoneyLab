@@ -21,6 +21,7 @@
 - X6 DAILY_REDUCE 또는 ZERO_EXIT의 새 매도(ORDER 또는 REFUSED) 판단에 `control.counted = (w_D < 0.50)`을 적는다(0.40 > w_D − 0.10과 같다). N_ctrl은 이 값이 참인 판단이 낸 매도 중 가상 청산이 아닌 체결의 수다. 유지(KEPT)된 주문은 원래 판단의 값으로 센다.
 - X7 ACTIVE_RISK의 월말 판단 중 target_D < 0.40인 것마다 `month_end_40`을 적는다: B_DDC(그 판단이 새로 낸 매수 금액, 없으면 0)와 B40(같은 원장과 미체결 주문에서 목표 40%로 4.6 표의 양수 열과 9~11단계를 적용했을 때 새로 낼 매수 금액, 없으면 0). 두 금액은 최소 주문 확인을 거친 체결 전 금액이다.
 - X8 청산 계획(J0 + 363)은 LT-FWD-01 `_exit_step`을 그대로 쓴다: C_D, 없으면 직전 측정 가격을 쓰는 이어받은 예외. 미체결 주문은 취소 사유 VIRTUAL_EXIT로 취소하고 원래 적용 규칙을 함께 적는다. 그날 판단의 적용 규칙은 EXIT_PLAN이다. LOCKED 셀도 청산 계획을 한다.
+- X10 위험 중단 확인 검사(이어받은 중단 규칙 1, LT-FWD-01 D6)는 초과 측정 시각보다 끝이 늦은 첫 주간 검사다. 주간 검사는 9.3의 첫 주간 검사(월요일 M − D_0 ≥ 7일) 이후만 있으므로, 그보다 앞선 월요일로 잡지 않는다. 그 월요일이 J0 + 365일 전이 아니면 최종 검사다. 평가의 주간 검사 구간(F1)과 같은 첫 월요일을 쓴다.
 - X9 그 밖의 DDC 판단은 판단 가격으로 C_D만 쓴다(4.4). C_D가 없으면 INPUT_MISSING, 사유 `no_daily_close`다. 첫 판단 확인 실패는 호출자가 사유(`first_decision_check:<항목>`)를 넘긴다.
 
 그 밖에 코드가 지키는 것:
@@ -42,6 +43,8 @@
 - F8 해석별 등급 비교는 `grade` 이름만 비교한다. NOT_MET(위험)은 NOT_MET과 다른 이름으로 본다(보수적 선택: 위험 중단 확정 여부가 해석마다 다르면 NOT_EVALUABLE). CONTROL_NOT_ACTIVATED 표시는 이름에 넣지 않고, 해석마다 다르면 "해석마다 다름"으로 적는다.
 - F9 NOT_EVALUABLE 조건은 LT-FWD-01의 것에서 "후보 A: 보유일 0일"을 뺀 것이다. "해석에 따라 등급이 달라지는 모호함"은 호출자가 넘기는 사실이며, 해석 하나를 매길 때는 넣지 않는다.
 - F10 비용 격자(`CostModel.scenario`)에는 50 bp가 없다. 50 bp 셀은 그 시나리오의 25 bp 비용 모형에서 수수료만 바꾼 것(`vt_m60.costs_with_fee`, `f*` 재실행과 같은 방식)이다. 5·15·25 bp 셀은 격자를 쓴다. LT-FWD-01 `run_b5`는 격자만 쓰므로 B5-D는 같은 계산을 이 모듈의 `run_b5d`로 한다(25 bp에서 두 결과가 같음을 시험한다).
+
+- F11 최종 원장에 DDC 판정 셀이 없어도 등급 순서는 그대로다: 위험 중단이 확정됐으면 1번 줄 NOT_MET(위험), 아니면 2번 줄 NOT_EVALUABLE(`final_ledger_unavailable`). 이때 P1·P3은 FAIL, P2는 NOT_EVALUATED, N_ctrl은 UNAVAILABLE이고 CONTROL_NOT_ACTIVATED 표시는 없다.
 
 ## 남은 것
 

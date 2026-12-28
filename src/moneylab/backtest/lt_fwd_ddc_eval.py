@@ -44,7 +44,6 @@ DIFFERS_BY_INTERPRETATION = "해석마다 다름"
 
 DAY = timedelta(days=1)
 READINESS_DAYS = 30
-FIRST_WEEKLY_MIN_DAYS = 7
 FEES = (25, 5, 15, 50)
 CAPITALS = (lf.CAPITAL, Decimal(1_000_000))
 BASELINES = ("B2", "B3")
@@ -69,6 +68,8 @@ EVAL_DECISIONS = (
     "CONTROL_NOT_ACTIVATED flag is not part of the name",
     "F9 the NOT_EVALUABLE conditions are LT-FWD-01's without 'A never held'; 'ambiguity' is a caller's fact and is "
     "left out when grading one interpretation",
+    "F11 with a DDC judged cell missing from the final ledger the grade keeps the row order: a confirmed risk stop "
+    "is row 1, else row 2 (final_ledger_unavailable); P1 and P3 are FAIL, P2 NOT_EVALUATED, N_ctrl UNAVAILABLE",
     "F10 the cost grid of CostModel.scenario has no 50 bp; a 50 bp cell is the scenario's 25 bp cost model with only "
     "the fee changed (vt_m60.costs_with_fee, as the f* re-runs); 5 / 15 / 25 bp cells use the grid",
 )
@@ -80,11 +81,7 @@ def readiness_window(cal: lf.Calendar) -> tuple[datetime, datetime]:
     return cal.r_day - READINESS_DAYS * DAY, cal.r_day
 
 
-def first_weekly_monday(cal: lf.Calendar) -> datetime:
-    day = cal.d0 + FIRST_WEEKLY_MIN_DAYS * DAY
-    while day.weekday() != 0:
-        day += DAY
-    return day
+first_weekly_monday = ddc.first_weekly_monday
 
 
 def weekly_window(cal: lf.Calendar, monday: datetime) -> tuple[datetime, datetime]:
@@ -187,8 +184,10 @@ def ddc_report(run: ev.CellRun | None, cal: lf.Calendar) -> dict[str, Any]:
     unfilled = sum(1 for day, d in decisions.items() if d.get("control", {}).get("counted") and (
         d["new"] == lf.REFUSED or (d["new"] == lf.ORDER and day not in filled_days)))
     reduced = sum(1 for d in decisions.values() if d.get("month_end_40", {}).get("reduced"))
-    dds = [1 - Decimal(d["signal"]["equity"]) / Decimal(d["signal"]["high"]) for d in decisions.values()
-           if d.get("result") == lf.TARGET and d.get("signal")]
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        dds = [1 - Decimal(d["signal"]["equity"]) / Decimal(d["signal"]["high"]) for d in decisions.values()
+               if d.get("result") == lf.TARGET and d.get("signal")]
     st = run.state
     return {"n_ctrl": n_ctrl, "n_ctrl_unfilled": unfilled, "reduced_month_end_buys": reduced,
             "fills_by_rule": by_rule, "refusals": sum(1 for d in decisions.values() if d.get("new") == lf.REFUSED),
@@ -233,8 +232,11 @@ class Facts:
 
 def not_evaluable_conditions(cells: dict[str, ev.CellRun], *, quality_status: str, g3: dict[str, Any],
                              facts: Facts, with_ambiguity: bool = True) -> list[str]:
-    judged = cells[ev.cell_key(ddc.CANDIDATE, "E0")]
     reasons = []
+    missing = [e for e in lf.SCENARIOS_DAILY if ev.cell_key(ddc.CANDIDATE, e) not in cells]
+    if missing:
+        reasons.append(f"final_ledger_unavailable: {', '.join(missing)}")
+    judged = cells.get(ev.cell_key(ddc.CANDIDATE, "E0"))
     if quality_status != PASS:
         reasons.append(f"final quality {quality_status}")
     if facts.g1_missing_total > 7:
@@ -243,9 +245,10 @@ def not_evaluable_conditions(cells: dict[str, ev.CellRun], *, quality_status: st
         reasons.append("g1_missing_3_consecutive")
     if g3["status"] == FAIL:
         reasons.append("g3_fail")
-    if (judged.state.terminal or {}).get("status") == lf.EXIT_BAR_MISSING:
+    if judged is not None and (judged.state.terminal or {}).get("status") == lf.EXIT_BAR_MISSING:
         reasons.append("exit_bar_missing")
-    if any(len(cells[ev.cell_key(ddc.CANDIDATE, e)].ledger.daily) != lf.PERIOD_DAYS for e in lf.SCENARIOS_DAILY):
+    if any(len(cells[ev.cell_key(ddc.CANDIDATE, e)].ledger.daily) != lf.PERIOD_DAYS for e in lf.SCENARIOS_DAILY
+           if e not in missing):
         reasons.append("measurement_without_value (D10): N != 365")
     if facts.risk_confirmation_unresolved:
         reasons.append("risk_confirmation_unresolved")
@@ -263,12 +266,14 @@ def not_evaluable_conditions(cells: dict[str, ev.CellRun], *, quality_status: st
 def grade(cells: dict[str, ev.CellRun], cal: lf.Calendar, *, quality_status: str, g3: dict[str, Any],
           f: dict[str, Any], facts: Facts, with_ambiguity: bool = True) -> dict[str, Any]:
     """P1 - P4 and the grade of DDC-20 by the section 7 order table (F7)."""
-    judged = cells[ev.cell_key(ddc.CANDIDATE, "E0")]
-    m = {e: ev.metrics(cells[ev.cell_key(ddc.CANDIDATE, e)]) for e in lf.SCENARIOS_DAILY}
+    judged = cells.get(ev.cell_key(ddc.CANDIDATE, "E0"))
+    m = {e: ev.metrics(cells[ev.cell_key(ddc.CANDIDATE, e)]) for e in lf.SCENARIOS_DAILY
+         if ev.cell_key(ddc.CANDIDATE, e) in cells}
     b5 = cells.get(ev.cell_key("B5-D", "E0"))
     m_b5 = ev.metrics(b5) if b5 is not None else None
-    p1 = PASS if all((m[e]["annualized_net_log_return"] or 0) > 0 for e in lf.SCENARIOS_DAILY) else FAIL
-    net, mdd = m["E0"]["annualized_net_log_return"], m["E0"]["daily_mdd"]
+    p1 = PASS if len(m) == len(lf.SCENARIOS_DAILY) and all(
+        (m[e]["annualized_net_log_return"] or 0) > 0 for e in lf.SCENARIOS_DAILY) else FAIL
+    net, mdd = (m["E0"]["annualized_net_log_return"], m["E0"]["daily_mdd"]) if "E0" in m else (None, None)
     if m_b5 is None or m_b5["daily_mdd"] is None or net is None or mdd is None:
         p2: dict[str, Any] = {"status": NOT_EVALUATED, "reason": "B5-D cannot be computed"}
     else:
@@ -302,7 +307,8 @@ def grade(cells: dict[str, ev.CellRun], cal: lf.Calendar, *, quality_status: str
     return {"candidate": ddc.CANDIDATE, "grade": name, "grade_label": label, "grading_row": row,
             "grade_reason": why, "control_not_activated": control if report["n_ctrl"] != UNAVAILABLE else None,
             "criteria": {"P1": p1, "P2": p2["status"], "P3": p3, "P4": p4r["status"]}, "P2": p2, "P4": p4r,
-            "f_star": f, "metrics": m, "b5_d": m_b5, "ddc": report, "terminal": judged.state.terminal,
+            "f_star": f, "metrics": m, "b5_d": m_b5, "ddc": report,
+            "terminal": None if judged is None else judged.state.terminal,
             "b2_e0": ev.metrics(cells[ev.cell_key("B2", "E0")]) if ev.cell_key("B2", "E0") in cells else None,
             "not_evaluable_conditions": reasons}
 
