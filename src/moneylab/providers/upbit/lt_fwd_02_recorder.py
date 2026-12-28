@@ -565,8 +565,9 @@ class CandleAdmission(requests.Session):
         stamp = self.budget.take(self.kind, method, url, kwargs.get("params"), refill=self.refill)
         try:  # Y15: the clock again after the reservation write, just before the send
             self.check_time(_now_utc(self.utcnow()))
-            if (wait := self.journal_wait(_now_utc(self.utcnow()), skip=stamp)) > 0:
+            if self.journal_wait(_now_utc(self.utcnow()), skip=stamp) > 0:
                 raise RecorderError(f"the previous candle request answered less than {CANDLE_MIN_GAP} s ago")
+            self.check_time(_now_utc(self.utcnow()))  # after the journal read: nothing read between it and the send
         except RecorderError as exc:
             self.budget.result(stamp, self.kind, None, None, f"not sent: {exc}")
             raise
@@ -2327,8 +2328,11 @@ def daily_run(roots: Roots, client_for: Callable[[str, datetime], UpbitCandleCli
     (a missing close is INPUT_MISSING by the engine). `client_for(kind, deadline)`: the admitted candle client."""
     now = _now_utc(now)
     slot = daily_slot(roots, now) if enforce_slot else "unchecked"
+    check_mode_after_start(roots, readiness=None)  # a refused trial claims nothing (review 8 MAJOR 1)
     if enforce_slot:  # one run per slot: a second invocation never sends in the same slot (review 2 MAJOR 6)
-        claim = RequestBudget(roots, utcnow=lambda: now).day_dir(now) / f"daily_{slot}.json"
+        # the claim names the mode: the trial and the study share the request folder, and a trial run that is
+        # refused inside the lock (the study started meanwhile) never takes the study's slot (review 8 MAJOR 1)
+        claim = RequestBudget(roots, utcnow=lambda: now).day_dir(now) / f"daily_{roots.mode}_{slot}.json"
         try:
             _create_plain(claim, _json_bytes({"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "daily_slot",
                                               "slot": slot, "claimed_utc": utc_iso(now), "pid": os.getpid()}))
@@ -2659,7 +2663,8 @@ def write_daily_hashes(roots: Roots, *, utcnow: Callable[[], datetime] = lambda:
     doc = {"schema": SCHEMA, "study": ddc.STUDY_ID, "mode": roots.mode, "date": utc_iso(_day0(now)),
            "created_utc": utc_iso(now), "files": files}
     return _create(roots.study / "hashes" / now.strftime("%Y-%m-%d") / f"daily_hashes_{_stamp(now)}.json",
-                   _json_bytes(doc))
+                   _json_bytes(doc),  # again after the mirror copy (review 8 MAJOR 3)
+                   before_local=lambda: _check_deadline(deadline, _now_utc(utcnow()), "hash file"))
 
 
 # --- interim and final reports ---------------------------------------------------------------------------------

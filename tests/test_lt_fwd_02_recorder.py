@@ -409,6 +409,57 @@ def test_a_slow_reservation_write_is_checked_before_the_send(tmp_path, monkeypat
         "not sent")
 
 
+def test_a_refused_trial_daily_run_leaves_the_study_slot(tmp_path):
+    study, trial = roots(tmp_path, "study"), roots(tmp_path, "trial")
+    mirror = tmp_path / "mirror"
+    rec.create_start(trial, R_DAY - 5 * DAY, now=R_DAY - 5 * DAY, code_commit=COMMIT)
+    rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=mirror)
+    t = lf.Calendar(R_DAY).j0 + timedelta(hours=2, minutes=20)
+    clk = Clock(t)
+    with pytest.raises(rec.RecorderError, match="the trial collects nothing more"):  # review 8 MAJOR 1
+        rec.daily_run(trial, lambda k, dl: candle_client(trial, k, clk, deadline=dl), now=t, code_commit=COMMIT,
+                      clean=True, max_pages=2, utcnow=clk.now)
+    assert not list(trial.requests.glob("*/daily_*.json"))  # no claim of any mode
+    claim = rec.RequestBudget(study, utcnow=lambda: t).day_dir(t) / "daily_study_regular.json"
+    assert not claim.exists()
+
+
+def test_a_slow_journal_read_is_checked_before_the_send(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    t = datetime(2026, 6, 10, 12, 59, 54, 500000, tzinfo=UTC)  # 5.5 s before the hour's blocked window
+    clk = Clock(t)
+    real_wait = rec.CandleAdmission.journal_wait
+
+    def slow_wait(self, now, skip=None):  # reading the day's journal takes 1 s (review 8 MAJOR 2)
+        out = real_wait(self, now, skip=skip)
+        if skip is not None:
+            clk.t += timedelta(seconds=1)
+        return out
+    monkeypatch.setattr(rec.CandleAdmission, "journal_wait", slow_wait)
+
+    class Never(requests.Session):
+        def request(self, method, url, **kw):  # type: ignore[override]
+            raise AssertionError("must not be sent")
+    client = candle_client(ro, "other", clk, inner=Never())
+    with pytest.raises(rec.RecorderError, match="blocked window"):
+        client.http.session.request("GET", "https://x/v1/candles/days", params={})
+
+
+def test_the_hash_file_rechecks_after_its_mirror_copy(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    late = lf.Calendar(R_DAY).j0 + DAY + timedelta(hours=3)
+    reads = iter([late - timedelta(seconds=1), late + timedelta(seconds=5)])  # the mirror copy stalls
+    journal = tmp_path / "journal"
+    token = rec._JOURNAL.set((ro.study, journal))
+    try:
+        with pytest.raises(rec.RecorderError, match="before the hash file"):  # review 8 MAJOR 3
+            rec.write_daily_hashes(ro, utcnow=lambda: next(reads), deadline=late + rec.RUN_MARGIN)
+    finally:
+        rec._JOURNAL.reset(token)
+    assert not list(journal.glob("**/daily_hashes_*.json")) and not list(ro.study.glob("hashes/**/daily_*.json"))
+
+
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
     ro = roots(tmp_path)
     t = datetime(2026, 6, 10, 12, 10, tzinfo=UTC)
