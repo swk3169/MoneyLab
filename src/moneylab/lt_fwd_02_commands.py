@@ -10,7 +10,7 @@
     lt-fwd2-status    --mode M [--hash-mirror DIR] [--json]           alerts; exit 2 when there is one
     lt-fwd2-report    --mode M (--interim 90|180|270 | --final)       reports (offline, create-new)
     lt-fwd2-hold      --mode M --candidate DDC --reason TEXT --interpretations FILE   user hold (D18)
-    lt-fwd2-refill-clear --mode M [--deferral NAME [--pull DIR]... --note TEXT [--partial]]   manual (Y7)
+    lt-fwd2-refill-clear --mode M [--deferral NAME [--pull DIR]... --note TEXT [--failed-pull DIR]... [--partial]]   manual (Y7)
 
 --dry-run prints what the step would request or write and does neither. A live step sends only GET requests to
 the public endpoints /v1/orderbook and /v1/candles/*, each through the LT-FWD-02 admission device and day budget
@@ -242,7 +242,8 @@ def cmd_refill_clear(args: argparse.Namespace, settings: Any) -> int:
         _print(lines)
         return 0
     path = rec.clear_refill_deferral(roots, args.deferral, pulls=args.pull or [], note=args.note or "",
-                                     now=datetime.now(UTC), partial=args.partial)
+                                     now=datetime.now(UTC), partial=args.partial,
+                                     failed_pulls=args.failed_pull or [])
     _print(lines + [f"  wrote {path}"])
     return 0
 
@@ -384,6 +385,8 @@ def register(sub: Any) -> None:
     p.add_argument("--deferral", default=None, help="the deferred_<stamp>_<kind>.json name to clear (omit: list)")
     p.add_argument("--pull", action="append", help="a refill pull directory that answers it (repeatable)")
     p.add_argument("--note", default=None, help="what was collected again, or why nothing is needed")
+    p.add_argument("--failed-pull", action="append", help="a refill pull of it that did not complete: listed "
+                                                           "as a failed attempt, never as evidence (repeatable)")
     p.add_argument("--partial", action="store_true", help="a range collected in pieces: record this piece's "
                                                           "pulls without clearing (the last piece clears)")
     roots_args(p)

@@ -337,6 +337,25 @@ def test_refill_priority_follows_the_pending_confirmation_window(tmp_path, monke
     rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=outside)
 
 
+def test_trial_and_study_see_each_others_pending_risk_confirmations(tmp_path, monkeypatch):
+    study, trial = roots(tmp_path, "study"), roots(tmp_path, "trial")
+    assert study.requests == trial.requests  # one real budget (Y1)
+    cal = lf.Calendar(R_DAY)
+    monday = dev.first_weekly_monday(cal)
+    rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
+    st = ddc.initial_state(ddc.CANDIDATE, "E0")
+    st.risk, st.risk_check = lf.RISK_STOP_PENDING, rec.utc_iso(monday)
+    monkeypatch.setattr(rec, "_candidate_states", lambda r: {ddc.CANDIDATE: ("2026-06-20T00:00:00Z", st)}
+                        if r.mode == "study" else {})
+    window = dev.weekly_window(cal, monday)
+    assert rec.pending_risk_windows(trial) == [window]  # review 5 MAJOR 1: the trial cannot bypass (a)
+    outside = (window[1] + DAY, window[1] + 2 * DAY)
+    with pytest.raises(rec.RecorderError, match="confirmation is pending"):
+        rec.check_refill_priority(trial, "other", outside)
+    assert rec.request_kind(trial, refill=(window[0], window[0] + DAY)) == "risk_refill"
+    assert rec.pending_risk_windows(roots(tmp_path)) == []  # the fixture sees only its own
+
+
 def test_an_ordinary_deferral_blocks_only_the_checks_it_overlaps(tmp_path):
     ro = roots(tmp_path)
     cal = lf.Calendar(R_DAY)
@@ -615,6 +634,16 @@ def test_the_run_limit_holds_through_hashing_and_publication(tmp_path, monkeypat
     manifest = rec.write_daily_hashes(ro, utcnow=lambda: late, deadline=late + timedelta(seconds=1))
     with pytest.raises(rec.RecorderError, match="before the commit marker"):  # review 4 MAJOR 3
         rec.commit_run(ro, manifest, [], utcnow=lambda: late + timedelta(seconds=1), deadline=late)
+    clock = [late - timedelta(seconds=1)]
+    real_sha = rec.sha256_file
+
+    def slow_sha(f):  # reading the hash file stalls past the limit (review 5 MAJOR 3)
+        clock[0] = late + timedelta(seconds=5)
+        return real_sha(f)
+    monkeypatch.setattr(rec, "sha256_file", slow_sha)
+    with pytest.raises(rec.RecorderError, match="before the commit marker"):
+        rec.commit_run(ro, manifest, [], utcnow=lambda: clock[0], deadline=late)
+    monkeypatch.setattr(rec, "sha256_file", real_sha)
     assert not [f for f in sorted(hashes.glob("**/published_*.json")) if f not in before]
     seen = []
     real = rec.commit_run
@@ -748,6 +777,18 @@ def test_a_deferred_refill_collected_in_pieces_after_the_final_collection_time(t
     clk2 = Clock(later, tick=timedelta(milliseconds=1))
     second = [o["dir"] for o in rec.collect(candle_client(ro, "other", clk2), ro, now=later, max_pages=5,
                                             utcnow=clk2.now, refill=(b, c), hash_mirror=mirror)]
+    failed = f"hour_KRW-BTC_{(later + timedelta(minutes=5)).strftime('%Y%m%dT%H%M%S')}000000Z"
+    (ro.candles / failed).mkdir()  # a piece that failed (transport error): not evidence, but explained
+    (ro.candles / failed / "pull.json").write_text(json.dumps(
+        {"status": "failed", "finished_utc": rec.utc_iso(later), "origin": rec.REFILL_ORIGIN}), encoding="utf-8")
+    assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED
+    with pytest.raises(rec.RecorderError, match="not a complete pull"):
+        rec.clear_refill_deferral(ro, w["file"], pulls=[failed], note="x", now=clk2.t, partial=True)
+    with pytest.raises(rec.RecorderError, match="not an incomplete pull"):
+        rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=second, note="x", now=clk2.t, partial=True)
+    rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=[failed], note="piece 2 failed", now=clk2.t,
+                              partial=True)
+    assert failed not in rec.unaccounted_final_refills(ro, cal)  # review 5 MAJOR 2: explained, not evidence
     rec.clear_refill_deferral(ro, w["file"], pulls=second, note="piece 2 of 2", now=clk2.t)
     assert rec.unaccounted_final_refills(ro, cal) == [] and rec.uncleared_refill_deferrals(ro) == []
     with pytest.raises(rec.RecorderError, match="already cleared"):

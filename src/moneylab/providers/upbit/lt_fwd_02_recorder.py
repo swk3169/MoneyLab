@@ -421,14 +421,18 @@ def _pull_complete(d: Path) -> bool:
 
 
 def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: str, now: datetime,
-                          partial: bool = False) -> Path:
+                          partial: bool = False, failed_pulls: list[str] | None = None) -> Path:
     """The operator's record that a deferred refill was handled (decision Y7, manual): after collecting the range
     again with `lt-fwd2-collect --refill-start/--refill-end` (in one or more ranges), the operator names the
     deferral and the refill pulls that answer it, or none with a note (e.g. no longer needed). Each pull must be
     a complete (not failed) refill pull of this study made after the deferral (review 4 MINOR 1). Create-new;
     never changed. `partial`: a progress record of the pulls of one piece of a range collected in several pieces
     (`progress_<deferral>_<stamp>.json`, any number, at least one pull each); it accounts for those pulls but
-    does not clear the deferral, so the next piece can be collected (review 4 MAJOR 1)."""
+    does not clear the deferral, so the next piece can be collected (review 4 MAJOR 1). `failed_pulls`: refill
+    pulls of this study made after the deferral that did not complete (failed, or left unfinished by a stopped
+    run, none running now); they are listed as failed attempts, so the final-refill accounting can explain them,
+    and are never evidence of a collection (review 5 MAJOR 2)."""
+    failed_pulls = failed_pulls or []
     now = _now_utc(now)
     match = [(f, doc) for f, doc in refill_deferrals(roots) if f.name == name]
     if not match:
@@ -438,8 +442,10 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
         raise RecorderError("a clear record needs a note (what was collected again, or why nothing is needed)")
     if _is_file(clear_record(roots, f)):
         raise RecorderError(f"{name} is already cleared")
-    if partial and not pulls:
+    if partial and not pulls and not failed_pulls:
         raise RecorderError("a partial (progress) record names at least one pull")
+    if set(pulls) & set(failed_pulls):
+        raise RecorderError("a pull is either complete evidence or a failed attempt, not both")
     deferred = _parse(doc["deferred_utc"])
     for p in pulls:
         d = roots.candles / p
@@ -447,8 +453,18 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
             raise RecorderError(f"{p}: not a complete pull under {roots.candles} (a failed pull answers nothing)")
         if _read_json(d / PULL_FILE).get("origin") != REFILL_ORIGIN or _pull_created(p) < deferred:
             raise RecorderError(f"{p}: not a refill pull of this study made after the deferral")
+    if failed_pulls and _exists(CandleRunLock(roots).path):
+        raise RecorderError("a candle run is active (or its lock was left): failed attempts are named only when no "
+                            "run can still finish them")
+    for p in failed_pulls:
+        d = roots.candles / p
+        if _PULL_DIR.match(p) is None or not _is_dir(d) or _pull_complete(d):
+            raise RecorderError(f"{p}: not an incomplete pull under {roots.candles} (a complete one is --pull)")
+        if p not in refill_pulls_after(roots, deferred):
+            raise RecorderError(f"{p}: not a refill pull of this study made after the deferral")
     body = {"schema": SCHEMA, "study": ddc.STUDY_ID, "deferral": f.name, "refill": doc["refill"],
-            "pulls": sorted(pulls), "note": note, "cleared_utc": utc_iso(now)}
+            "pulls": sorted(pulls), "failed_pulls": sorted(failed_pulls), "note": note,
+            "cleared_utc": utc_iso(now)}
     if partial:
         return _create_plain(roots.requests / "refills" / f"progress_{f.stem}_{_stamp(now)}.json",
                              _json_bytes(body | {"kind": "refill_deferral_progress"}))
@@ -843,7 +859,13 @@ def request_kind(roots: Roots, *, readiness: datetime | None = None,
 
 def pending_risk_windows(roots: Roots) -> list[tuple[datetime, datetime]]:
     """The check windows of the pending risk stops' confirmation checks (their Monday's weekly window, or the
-    final window); empty before the start record or with no risk stop pending."""
+    final window). The trial and the study share the real candles, request budget and lock (Y1), so either
+    real mode sees the pending confirmations of both (review 5 MAJOR 1); the fixture only its own."""
+    modes = ("trial", "study") if roots.mode in ("trial", "study") else (roots.mode,)
+    return [w for m in modes for w in _own_pending_windows(Roots(roots.raw, roots.processed, m))]
+
+
+def _own_pending_windows(roots: Roots) -> list[tuple[datetime, datetime]]:
     if not _is_file(roots.study / "start.json"):
         return []
     cal = load_start(roots)[1]
@@ -1411,7 +1433,7 @@ def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
     cutoff = None if first is None else datetime.fromisoformat(first[1]["input_cutoff_utc"])
     for doc in refill_handling_records(roots):
         if cutoff is None or _parse(doc["cleared_utc"]) < cutoff:
-            listed |= set(doc.get("pulls", []))
+            listed |= set(doc.get("pulls", [])) | set(doc.get("failed_pulls", []))  # failed: explained, not evidence
     return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
 
 
@@ -2392,10 +2414,11 @@ def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
     `published_utc` is not before the hash file was complete. A run's records count only through a marker; a
     run that stops before it leaves files that are listed later but never start a run. With `deadline` (the run
     limit) no marker is written at or after it (review 4 MAJOR 3)."""
+    digest = sha256_file(manifest)  # every read before the clock: nothing slow between the check and the write
     published = _now_utc(utcnow())
     _check_deadline(deadline, published, "commit marker")
     doc: dict[str, Any] = {"schema": SCHEMA, "study": ddc.STUDY_ID, "manifest": _rel(manifest, roots),
-           "manifest_sha256": sha256_file(manifest), "runs": runs, "published_utc": utc_iso(published)}
+           "manifest_sha256": digest, "runs": runs, "published_utc": utc_iso(published)}
     if not runs:  # an execution that wrote only quality checks (e.g. a Monday check after 03:30): no run is committed
         doc["quality_only"] = True
     return _create(roots.study / "hashes" / published.strftime("%Y-%m-%d") / f"published_{_stamp(published)}.json",
