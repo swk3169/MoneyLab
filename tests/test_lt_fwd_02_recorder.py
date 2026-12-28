@@ -14,6 +14,7 @@ from moneylab.backtest import lt_fwd_ddc as ddc
 from moneylab.backtest import lt_fwd_ddc_eval as dev
 from moneylab.backtest import lt_fwd_eval as ev
 from moneylab.cli import build_parser
+from moneylab.config import load_settings
 from moneylab.core.exceptions import ProviderError
 from moneylab.core.http import HttpClient
 from moneylab.providers.upbit import lt_fwd_02_recorder as rec
@@ -631,10 +632,14 @@ def test_writing_commands_read_the_clock_only_under_the_lock(tmp_path, monkeypat
     for argv in (["lt-fwd2-report", "--mode", "fixture", "--interim", "90", *common],  # review 14 MAJOR 1
                  ["lt-fwd2-hold", "--mode", "fixture", "--candidate", "DDC", "--reason", "x", "--interpretations",
                   str(tmp_path / "i.json"), *common],
-                 ["lt-fwd2-refill-clear", "--mode", "fixture", "--deferral", "deferred_x.json", "--note", "n", *common]):
+                 ["lt-fwd2-refill-clear", "--mode", "fixture", "--deferral", "deferred_x.json", "--note", "n", *common],
+                 ["lt-fwd2-record", "--mode", "fixture", *common],  # review 15 MINOR 2: the plan's reads too
+                 ["lt-fwd2-daily", "--mode", "fixture", "--source", "fixture", *common],
+                 ["lt-fwd2-collect", "--mode", "fixture", "--source", "fixture", "--readiness", "2026-06-20",
+                  *common]):
         args = parser.parse_args(argv)
         try:
-            args.func(args, None)
+            args.func(args, load_settings())
         except (rec.RecorderError, lf.LtFwdError, OSError, ValueError):
             pass  # the fixture folders are empty; only the order of lock and clock matters here
     assert reads and all(reads)
@@ -653,6 +658,21 @@ def test_an_out_of_range_server_time_is_an_invalid_attempt(tmp_path):
                               sleep=clk.sleep)
     assert len(out) == 3 and not any(m["valid"] for m in out)  # review 14 MINOR 1: recorded, next slot tried
     assert all(m["parse_error"] for m in out)
+
+
+@pytest.mark.parametrize("ts", [b"1e5000", b"253402300800000", b"1e15"])
+def test_a_huge_server_time_is_refused_before_conversion(tmp_path, ts):
+    clk = Clock(datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
+
+    class Huge(BookSession):
+        def request(self, method, url, params=None, **kw):  # type: ignore[override]
+            r = super().request(method, url, params=params, **kw)
+            r._content = r._content.replace(b'"timestamp":', b'"timestamp":' + ts + b',"x":')
+            return r
+    out = rec.snapshot_window(HttpClient(REST_BASE_URL, session=Huge(clk)), roots(tmp_path), utcnow=clk.now,
+                              sleep=clk.sleep)
+    assert len(out) == 3 and not any(m["valid"] for m in out)  # review 15 MINOR 1: metadata written each time
+    assert all("out of range" in m["parse_error"] for m in out)
 
 
 def test_cross_run_spacing_counts_from_the_response(tmp_path):

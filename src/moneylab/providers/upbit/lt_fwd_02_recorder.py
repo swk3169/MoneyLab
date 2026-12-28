@@ -697,9 +697,12 @@ def parse_orderbook(body: bytes) -> dict[str, Any]:
     if not all(isinstance(v, Decimal) and v > 0 for v in (bid, ask, ts)):
         raise RecorderError("orderbook best bid, best ask or timestamp is missing or not positive")
     assert isinstance(ts, Decimal)
+    if not ts.is_finite() or ts >= MAX_SERVER_MS:  # checked before int(): 1e5000 would not serialize (R15 MINOR 1)
+        raise RecorderError("orderbook timestamp is out of range")
     return {"best_bid": str(bid), "best_ask": str(ask), "server_ms": int(ts)}
 
 
+MAX_SERVER_MS = Decimal(253402300800000)  # 10000-01-01T00:00:00Z in ms: no datetime reaches it
 STOP_STATUSES = (401, 403, 451)  # CLAUDE.md: never retried; the step stops at once
 
 
