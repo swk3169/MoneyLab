@@ -607,7 +607,8 @@ def test_matching_journal_copies_and_intents_are_not_problems(data, tmp_path):
     _w(mirror / "lt_fwd_01-trial" / "intents" / "intent_20261225T011012000000Z.json",
        json.dumps({"manifest": paths["manifest"], "manifest_sha256": dash._sha256(man)}))
     s = dash.collect(data, "trial", mirror, CODE)
-    assert s["mirror_problems"] == [] and s["days"][0].counts and s["journal"] == 5 and s["intents"] == 1
+    # the .tmp is not a published copy (PR #80 Codex review 7 MINOR 2)
+    assert s["mirror_problems"] == [] and s["days"][0].counts and s["journal"] == 4 and s["intents"] == 1
 
 
 @pytest.mark.parametrize("case", ["differs", "missing"])
@@ -642,3 +643,74 @@ def test_an_intent_whose_hash_file_is_missing_differs_or_is_unreadable_is_a_prob
     s = dash.collect(data, "trial", mirror, CODE)
     assert any("publication intent #" in p for p in s["mirror_problems"]), s["mirror_problems"]
     assert not any(d.counts for d in s["days"])
+
+
+def _page_row(page: str, d: str) -> str:
+    start = page.index(f"<tr><td>{d}</td>")
+    return page[start:page.index("</tr>", start)]
+
+
+def test_a_study_row_shows_its_checks_not_a_trial_readiness_verdict(data, tmp_path):
+    # PR #80 Codex review 7 MINOR 1: readiness days are a trial notion; a healthy study day showed "no"
+    make_day(data, "2026-12-25", mirror=tmp_path / "m")
+    s = dash.collect(data, "trial", tmp_path / "m", CODE)
+    trial_page = dash.render([s], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
+    assert "<th>counts</th>" in trial_page and _page_row(trial_page, "2026-12-25").endswith("<td>yes</td>")
+    study = dict(s, mode="study")
+    for day in study["days"]:
+        day.counts = False  # collect never counts a study day
+    page = dash.render([study], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
+    row = _page_row(page, "2026-12-25")
+    assert "<th>checks</th>" in page and "<th>counts</th>" not in page
+    assert row.endswith("<td>ok</td>") and ">no" not in row and "Readiness days" not in page
+
+
+def test_a_study_row_with_a_problem_names_it(data, tmp_path):
+    paths = make_day(data, "2026-12-25")
+    (data / paths["snap"]).write_bytes(b"changed")
+    s = dict(dash.collect(data, "trial", None, CODE), mode="study")
+    page = dash.render([s], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
+    assert "<td>problems: " in _page_row(page, "2026-12-25") and "hash problems" in _page_row(page, "2026-12-25")
+
+
+def test_the_journal_count_leaves_out_unpublished_temporary_files(data, tmp_path):
+    # PR #80 Codex review 7 MINOR 2: the checks skipped them but the count did not
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    journal = mirror / "lt_fwd_01-trial" / "journal"
+    _w(journal / "start.json", (data / TRIAL / "start.json").read_bytes())
+    _w(journal / ".run_x.json.1234.tmp", "half")  # an interrupted atomic write
+    s = dash.collect(data, "trial", mirror, CODE)
+    assert s["journal"] == 1 and not s["mirror_problems"]
+    page = dash.render([s], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
+    assert "0 publication intents, 1 journal copy</p>" in page
+
+
+def test_mirror_counts_use_singular_and_plural(data, tmp_path):
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    journal = mirror / "lt_fwd_01-trial" / "journal"
+    for name in ("start.json", "x/start.json"):
+        _w(journal / name, (data / TRIAL / "start.json").read_bytes())
+    (mirror / "lt_fwd_01-trial" / "intents").mkdir(parents=True)
+    s = dash.collect(data, "trial", mirror, CODE)
+    s["intents"] = 1
+    page = dash.render([s], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
+    assert "1 publication intent, 2 journal copies</p>" in page
+
+
+@pytest.mark.parametrize("with_copy", [True, False])
+def test_a_study_row_without_its_required_mirror_copy_is_not_ok(data, tmp_path, monkeypatch, with_copy):
+    # PR #84 Codex review 8 NOTE: the recorder requires the hash mirror in study mode (D22)
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror if with_copy else None)
+    if not with_copy:
+        (mirror / "lt_fwd_01-trial").mkdir(parents=True)
+    monkeypatch.setitem(dash.STUDY_DIRS, "study", "lt_fwd_01-trial")  # the synthetic folder, read as a study
+    (day,) = dash.collect(data, "study", mirror, CODE)["days"]
+    if with_copy:
+        assert day.mirror == "ok" and day.why_not == [] and not day.counts
+    else:
+        assert day.mirror == "missing copy" and day.why_not == ["mirror: missing copy (required in study mode)"]
+        trial_day = _one_day(data, mirror)
+        assert trial_day.mirror == "missing copy" and trial_day.counts  # trial: the mirror came later; unchanged
