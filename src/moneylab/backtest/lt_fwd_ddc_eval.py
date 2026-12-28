@@ -72,6 +72,9 @@ EVAL_DECISIONS = (
     "is row 1, else row 2 (final_ledger_unavailable); P1 and P3 are FAIL, P2 NOT_EVALUATED, N_ctrl UNAVAILABLE",
     "F10 the cost grid of CostModel.scenario has no 50 bp; a 50 bp cell is the scenario's 25 bp cost model with only "
     "the fee changed (vt_m60.costs_with_fee, as the f* re-runs); 5 / 15 / 25 bp cells use the grid",
+    "F12 a judged final ledger with N != 365 measured days (D10) is an incomplete reconstruction: in the grade "
+    "N_ctrl is UNAVAILABLE (the partial count is reported as n_ctrl_on_incomplete_ledger) and no "
+    "CONTROL_NOT_ACTIVATED label is added; interim reports count N_ctrl on their partial run as before",
 )
 
 
@@ -285,6 +288,10 @@ def grade(cells: dict[str, ev.CellRun], cal: lf.Calendar, *, quality_status: str
     reasons = not_evaluable_conditions(cells, quality_status=quality_status, g3=g3, facts=facts,
                                        with_ambiguity=with_ambiguity)
     report = ddc_report(judged, cal)
+    if judged is not None and len(judged.ledger.daily) != lf.PERIOD_DAYS:  # F12: an incomplete reconstruction
+        report = report | {"n_ctrl": UNAVAILABLE, "n_ctrl_on_incomplete_ledger": report["n_ctrl"],
+                           "reason": f"the judged final ledger has {len(judged.ledger.daily)} of {lf.PERIOD_DAYS} "
+                                     "measured days (D10): N_ctrl is not counted on it"}
     if facts.progress == lf.STOPPED_RISK:
         name, row, why = NOT_MET_RISK, 1, "stop rule 1: risk stop confirmed"
     elif reasons:
