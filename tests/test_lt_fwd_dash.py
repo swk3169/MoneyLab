@@ -588,6 +588,83 @@ def test_a_study_with_no_evidence_and_no_start_record_is_not_started(tmp_path):
     assert "No start record in" in dash.render([s], now=datetime.now(UTC), code_commit=CODE)
 
 
+@pytest.mark.parametrize("folder", ["quality", "reports"])
+def test_a_study_with_only_quality_checks_or_reports_is_not_shown_as_not_started(tmp_path, folder):
+    # PR #80 Codex review 6 follow-up: those folders are study evidence too
+    _w(tmp_path / "data" / TRIAL / folder / "2026-12-28" / "x.json", "{}")
+    s = dash.collect(tmp_path / "data", "trial", None, CODE)
+    assert s["start"] is None and s["start_problem"] is not None
+
+
+def test_a_marker_without_a_manifest_sha_does_not_match_a_missing_hash_file(data):
+    # PR #80 Codex review 6 follow-up: None == None must not pass
+    paths = make_day(data, "2026-12-25")
+    mk = data / paths["marker"]
+    doc = json.loads(mk.read_text(encoding="utf-8"))
+    del doc["manifest_sha256"]
+    mk.write_text(json.dumps(doc), encoding="utf-8")
+    (data / paths["manifest"]).unlink()
+    s = dash.collect(data, "trial", None, CODE)
+    assert any("its hash file is missing or differs" in p for p in s["commit_problems"])
+    assert not s["days"][0].counts
+
+
+def test_an_intent_without_a_manifest_sha_does_not_match_a_missing_hash_file(data, tmp_path):
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    _w(mirror / "lt_fwd_01-trial" / "intents" / "intent_20261225T011012000000Z.json",
+       json.dumps({"manifest": f"{TRIAL}/hashes/2026-12-25/manifest_gone.json"}))
+    s = dash.collect(data, "trial", mirror, CODE)
+    assert any("intent" in p for p in s["mirror_problems"])
+
+
+def test_two_unreadable_hash_copies_are_not_a_mirror_match(data, tmp_path, monkeypatch):
+    # PR #91 Codex review 1 MAJOR: None == None in the mirror check
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    monkeypatch.setattr(dash, "_sha256", lambda p: None)  # every hash file and its copy unreadable
+    day = dash.Day("2026-12-25")
+    dash._mirror_check(data, data / TRIAL, "2026-12-25", day, mirror)
+    assert day.mirror == "differs"
+
+
+def test_a_pull_without_a_listed_digest_does_not_qualify(data, monkeypatch):
+    # PR #91 Codex review 1 MINOR: the listed digest must exist before the three-way comparison
+    paths = make_day(data, "2026-12-25")
+    run = json.loads((data / paths["run"]).read_text(encoding="utf-8"))
+    for inp in run["inputs"]:
+        inp.pop("pull_json_sha256", None)  # the input omits it too
+    commit = next(c for c in dash.commits(data, data / TRIAL, dash._sha256(data / TRIAL / "start.json"))
+                  if c.valid)
+    commit.files = {k: v for k, v in commit.files.items() if not k.endswith("pull.json")}  # not listed
+    monkeypatch.setattr(dash, "_sha256", lambda p: None)  # and hashing the pull fails
+    why = dash._ready(data, "2026-12-25", run, commit, CODE)
+    assert "no complete day pull of the date among its inputs" in why
+    assert "no complete hour pull of the date among its inputs" in why
+
+
+@pytest.mark.parametrize("key", ["run_utc", "record_date"])
+@pytest.mark.parametrize("value", [None, "2026-12-25T99:99:99Z"])
+def test_a_run_and_end_state_both_without_their_identity_do_not_pair(data, monkeypatch, key, value):
+    # PR #91 Codex reviews 2 and 3 MINOR: a field missing from both documents, or the same impossible time in
+    # both, is not a match
+    make_day(data, "2026-12-25")
+    real = dash._doc
+
+    def strip(path):
+        doc = real(path)
+        if isinstance(doc, dict) and ("run_file" in doc or "inputs" in doc):  # the end state and the run
+            if value is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = value
+        return doc
+    monkeypatch.setattr(dash, "_doc", strip)
+    s = dash.collect(data, "trial", None, CODE)
+    assert any("do not belong to the same run" in p for p in s["commit_problems"])
+    assert not any(d.counts for d in s["days"])
+
+
 # review 5 NOTE: journal copies and publication intents are compared, not only counted
 
 def _journal(data: Path, mirror: Path, rel: str) -> Path:

@@ -217,7 +217,9 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
             runs = []
         man_rel = str(doc.get("manifest", ""))
         files: dict[str, str] = {}
-        if not man_rel.startswith(f"{study_rel}/hashes/") or _sha256(data / man_rel) != doc.get("manifest_sha256"):
+        want = doc.get("manifest_sha256")  # a missing sha must not match a missing file (None == None)
+        if not man_rel.startswith(f"{study_rel}/hashes/") or not isinstance(want, str) \
+                or _sha256(data / man_rel) != want:
             problems.append(f"{_ref(rel)}: its hash file is missing or differs")
             man_rel, valid = "", False
         else:
@@ -231,7 +233,8 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
             end, run = _doc(data / end_rel) or {}, _doc(data / run_rel) or {}
             if end.get("run_file") != run_rel or end.get("run_sha256") != files[run_rel] \
                     or run.get("record_date") != end.get("record_date") or run.get("run_utc") != end.get("run_utc") \
-                    or run.get("study") != STUDY_ID or end.get("study") != STUDY_ID:
+                    or run.get("study") != STUDY_ID or end.get("study") != STUDY_ID \
+                    or not all(_parse_utc(run.get(k)) for k in ("record_date", "run_utc")):  # real times only
                 problems.append(f"{_ref(rel)}: an end state and run of it do not belong to the same run")
             elif start_sha is None or run.get("start_record_sha256") != start_sha:
                 problems.append(f"{_ref(rel)}: a run of it was made under another start record")
@@ -256,9 +259,11 @@ def _mirror_check(data: Path, study: Path, d: str, day: Day, mirror: Path | None
     for name, f in local.items():
         if name not in copies:
             status = "missing copy"
-        elif _sha256(copies[name]) != _sha256(f):
-            day.mirror = "differs"
-            return
+        else:
+            a, b = _sha256(copies[name]), _sha256(f)
+            if a is None or b is None or a != b:  # two unreadable files are not a match (None == None)
+                day.mirror = "differs"
+                return
     day.mirror = status
 
 
@@ -292,8 +297,9 @@ def mirror_evidence(data: Path, study: Path, mirror: Path | None) -> list[str]:
     for f in _files(base / "intents", "intent_*.json"):
         doc = _doc(f) or {}
         man = doc.get("manifest")
-        ok = isinstance(man, str) and man.startswith(f"{study_rel}/hashes/") \
-            and _sha256(data / man) == doc.get("manifest_sha256")
+        want = doc.get("manifest_sha256")
+        ok = isinstance(man, str) and man.startswith(f"{study_rel}/hashes/") and isinstance(want, str) \
+            and _sha256(data / man) == want  # a missing sha must not match a missing file (None == None)
         if not ok:
             out.append(f"{_ref(f'{study.name}/intents/{f.name}')}: its hash file is missing from the study folder, "
                        "differs, or the intent is unreadable")
@@ -347,7 +353,8 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
         # the interval agrees in the input, the stored pull and its folder name (lt_fwd_recorder.pull_data)
         if pull.get("status") == "complete" and pull.get("market") == "KRW-BTC" \
                 and pull.get("interval") == inp.get("interval") == interval \
-                and commit.files.get(rel) == inp.get("pull_json_sha256") == _sha256(data / rel):
+                and isinstance(commit.files.get(rel), str) \
+                and commit.files.get(rel) == inp.get("pull_json_sha256") == _sha256(data / rel):  # no None match
             have.add(interval)
     why += [f"no complete {i} pull of the date among its inputs" for i in ("day", "hour") if i not in have]
     cells = _sub(run, "cells")
@@ -368,7 +375,8 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
         # not started, unless the study folder or the mirror already holds evidence: then the start record was
         # lost or damaged, and every check still runs (no run can count without it)
         evidence = (study / "start.json").exists() or any(
-            _dirs(p) or _files(p, "*") for p in (study / "records", study / "hashes")) \
+            _dirs(p) or _files(p, "*") for p in (study / "records", study / "hashes", study / "quality",
+                                                 study / "reports")) \
             or (mirror is not None and (mirror / study.name).is_dir())
         if not evidence:
             return out
