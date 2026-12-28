@@ -11,6 +11,7 @@ from requests.structures import CaseInsensitiveDict
 from moneylab.backtest import lt_fwd as lf
 from moneylab.backtest import lt_fwd_ddc as ddc
 from moneylab.backtest import lt_fwd_ddc_eval as dev
+from moneylab.backtest import lt_fwd_eval as ev
 from moneylab.cli import build_parser
 from moneylab.core.exceptions import ProviderError
 from moneylab.core.http import HttpClient
@@ -356,6 +357,29 @@ def test_trial_and_study_see_each_others_pending_risk_confirmations(tmp_path, mo
     assert rec.pending_risk_windows(roots(tmp_path)) == []  # the fixture sees only its own
 
 
+def test_no_trial_or_readiness_collection_after_the_study_start(tmp_path):
+    study, trial = roots(tmp_path, "study"), roots(tmp_path, "trial")
+    t = datetime(2026, 6, 25, 5, 30, tzinfo=UTC)
+    clk = Clock(t)
+    rec.check_mode_after_start(trial, readiness=R_DAY)  # before R: the trial and readiness may collect
+    rec.create_start(study, R_DAY, now=R_DAY, code_commit=COMMIT, hash_mirror=tmp_path / "mirror")
+    with pytest.raises(rec.RecorderError, match="the trial collects nothing more"):  # review 6 MAJOR 1, 2
+        rec.collect(candle_client(trial, "daily", clk), trial, now=t, max_pages=2, utcnow=clk.now)
+    with pytest.raises(rec.RecorderError, match="no readiness collection"):
+        rec.collect(candle_client(study, "other", clk), study, now=t, max_pages=5, utcnow=clk.now,
+                    readiness=R_DAY, hash_mirror=tmp_path / "mirror")
+    assert not study.candles.exists() and not list(study.requests.glob("*/req_*.json"))
+    rec.check_mode_after_start(roots(tmp_path), readiness=R_DAY)  # the fixture is separate
+
+
+def test_the_final_recheck_takes_exactly_the_initial_inputs_and_the_refill():
+    pd = [ev.PullData(d, "day", "h", True) for d in ("a", "b", "refill", "trial_readiness")]
+    first = {"inputs": [{"dir": "a"}, {"dir": "b"}]}
+    done = {"pulls": [{"dir": "refill"}]}
+    kept, ignored = rec.final_recheck_pulls(pd, first, done)
+    assert [p.dir for p in kept] == ["a", "b", "refill"] and ignored == ["trial_readiness"]  # review 6 MAJOR 2
+
+
 def test_an_ordinary_deferral_blocks_only_the_checks_it_overlaps(tmp_path):
     ro = roots(tmp_path)
     cal = lf.Calendar(R_DAY)
@@ -644,6 +668,15 @@ def test_the_run_limit_holds_through_hashing_and_publication(tmp_path, monkeypat
     with pytest.raises(rec.RecorderError, match="before the commit marker"):
         rec.commit_run(ro, manifest, [], utcnow=lambda: clock[0], deadline=late)
     monkeypatch.setattr(rec, "sha256_file", real_sha)
+    reads = iter([late - timedelta(seconds=1), late + timedelta(seconds=5)])  # the mirror copy stalls
+    journal = tmp_path / "journal"
+    token = rec._JOURNAL.set((ro.study, journal))
+    try:
+        with pytest.raises(rec.RecorderError, match="before the commit marker"):  # review 6 MAJOR 4
+            rec.commit_run(ro, manifest, [], utcnow=lambda: next(reads), deadline=late)
+    finally:
+        rec._JOURNAL.reset(token)
+    assert not list(journal.glob("**/published_*.json"))  # its journal copy is taken back: no restore evidence
     assert not [f for f in sorted(hashes.glob("**/published_*.json")) if f not in before]
     seen = []
     real = rec.commit_run
@@ -784,13 +817,29 @@ def test_a_deferred_refill_collected_in_pieces_after_the_final_collection_time(t
     assert rec.final_collection_state(ro, cal) == rec.FINAL_REFILL_UNRESOLVED
     with pytest.raises(rec.RecorderError, match="not a complete pull"):
         rec.clear_refill_deferral(ro, w["file"], pulls=[failed], note="x", now=clk2.t, partial=True)
-    with pytest.raises(rec.RecorderError, match="not an incomplete pull"):
+    with pytest.raises(rec.RecorderError, match="not a failed attempt"):
         rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=second, note="x", now=clk2.t, partial=True)
     rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=[failed], note="piece 2 failed", now=clk2.t,
                               partial=True)
     assert failed not in rec.unaccounted_final_refills(ro, cal)  # review 5 MAJOR 2: explained, not evidence
+    (ro.candles / failed / "pull.json").write_text(json.dumps(
+        {"status": "complete", "finished_utc": rec.utc_iso(later), "origin": rec.REFILL_ORIGIN}), encoding="utf-8")
+    assert failed in rec.unaccounted_final_refills(ro, cal)  # review 6 MAJOR 3: rechecked, complete is not failed
+    (ro.candles / failed / "pull.json").write_text(json.dumps(
+        {"status": "failed", "finished_utc": rec.utc_iso(later), "origin": rec.REFILL_ORIGIN}), encoding="utf-8")
+    absent = f"day_KRW-BTC_{(later + timedelta(minutes=6)).strftime('%Y%m%dT%H%M%S')}000000Z"
+    (ro.candles / absent).mkdir()  # creation interrupted before pull.json
+    unreadable = f"day_KRW-BTC_{(later + timedelta(minutes=7)).strftime('%Y%m%dT%H%M%S')}000000Z"
+    (ro.candles / unreadable / "pull.json").mkdir(parents=True)  # pull.json that cannot be read as a file
+    with pytest.raises(rec.RecorderError, match="not a failed attempt"):
+        rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=[unreadable], note="x", now=clk2.t,
+                                  partial=True)
+    rec.clear_refill_deferral(ro, w["file"], pulls=[], failed_pulls=[absent], note="interrupted", now=clk2.t + timedelta(seconds=1),
+                              partial=True)
+    assert absent not in rec.unaccounted_final_refills(ro, cal)
+    assert unreadable in rec.unaccounted_final_refills(ro, cal)  # still unexplained: the user reconciles
     rec.clear_refill_deferral(ro, w["file"], pulls=second, note="piece 2 of 2", now=clk2.t)
-    assert rec.unaccounted_final_refills(ro, cal) == [] and rec.uncleared_refill_deferrals(ro) == []
+    assert rec.unaccounted_final_refills(ro, cal) == [unreadable] and rec.uncleared_refill_deferrals(ro) == []
     with pytest.raises(rec.RecorderError, match="already cleared"):
         rec.clear_refill_deferral(ro, w["file"], pulls=second, note="more", now=clk2.t, partial=True)
 

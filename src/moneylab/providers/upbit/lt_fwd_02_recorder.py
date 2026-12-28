@@ -115,15 +115,19 @@ _JOURNAL: ContextVar[tuple[Path, Path] | None] = ContextVar("lt_fwd_02_journal",
 _NOT_JOURNALED = frozenset({"record.lock"})  # the run lock is removed when the run ends
 
 
-def _create(path: Path, data: bytes) -> Path:
+def _create(path: Path, data: bytes, *, before_local: Callable[[], None] | None = None) -> Path:
     """Create-new (never overwrites); the parent directory is made first. An existing file raises
-    FileExistsError. Inside a journaled command, a study file goes to the journal first (D22)."""
+    FileExistsError. Inside a journaled command, a study file goes to the journal first (D22). `before_local`
+    runs just before the study file is written (after the journal copy): if it raises, the copy is removed and
+    nothing is published (the run limit at the publication boundary, review 6 MAJOR 4)."""
     j = _JOURNAL.get()
     if j is not None and path.name not in _NOT_JOURNALED and path.is_relative_to(j[0]):
         if _exists(path):
             raise FileExistsError(str(path))
         copy = _create_plain(j[1] / path.relative_to(j[0]), data)
         try:
+            if before_local is not None:
+                before_local()
             return _create_plain(path, data)
         except Exception as exc:
             # the copy goes only when the study file is known not to exist; a failure after the file was made
@@ -136,6 +140,8 @@ def _create(path: Path, data: bytes) -> Path:
             if not there:
                 copy.unlink(missing_ok=True)
             raise
+    if before_local is not None:
+        before_local()
     return _create_plain(path, data)
 
 
@@ -412,6 +418,20 @@ def refill_handling_records(roots: Roots) -> list[dict[str, Any]]:
     return [_read_json(f) for f in [*_files(base, "cleared_*.json"), *_files(base, "progress_*.json")]]
 
 
+def failed_attempt(d: Path) -> bool:
+    """A refill pull that is known not to be evidence (review 6 MAJOR 3): its pull.json is absent (creation
+    interrupted before it) or readable and says failed, with this study's refill origin. An unreadable pull.json
+    is not known to be either, so it is refused (fail closed)."""
+    f = d / PULL_FILE
+    if not _exists(f):
+        return True
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return doc.get("status") == "failed" and doc.get("origin") == REFILL_ORIGIN
+
+
 def _pull_complete(d: Path) -> bool:
     try:
         doc = json.loads((d / PULL_FILE).read_text(encoding="utf-8"))
@@ -458,10 +478,11 @@ def clear_refill_deferral(roots: Roots, name: str, *, pulls: list[str], note: st
                             "run can still finish them")
     for p in failed_pulls:
         d = roots.candles / p
-        if _PULL_DIR.match(p) is None or not _is_dir(d) or _pull_complete(d):
-            raise RecorderError(f"{p}: not an incomplete pull under {roots.candles} (a complete one is --pull)")
-        if p not in refill_pulls_after(roots, deferred):
-            raise RecorderError(f"{p}: not a refill pull of this study made after the deferral")
+        if _PULL_DIR.match(p) is None or not _is_dir(d) or _pull_created(p) < deferred:
+            raise RecorderError(f"{p}: not a pull under {roots.candles} made after the deferral")
+        if not failed_attempt(d):
+            raise RecorderError(f"{p}: not a failed attempt (pull.json must say failed with this study's refill "
+                                "origin, or be absent; an unreadable one is refused)")
     body = {"schema": SCHEMA, "study": ddc.STUDY_ID, "deferral": f.name, "refill": doc["refill"],
             "pulls": sorted(pulls), "failed_pulls": sorted(failed_pulls), "note": note,
             "cleared_utc": utc_iso(now)}
@@ -881,6 +902,21 @@ def _own_pending_windows(roots: Roots) -> list[tuple[datetime, datetime]]:
     return out
 
 
+def check_mode_after_start(roots: Roots, *, readiness: datetime | None) -> None:
+    """Once the study's start record exists (R), the trial (the DRY_RUN before R) collects nothing and no
+    readiness collection runs in either real mode: they share the real candles and budget with the study and
+    would take its priority room or enter its data set (user decision 2026-12-28 after review 6 MAJOR 1, 2)."""
+    study_start = Roots(roots.raw, roots.processed, "study").study / "start.json"
+    if roots.mode not in ("trial", "study") or not _is_file(study_start):
+        return
+    if roots.mode == "trial":
+        raise RecorderError("the study has started (its start record exists): the trial collects nothing more; "
+                            "nothing recorded or requested")
+    if readiness is not None:
+        raise RecorderError("the study has started: no readiness collection after its start record; nothing "
+                            "recorded or requested")
+
+
 def check_refill_priority(roots: Roots, kind: str, refill: tuple[datetime, datetime] | None) -> None:
     """9.1, risk-confirmation refills ahead of ordinary ones (user decision 2026-12-28, option (a) after review 4
     MAJOR 4): while a risk stop's confirmation is pending, an ordinary refill (one outside every pending check
@@ -918,6 +954,7 @@ def collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_pages
     if session.kind != kind:
         raise RecorderError(f"the candle client admits {session.kind} requests; this collection is {kind}")
     check_refill_priority(roots, kind, refill)
+    check_mode_after_start(roots, readiness=readiness)
     session.refill = refill
     with CandleRunLock(roots):
         if refill is not None and _is_file(roots.study / "start.json") \
@@ -1262,6 +1299,9 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
         if extra_refills:  # only the one authorized refill joins the initial data set
             raise RecorderError(f"integrity: refill pulls not of the recorded final re-collection: "
                                 f"{sorted(extra_refills)}")
+        # exactly the initial data set plus the one re-collection: any other pull (e.g. from another mode on the
+        # shared real candles) is left out and named (review 6 MAJOR 2)
+        pulls, ignored = final_recheck_pulls(pulls, first[1], done)
     if kind == "final":  # the boundary outside the study folder first (user's decision 2026-12-23)
         if hash_mirror is None:
             raise RecorderError(str(boundary_problem(roots, None)))
@@ -1273,10 +1313,20 @@ def _write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar |
     res = ev.quality(pulls, lo, hi, now=now, excluded=excluded)
     doc = {"schema": SCHEMA, "study": ddc.STUDY_ID, "mode": roots.mode, "kind": kind, "label": label,
            "input_cutoff_utc": now.isoformat(), "code_commit": code_commit} | res
+    if kind == "final_recheck":
+        doc["ignored_pulls"] = ignored
     return _create(roots.study / "quality" / label / f"{kind}_{_stamp(now)}.json", _json_bytes(doc)), doc
 
 
 CONFIRM_ALL = timedelta(hours=1, minutes=2)  # the last hourly bucket of a window is confirmed at end + 120 s
+
+
+def final_recheck_pulls(pulls: list[ev.PullData], first: dict[str, Any], done: dict[str, Any]
+                        ) -> tuple[list[ev.PullData], list[str]]:
+    """The final recheck's data set: exactly the initial final check's inputs plus the one re-collection's pulls,
+    and the names of every other pull left out (review 6 MAJOR 2)."""
+    allowed = {x["dir"] for x in first["inputs"]} | {x["dir"] for x in done["pulls"]}
+    return [p for p in pulls if p.dir in allowed], sorted(p.dir for p in pulls if p.dir not in allowed)
 
 
 def recheck_lost_inputs(roots: Roots, have: dict[str, str]) -> list[str]:
@@ -1433,7 +1483,10 @@ def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
     cutoff = None if first is None else datetime.fromisoformat(first[1]["input_cutoff_utc"])
     for doc in refill_handling_records(roots):
         if cutoff is None or _parse(doc["cleared_utc"]) < cutoff:
-            listed |= set(doc.get("pulls", [])) | set(doc.get("failed_pulls", []))  # failed: explained, not evidence
+            listed |= set(doc.get("pulls", []))
+            # failed attempts: explained, not evidence; checked again now, so a pull that reads complete later
+            # (or cannot be read) is unexplained again (review 6 MAJOR 3)
+            listed |= {x for x in doc.get("failed_pulls", []) if failed_attempt(roots.candles / x)}
     return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
 
 
@@ -2422,7 +2475,8 @@ def commit_run(roots: Roots, manifest: Path, runs: list[list[str]], *,
     if not runs:  # an execution that wrote only quality checks (e.g. a Monday check after 03:30): no run is committed
         doc["quality_only"] = True
     return _create(roots.study / "hashes" / published.strftime("%Y-%m-%d") / f"published_{_stamp(published)}.json",
-                   _json_bytes(doc))
+                   _json_bytes(doc),  # again after the mirror copy, at the local publication (review 6 MAJOR 4)
+                   before_local=lambda: _check_deadline(deadline, _now_utc(utcnow()), "commit marker"))
 
 
 def replay_run(roots: Roots, run_file: Path, *, code_commit: str) -> list[str]:
