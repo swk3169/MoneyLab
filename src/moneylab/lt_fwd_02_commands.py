@@ -173,6 +173,16 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
     fixture = _fixture_source(args)
     if fixture is None:
         return 1
+    if args.dry_run:
+        return _cmd_collect(args, settings)
+    with rec.Lt2Lock(_roots(args, settings, "fixture" if fixture else args.mode)):  # Y16: plan reads under it too
+        return _cmd_collect(args, settings)  # (review 15 MINOR 2)
+
+
+def _cmd_collect(args: argparse.Namespace, settings: Any) -> int:
+    fixture = _fixture_source(args)
+    if fixture is None:
+        return 1
     roots = _roots(args, settings, "fixture" if fixture else args.mode)
     now = datetime.now(UTC)
     if (args.refill_start is None) != (args.refill_end is None) or (args.refill_start and args.readiness) \
@@ -202,6 +212,16 @@ def cmd_collect(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_daily(args: argparse.Namespace, settings: Any) -> int:
+    fixture = _fixture_source(args)
+    if fixture is None:
+        return 1
+    if args.dry_run:
+        return _cmd_daily(args, settings)
+    with rec.Lt2Lock(_roots(args, settings, "fixture" if fixture else args.mode)):  # Y16: plan reads under it too
+        return _cmd_daily(args, settings)  # (review 15 MINOR 2)
+
+
+def _cmd_daily(args: argparse.Namespace, settings: Any) -> int:
     fixture = _fixture_source(args)
     if fixture is None:
         return 1
@@ -239,6 +259,13 @@ def cmd_daily(args: argparse.Namespace, settings: Any) -> int:
 
 
 def cmd_record(args: argparse.Namespace, settings: Any) -> int:
+    if args.dry_run:
+        return _cmd_record(args, settings)
+    with rec.Lt2Lock(_roots(args, settings, args.mode)):  # Y16: the plan's reads under it too (review 15 MINOR 2)
+        return _cmd_record(args, settings)
+
+
+def _cmd_record(args: argparse.Namespace, settings: Any) -> int:
     roots = _roots(args, settings, args.mode)
     now = datetime.now(UTC)
     commit, clean = _git_state()
