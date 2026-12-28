@@ -618,6 +618,31 @@ def test_an_intent_without_a_manifest_sha_does_not_match_a_missing_hash_file(dat
     assert any("intent" in p for p in s["mirror_problems"])
 
 
+def test_two_unreadable_hash_copies_are_not_a_mirror_match(data, tmp_path, monkeypatch):
+    # PR #91 Codex review 1 MAJOR: None == None in the mirror check
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    monkeypatch.setattr(dash, "_sha256", lambda p: None)  # every hash file and its copy unreadable
+    day = dash.Day("2026-12-25")
+    dash._mirror_check(data, data / TRIAL, "2026-12-25", day, mirror)
+    assert day.mirror == "differs"
+
+
+def test_a_pull_without_a_listed_digest_does_not_qualify(data, monkeypatch):
+    # PR #91 Codex review 1 MINOR: the listed digest must exist before the three-way comparison
+    paths = make_day(data, "2026-12-25")
+    run = json.loads((data / paths["run"]).read_text(encoding="utf-8"))
+    for inp in run["inputs"]:
+        inp.pop("pull_json_sha256", None)  # the input omits it too
+    commit = next(c for c in dash.commits(data, data / TRIAL, dash._sha256(data / TRIAL / "start.json"))
+                  if c.valid)
+    commit.files = {k: v for k, v in commit.files.items() if not k.endswith("pull.json")}  # not listed
+    monkeypatch.setattr(dash, "_sha256", lambda p: None)  # and hashing the pull fails
+    why = dash._ready(data, "2026-12-25", run, commit, CODE)
+    assert "no complete day pull of the date among its inputs" in why
+    assert "no complete hour pull of the date among its inputs" in why
+
+
 # review 5 NOTE: journal copies and publication intents are compared, not only counted
 
 def _journal(data: Path, mirror: Path, rel: str) -> Path:

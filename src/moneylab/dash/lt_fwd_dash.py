@@ -258,9 +258,11 @@ def _mirror_check(data: Path, study: Path, d: str, day: Day, mirror: Path | None
     for name, f in local.items():
         if name not in copies:
             status = "missing copy"
-        elif _sha256(copies[name]) != _sha256(f):
-            day.mirror = "differs"
-            return
+        else:
+            a, b = _sha256(copies[name]), _sha256(f)
+            if a is None or b is None or a != b:  # two unreadable files are not a match (None == None)
+                day.mirror = "differs"
+                return
     day.mirror = status
 
 
@@ -350,7 +352,8 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
         # the interval agrees in the input, the stored pull and its folder name (lt_fwd_recorder.pull_data)
         if pull.get("status") == "complete" and pull.get("market") == "KRW-BTC" \
                 and pull.get("interval") == inp.get("interval") == interval \
-                and commit.files.get(rel) == inp.get("pull_json_sha256") == _sha256(data / rel):
+                and isinstance(commit.files.get(rel), str) \
+                and commit.files.get(rel) == inp.get("pull_json_sha256") == _sha256(data / rel):  # no None match
             have.add(interval)
     why += [f"no complete {i} pull of the date among its inputs" for i in ("day", "hour") if i not in have]
     cells = _sub(run, "cells")
