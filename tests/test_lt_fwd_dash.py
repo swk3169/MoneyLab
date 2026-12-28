@@ -643,6 +643,23 @@ def test_a_pull_without_a_listed_digest_does_not_qualify(data, monkeypatch):
     assert "no complete hour pull of the date among its inputs" in why
 
 
+@pytest.mark.parametrize("key", ["run_utc", "record_date"])
+def test_a_run_and_end_state_both_without_their_identity_do_not_pair(data, monkeypatch, key):
+    # PR #91 Codex review 2 MINOR: a field missing from both documents is not a match
+    make_day(data, "2026-12-25")
+    real = dash._doc
+
+    def strip(path):
+        doc = real(path)
+        if isinstance(doc, dict) and ("run_file" in doc or "inputs" in doc):  # the end state and the run
+            doc.pop(key, None)
+        return doc
+    monkeypatch.setattr(dash, "_doc", strip)
+    s = dash.collect(data, "trial", None, CODE)
+    assert any("do not belong to the same run" in p for p in s["commit_problems"])
+    assert not any(d.counts for d in s["days"])
+
+
 # review 5 NOTE: journal copies and publication intents are compared, not only counted
 
 def _journal(data: Path, mirror: Path, rel: str) -> Path:
