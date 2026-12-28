@@ -262,6 +262,16 @@ def _mirror_check(data: Path, study: Path, d: str, day: Day, mirror: Path | None
     day.mirror = status
 
 
+def _is_tmp(p: Path) -> bool:
+    return p.name.startswith(".") and p.name.endswith(TMP_SUFFIX)
+
+
+def _journal_files(journal: Path) -> list[Path]:
+    """The published journal copies: an unpublished temporary file of the atomic writer is neither checked nor
+    counted (PR #80 Codex review 7 MINOR 2)."""
+    return [m for m in _files(journal, "**/*") if not _is_tmp(m)]
+
+
 def mirror_evidence(data: Path, study: Path, mirror: Path | None) -> list[str]:
     """As lt_fwd_recorder.journal_problems and intent_problems: journal copies whose study file is missing or
     has other bytes, and publication intents whose hash file the study folder lacks, holds with other bytes, or
@@ -272,9 +282,7 @@ def mirror_evidence(data: Path, study: Path, mirror: Path | None) -> list[str]:
     study_rel = study.relative_to(data).as_posix()
     out = []
     journal = base / "journal"
-    for m in _files(journal, "**/*"):
-        if m.name.startswith(".") and m.name.endswith(TMP_SUFFIX):
-            continue
+    for m in _journal_files(journal):
         rel = f"{study_rel}/{m.relative_to(journal).as_posix()}"
         got = _sha256(data / rel)
         if got is None:
@@ -436,7 +444,7 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
                       for p in _files(study / "reports", "*")]
     if mirror is not None:
         base = mirror / study.name
-        out["journal"] = len(_files(base / "journal", "**/*"))
+        out["journal"] = len(_journal_files(base / "journal"))
         out["intents"] = len(_files(base / "intents", "*.json"))
     return out
 
@@ -454,6 +462,19 @@ def readiness_streak(days: list[Day]) -> int:
 
 def _e(x: Any) -> str:
     return html.escape(str(x), quote=True)
+
+
+def _count(n: Any, one: str, many: str) -> str:
+    return f"{_e(n)} {one if n == 1 else many}"
+
+
+def _day_verdict(mode: str, d: Day) -> str:
+    """Trial: whether the date counts toward the readiness record. Study (PR #80 Codex review 7 MINOR 1): readiness
+    does not apply, so the column shows the same checks as "ok" or the problems found."""
+    reasons = f": {_e('; '.join(d.why_not))}" if d.why_not else ""
+    if mode == "trial":
+        return "yes" if d.counts else "no" + reasons
+    return "ok" if not d.why_not else "problems" + reasons
 
 
 def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) -> str:
@@ -484,8 +505,9 @@ def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) 
             parts.append(f"<p class='{'ok' if streak >= 3 else 'muted'}'>Readiness days on {_e(code_commit[:12])} "
                          f"in a row: <b>{streak} of 3</b></p>")
         if s["journal"] is not None:
-            parts.append(f"<p class='muted'>Mirror: {_e(s['intents'])} publication intents, {_e(s['journal'])} "
-                         "journal copies</p>")
+            intents = _count(s["intents"], "publication intent", "publication intents")
+            parts.append(f"<p class='muted'>Mirror: {intents}, {_count(s['journal'], 'journal copy', 'journal copies')}"
+                         "</p>")
         if s.get("mirror_problems"):
             parts.append("<p class='bad'>Mirror journal / intent problems: "
                          + "<br>".join(_e(p) for p in s["mirror_problems"][:10]) + "</p>")
@@ -493,11 +515,12 @@ def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) 
             parts.append("<p class='bad'>Commit problems: " + "<br>".join(_e(p) for p in s["commit_problems"][:10])
                          + "</p>")
         parts.append("<table><tr><th>date</th><th>snapshot</th><th>pulls</th><th>runs</th><th>hash files</th>"
-                     "<th>files checked</th><th>problems</th><th>mirror</th><th>counts</th></tr>")
+                     "<th>files checked</th><th>problems</th><th>mirror</th>"
+                     f"<th>{'counts' if s['mode'] == 'trial' else 'checks'}</th></tr>")
         for d in s["days"]:
             runs = "<br>".join(_e(r) for r in d.runs) or "—"
             bad = "<br>".join(_e(m) for m in d.mismatches[:10]) or "0"
-            counts = "yes" if d.counts else "no" + (f": {_e('; '.join(d.why_not))}" if d.why_not else "")
+            counts = _day_verdict(s["mode"], d)
             mcls = "ok" if d.mirror == "ok" else "muted" if d.mirror in ("no mirror", "missing copy") else "bad"
             parts.append(
                 f"<tr><td>{_e(d.date)}</td><td class='{'ok' if d.snapshot == 'VALID' else 'bad'}'>{_e(d.snapshot)}</td>"
