@@ -588,6 +588,36 @@ def test_a_study_with_no_evidence_and_no_start_record_is_not_started(tmp_path):
     assert "No start record in" in dash.render([s], now=datetime.now(UTC), code_commit=CODE)
 
 
+@pytest.mark.parametrize("folder", ["quality", "reports"])
+def test_a_study_with_only_quality_checks_or_reports_is_not_shown_as_not_started(tmp_path, folder):
+    # PR #80 Codex review 6 follow-up: those folders are study evidence too
+    _w(tmp_path / "data" / TRIAL / folder / "2026-12-28" / "x.json", "{}")
+    s = dash.collect(tmp_path / "data", "trial", None, CODE)
+    assert s["start"] is None and s["start_problem"] is not None
+
+
+def test_a_marker_without_a_manifest_sha_does_not_match_a_missing_hash_file(data):
+    # PR #80 Codex review 6 follow-up: None == None must not pass
+    paths = make_day(data, "2026-12-25")
+    mk = data / paths["marker"]
+    doc = json.loads(mk.read_text(encoding="utf-8"))
+    del doc["manifest_sha256"]
+    mk.write_text(json.dumps(doc), encoding="utf-8")
+    (data / paths["manifest"]).unlink()
+    s = dash.collect(data, "trial", None, CODE)
+    assert any("its hash file is missing or differs" in p for p in s["commit_problems"])
+    assert not s["days"][0].counts
+
+
+def test_an_intent_without_a_manifest_sha_does_not_match_a_missing_hash_file(data, tmp_path):
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror)
+    _w(mirror / "lt_fwd_01-trial" / "intents" / "intent_20261225T011012000000Z.json",
+       json.dumps({"manifest": f"{TRIAL}/hashes/2026-12-25/manifest_gone.json"}))
+    s = dash.collect(data, "trial", mirror, CODE)
+    assert any("intent" in p for p in s["mirror_problems"])
+
+
 # review 5 NOTE: journal copies and publication intents are compared, not only counted
 
 def _journal(data: Path, mirror: Path, rel: str) -> Path:

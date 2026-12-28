@@ -217,7 +217,9 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
             runs = []
         man_rel = str(doc.get("manifest", ""))
         files: dict[str, str] = {}
-        if not man_rel.startswith(f"{study_rel}/hashes/") or _sha256(data / man_rel) != doc.get("manifest_sha256"):
+        want = doc.get("manifest_sha256")  # a missing sha must not match a missing file (None == None)
+        if not man_rel.startswith(f"{study_rel}/hashes/") or not isinstance(want, str) \
+                or _sha256(data / man_rel) != want:
             problems.append(f"{_ref(rel)}: its hash file is missing or differs")
             man_rel, valid = "", False
         else:
@@ -292,8 +294,9 @@ def mirror_evidence(data: Path, study: Path, mirror: Path | None) -> list[str]:
     for f in _files(base / "intents", "intent_*.json"):
         doc = _doc(f) or {}
         man = doc.get("manifest")
-        ok = isinstance(man, str) and man.startswith(f"{study_rel}/hashes/") \
-            and _sha256(data / man) == doc.get("manifest_sha256")
+        want = doc.get("manifest_sha256")
+        ok = isinstance(man, str) and man.startswith(f"{study_rel}/hashes/") and isinstance(want, str) \
+            and _sha256(data / man) == want  # a missing sha must not match a missing file (None == None)
         if not ok:
             out.append(f"{_ref(f'{study.name}/intents/{f.name}')}: its hash file is missing from the study folder, "
                        "differs, or the intent is unreadable")
@@ -368,7 +371,8 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
         # not started, unless the study folder or the mirror already holds evidence: then the start record was
         # lost or damaged, and every check still runs (no run can count without it)
         evidence = (study / "start.json").exists() or any(
-            _dirs(p) or _files(p, "*") for p in (study / "records", study / "hashes")) \
+            _dirs(p) or _files(p, "*") for p in (study / "records", study / "hashes", study / "quality",
+                                                 study / "reports")) \
             or (mirror is not None and (mirror / study.name).is_dir())
         if not evidence:
             return out
