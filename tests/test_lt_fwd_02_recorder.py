@@ -519,7 +519,7 @@ def test_run_limit_stops_before_publication(tmp_path):
     out = rec.daily_run(ro, lambda k, dl: candle_client(ro, k, clk, deadline=dl), now=clk.t, code_commit=COMMIT,
                         clean=False, max_pages=2, utcnow=clk.now)
     assert "run limit" in out["collect_error"] and out["written"] == []  # no request past start + 1 h
-    daily(ro, j0)  # the collection of a normal run, then records written past the limit are not published
+    daily(ro, j0, enforce=False)  # a normal run (the regular slot was used), then late records are not published
     late = j0 + DAY + timedelta(hours=3)  # the next date (INPUT_MISSING records), past its run limit
     with pytest.raises(rec.RecorderError, match="run limit"):
         rec.record(ro, now=late, code_commit=COMMIT, clean=False, utcnow=lambda: late,
@@ -602,3 +602,77 @@ def test_final_report_grades_ddc_with_the_ddc_order_table(tmp_path, monkeypatch)
     assert set(doc["grades"]) == {"DDC"} and "promotion_order" not in doc
     assert g["grade"] == "NOT_EVALUABLE" and g["grading_row"] == 2  # final quality INVALID (sparse synthetic data)
     assert "ddc" in g and "b5_d" in g and len(doc["cells"]) == 96
+
+
+# --- review 2 ---------------------------------------------------------------------------------------------------
+
+def test_an_earlier_done_refill_does_not_answer_a_later_deferral(tmp_path):
+    ro = roots(tmp_path)
+    rng = (R_DAY - 3 * DAY, R_DAY - DAY)
+    clk = Clock(datetime(2026, 6, 10, 16, 10, tzinfo=UTC))
+    rec.collect(candle_client(ro, "other", clk), ro, now=clk.t, max_pages=5, utcnow=clk.now, refill=rng)
+    later = datetime(2026, 6, 12, 16, 10, tzinfo=UTC)  # the same dates are needed again (MAJOR 1)
+    with pytest.raises(rec.BudgetDeferred):
+        rec.RequestBudget(ro, utcnow=lambda: later).admit("other", rec.DAY_BUDGET + 1, refill=rng)
+    assert [p["refill"] for p in rec.pending_refills(ro)] == [[rec.utc_iso(rng[0]), rec.utc_iso(rng[1])]]
+    clk2 = Clock(later + DAY)
+    rec.collect(candle_client(ro, "other", clk2), ro, now=clk2.t, max_pages=5, utcnow=clk2.now, refill=rng)
+    assert rec.pending_refills(ro) == []
+
+
+def test_other_work_waits_while_a_risk_stop_is_pending(tmp_path, monkeypatch):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    t = datetime(2026, 6, 25, 16, 0, tzinfo=UTC)
+    b = rec.RequestBudget(ro, utcnow=lambda: t)
+    b.admit("other", 4)  # room, and nothing pending
+    st = ddc.initial_state(ddc.CANDIDATE, "E0")
+    st.risk, st.risk_check = lf.RISK_STOP_PENDING, rec.utc_iso(dev.first_weekly_monday(lf.Calendar(R_DAY)))
+    monkeypatch.setattr(rec, "_candidate_states", lambda r: {ddc.CANDIDATE: ("2026-06-20T00:00:00Z", st)})
+    with pytest.raises(rec.BudgetDeferred, match="risk stop is pending"):  # MAJOR 2: the confirmation first
+        b.admit("other", 4)
+    b.admit("risk_refill", 4)
+    (doc,) = [json.loads(p.read_text(encoding="utf-8")) for p in (ro.requests / "2026-06-25").glob("deferred_*")]
+    assert doc["behind_pending_risk_stop"] is True
+
+
+def test_an_outstanding_refill_after_the_final_collection_time_is_accounted(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    mirror = tmp_path / "mirror"
+    now = cal.j0 + rec.FINAL_AFTER + timedelta(hours=1)
+    clk = Clock(now, tick=timedelta(milliseconds=1))
+    rec.collect(candle_client(ro, "other", clk), ro, now=now, max_pages=5, utcnow=clk.now,
+                refill=(cal.j0 + 10 * DAY, cal.j0 + 12 * DAY), hash_mirror=mirror)
+    assert rec.refill_pulls_after(ro, cal.j0 + rec.FINAL_AFTER)  # a refill pull after the threshold ...
+    assert rec.unaccounted_final_refills(ro, cal) == []  # ... that its done record accounts for (MAJOR 3)
+    assert rec.final_collection_state(ro, cal) is None
+
+
+def test_the_regular_slot_runs_once(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    out = daily(ro, j0, answers=[(429, "2")])
+    assert "429" in out["collect_error"]
+    with pytest.raises(rec.RecorderError, match="already ran"):  # MAJOR 6: not again at 02:21
+        daily(ro, j0, at=timedelta(hours=2, minutes=21))
+    assert daily(ro, j0, at=timedelta(hours=14, minutes=20))["slot"] == "retry"
+
+
+def test_standalone_record_runs_only_after_the_daily_slots():
+    d = R_DAY
+    for bad in (timedelta(hours=1, minutes=10), timedelta(hours=2, minutes=30), timedelta(hours=10),
+                timedelta(hours=15, minutes=19), timedelta(hours=23, minutes=50)):
+        with pytest.raises(rec.RecorderError, match="15:20 and 23:50"):  # MAJOR 5
+            rec.check_standalone_record_time(d + bad)
+    rec.check_standalone_record_time(d + timedelta(hours=15, minutes=20))
+    rec.check_standalone_record_time(d + timedelta(hours=23, minutes=49))
+
+
+def test_a_restarted_snapshot_after_a_valid_one_sends_nothing(tmp_path):
+    out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
+    assert out[0]["valid"] and len(session.calls) == 1
+    again, session2 = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 15, tzinfo=UTC))
+    assert again == [] and session2.calls == []  # MINOR 1

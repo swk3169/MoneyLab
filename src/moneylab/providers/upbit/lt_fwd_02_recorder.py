@@ -304,7 +304,8 @@ class RequestBudget:
                        refill: tuple[datetime, datetime] | None = None) -> int:
         """Requests kept for work of a higher priority than `kind` that may still come today: the snapshot
         slots, the daily collections, and (for other work) every deferred risk-confirmation refill not yet
-        collected (review 1 MAJOR 4)."""
+        collected (review 1 MAJOR 4). While a risk stop is pending, other work is not admitted at all (admit):
+        the size of its confirmation refill is not known before the check (review 2 MAJOR 2)."""
         rank, day = PRIORITIES.index(kind), _day0(t)
         out = 0
         if rank > 0 and t < day + timedelta(hours=1):
@@ -327,21 +328,21 @@ class RequestBudget:
         used = self.used(t)
         above = self.reserved_above(kind, t, used, refill)
         total = sum(used.values())
-        if total + above + need <= DAY_BUDGET:
+        behind_risk = kind == "other" and risk_pending(self.roots)
+        if total + above + need <= DAY_BUDGET and not behind_risk:
             return
         rng = None if refill is None else [utc_iso(refill[0]), utc_iso(refill[1])]
         doc = {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "request_deferred", "request_kind": kind,
                "need": need, "used": used, "reserved_for_higher": above, "budget": DAY_BUDGET,
-               "refill": rng, "deferred_utc": utc_iso(t), "deferred_to": "a later UTC day",
+               "behind_pending_risk_stop": behind_risk, "refill": rng, "deferred_utc": utc_iso(t),
+               "deferred_to": "a later UTC day",
                "note": "a deferral alone does not end a check; the check stays pending (9.1)"}
         _create_plain(self.day_dir(t) / f"deferred_{_stamp(t)}_{kind}.json", _json_bytes(doc))
-        if refill is not None:
-            try:  # the first deferral of a range is the pending record; a later one changes nothing
-                _create_plain(refill_record(self.roots, "pending", refill), _json_bytes(doc))
-            except FileExistsError:
-                pass
-        raise BudgetDeferred(f"request budget: {kind} needs {need}, {total} used today and {above} kept for higher "
-                             f"priorities of {DAY_BUDGET}: deferred to a later UTC day (recorded)")
+        if refill is not None and not any(p["refill"] == rng for p in pending_refills(self.roots)):
+            _create_plain(refill_record(self.roots, "pending", refill, _stamp(t)), _json_bytes(doc))
+        why = "a risk stop is pending (its confirmation refill comes first)" if behind_risk else (
+            f"{total} used today and {above} kept for higher priorities of {DAY_BUDGET}")
+        raise BudgetDeferred(f"request budget: {kind} needs {need}, {why}: deferred to a later UTC day (recorded)")
 
     def candle_sends(self, t: datetime) -> list[datetime]:
         """Send times of the day's candle requests (every kind but snapshot), oldest first: the admission
@@ -375,19 +376,40 @@ class RequestBudget:
              "received_utc": utc_iso(_now_utc(self.utcnow()))}))
 
 
-def refill_record(roots: Roots, what: str, refill: tuple[datetime, datetime], stamp: str | None = None) -> Path:
-    """`<requests>/refills/pending_<start>_<end>.json` (the first deferral of a refill range) or
-    `done_<start>_<end>_<stamp>.json` (a refill of that range collected in full)."""
-    rng = f"{_stamp(refill[0])}_{_stamp(refill[1])}"
-    return roots.requests / "refills" / (f"{what}_{rng}.json" if stamp is None else f"{what}_{rng}_{stamp}.json")
+def refill_record(roots: Roots, what: str, refill: tuple[datetime, datetime], stamp: str) -> Path:
+    """`<requests>/refills/pending_<start>_<end>_<stamp>.json` (a deferral of a refill range that no pending
+    record still open covers) or `done_<start>_<end>_<stamp>.json` (a refill of that range collected in full)."""
+    return roots.requests / "refills" / f"{what}_{_stamp(refill[0])}_{_stamp(refill[1])}_{stamp}.json"
+
+
+_REFILL_NAME = re.compile(r"^(?P<what>pending|done)_(?P<range>\d{8}T\d{12}Z_\d{8}T\d{12}Z)_(?P<stamp>\d{8}T\d{12}Z)"
+                          r"\.json$")
+
+
+def _refill_records(roots: Roots, what: str) -> list[tuple[str, str, Path]]:
+    """(range, stamp, path) of the pending or done records, oldest first."""
+    out = []
+    for f in _files(roots.requests / "refills", f"{what}_*.json"):
+        m = _REFILL_NAME.match(f.name)
+        if m is None:
+            raise RecorderError(f"integrity: unexpected refill record {f.name}")
+        out.append((m.group("range"), m.group("stamp"), f))
+    return sorted(out, key=lambda x: x[1])
 
 
 def pending_refills(roots: Roots) -> list[dict[str, Any]]:
-    """Deferred refills not yet collected (a pending record with no done record of the same range)."""
-    base = roots.requests / "refills"
-    done = {f.name[len("done_"):].rsplit("_", 1)[0] for f in _files(base, "done_*.json")}
-    return [_read_json(f) for f in _files(base, "pending_*.json")
-            if f.name[len("pending_"):-len(".json")] not in done]
+    """Deferred refills not yet collected: a pending record with no done record of the same range made after
+    it. A refill collected earlier does not answer a later deferral of the same dates (review 2 MAJOR 1)."""
+    done = _refill_records(roots, "done")
+    return [_read_json(f) for rng, stamp, f in _refill_records(roots, "pending")
+            if not any(r == rng and s > stamp for r, s, _ in done)]
+
+
+def risk_pending(roots: Roots) -> bool:
+    """A judged candidate's risk stop waits for its confirmation check (stop rule 1)."""
+    if not _is_file(roots.study / "start.json"):
+        return False
+    return any(v is not None and v[1].risk == lf.RISK_STOP_PENDING for v in _candidate_states(roots).values())
 
 
 class CandleRunLock:
@@ -586,6 +608,9 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
         return claims / f"slot_{t.strftime('%H%M%S')}.json"
 
     # a slot is claimed on disk before its request, so a restarted process never sends in it again (MAJOR 6)
+    if any(_read_json(f).get("valid") is True
+           for f in _files(roots.orderbook / base.strftime("%Y-%m-%d"), "*.json")):
+        return []  # the date has its valid snapshot: a restarted window sends nothing (review 2 MINOR 1)
     claimed = [t for t in slots if _is_file(claim_of(t))]
     used: set[datetime] = {t for t in slots if claimed and t <= max(claimed)}
     out = []
@@ -826,18 +851,21 @@ def _collect(client: UpbitCandleClient, roots: Roots, *, now: datetime, max_page
                                     origin=f"{ddc.STUDY_ID} {'refill' if refill else ('readiness' if readiness else 'collect')}", max_pages=max_pages,
                                     utcnow=utcnow)
         out.append({"interval": p["interval"], "dir": store.dir.name, "candles": len(pull.candles)})
+    session = getattr(getattr(client, "http", None), "session", None)
+    if isinstance(session, CandleAdmission) and session.ended is not None:
+        # the pages are kept, but a run that saw 429 or sec = 0 is a failed collection (9.1, review 1 MAJOR 1),
+        # and nothing marks it done: a final re-collection stopped this way is left unresolved for the user
+        # (FINAL_REFILL_UNRESOLVED, as one stopped by a transport error; review 2 MAJOR 4)
+        raise RateLimited(f"{session.ended} in this run: the collection failed (its pages are kept)")
     if state == FINAL_REFILL_OPEN:
         _create(roots.study / "quality" / "final" / f"{REFILL_DONE}_{_stamp(now)}.json", _json_bytes(
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": REFILL_DONE, "pulls": [
                 {"dir": o["dir"], "interval": o["interval"],
                  "pull_json_sha256": sha256_file(roots.candles / o["dir"] / PULL_FILE)} for o in out]}))
-    session = getattr(getattr(client, "http", None), "session", None)
-    if isinstance(session, CandleAdmission) and session.ended is not None:
-        # the pages are kept, but a run that saw 429 or sec = 0 is a failed collection (9.1, review 1 MAJOR 1)
-        raise RateLimited(f"{session.ended} in this run: the collection failed (its pages are kept)")
     if refill is not None:
-        _create_plain(refill_record(roots, "done", refill, _stamp(now)), _json_bytes(
+        _create_plain(refill_record(roots, "done", refill, _stamp(_now_utc(utcnow()))), _json_bytes(
             {"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "refill_done", "request_kind": kind,
+             "final_recollection": state == FINAL_REFILL_OPEN,
              "range": [utc_iso(refill[0]), utc_iso(refill[1])], "pulls": [o["dir"] for o in out]}))
     return out
 
@@ -1295,6 +1323,14 @@ def unaccounted_final_refills(roots: Roots, cal: lf.Calendar) -> list[str]:
     the final re-collection) that no done record lists. Anchored on the raw pulls, not on study files, so a
     restore of the study folder cannot reopen the one final re-collection (review 11, 12)."""
     listed = {x["dir"] for f in quality_files(roots, "final", REFILL_DONE) for x in _read_json(f).get("pulls", [])}
+    # an outstanding (deferred) refill finished before the final check starts (9.1) is not the final
+    # re-collection: its raw done record, also outside the study folder, accounts for it (review 2 MAJOR 3)
+    first = latest_quality(roots, "final", "final")
+    for _, stamp, f in _refill_records(roots, "done"):
+        doc = _read_json(f)
+        before_final = first is None or stamp < _stamp(datetime.fromisoformat(first[1]["input_cutoff_utc"]))
+        if not doc.get("final_recollection", True) and before_final:
+            listed |= set(doc.get("pulls", []))
     return [d for d in refill_pulls_after(roots, cal.j0 + FINAL_AFTER) if d not in listed]
 
 
@@ -2091,6 +2127,14 @@ def daily_run(roots: Roots, client_for: Callable[[str, datetime], UpbitCandleCli
     (a missing close is INPUT_MISSING by the engine). `client_for(kind, deadline)`: the admitted candle client."""
     now = _now_utc(now)
     slot = daily_slot(roots, now) if enforce_slot else "unchecked"
+    if enforce_slot:  # one run per slot: a second invocation never sends in the same slot (review 2 MAJOR 6)
+        claim = RequestBudget(roots, utcnow=lambda: now).day_dir(now) / f"daily_{slot}.json"
+        try:
+            _create_plain(claim, _json_bytes({"schema": SCHEMA, "study": ddc.STUDY_ID, "kind": "daily_slot",
+                                              "slot": slot, "claimed_utc": utc_iso(now), "pid": os.getpid()}))
+        except FileExistsError as exc:
+            raise RecorderError(f"the {slot} slot of {now.strftime('%Y-%m-%d')} already ran ({claim.name}): not "
+                                "run again in the same slot (9.1)") from exc
     deadline = now + RUN_LIMIT
     out: dict[str, Any] = {"slot": slot, "deadline_utc": utc_iso(deadline), "collect": None, "collect_error": None,
                            "written": []}
@@ -2108,6 +2152,17 @@ def daily_run(roots: Roots, client_for: Callable[[str, datetime], UpbitCandleCli
     out["written"] = record(roots, now=_now_utc(utcnow()), code_commit=code_commit, clean=clean, utcnow=utcnow,
                             hash_mirror=hash_mirror, deadline=deadline)
     return out
+
+
+def check_standalone_record_time(now: datetime) -> None:
+    """`lt-fwd2-record` on its own (recovery) runs only after the day's daily slots: from the retry slot's run
+    limit (15:20 UTC) to 23:50. Earlier it could publish the day's records before the 02:20 collection, or make
+    the daily hash file that closes the 14:20 retry slot (9.2, review 2 MAJOR 5)."""
+    now = _now_utc(now)
+    day = _day0(now)
+    if not day + RETRY_SLOT + RUN_LIMIT <= now < day + RECORD_NOT_AFTER:
+        raise RecorderError(f"lt-fwd2-record on its own runs between 15:20 and 23:50 UTC (after the daily slots; "
+                            f"the daily run records at 02:20 and 14:20), not {utc_iso(now)}")
 
 
 def day_plan(roots: Roots, now: datetime) -> dict[str, Any]:

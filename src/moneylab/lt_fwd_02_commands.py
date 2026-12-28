@@ -208,6 +208,7 @@ def cmd_record(args: argparse.Namespace, settings: Any) -> int:
     if args.dry_run:
         _print(plan + ["  dry run: no file"])
         return 0
+    rec.check_standalone_record_time(now)  # after the daily slots only (9.2)
     _print(plan)
     for p in rec.record(roots, now=now, code_commit=commit, clean=clean, hash_mirror=_mirror(args)):
         print(f"  wrote {p}")
