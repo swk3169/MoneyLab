@@ -503,6 +503,28 @@ def test_a_refillable_weekly_recheck_waits_for_a_recollection(tmp_path):
     assert set(pulls) <= {x["dir"] for x in doc["inputs"]}  # the refill is in the recheck's own inputs
 
 
+def test_the_final_check_and_rechecks_are_serialized(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    cal = lf.Calendar(R_DAY)
+    now = cal.j0 + rec.FINAL_AFTER + DAY
+    with rec.CandleRunLock(ro):  # a collection is admitted: the final check waits (review 11 MAJOR 1)
+        with pytest.raises(rec.RecorderError, match="another candle run"):
+            rec.write_quality(ro, "final", now=now, cal=cal)
+    monday = dev.first_weekly_monday(cal)
+    with rec.StudyLock(ro):  # another recheck (or a record run) is running (review 11 MAJOR 2)
+        with pytest.raises(rec.RecorderError, match="another record run"):
+            rec.write_quality(ro, "recheck", now=monday + DAY, cal=cal, monday=monday)
+    assert not rec.CandleRunLock(ro).path.exists() and not (ro.study / "record.lock").exists()
+
+
+def test_an_overlapping_snapshot_process_stops_after_the_others_success(tmp_path, monkeypatch):
+    answers = iter([False, True])  # no valid snapshot at entry; another process stored one before our slot
+    monkeypatch.setattr(rec, "has_valid_snapshot", lambda r, d: next(answers, True))
+    out, session = snap(tmp_path, datetime(2026, 6, 10, 0, 59, 5, tzinfo=UTC))
+    assert out == [] and session.calls == []  # review 11 MINOR 1: nothing sent after the success
+
+
 def test_cross_run_spacing_counts_from_the_response(tmp_path):
     ro = roots(tmp_path)
     t = datetime(2026, 6, 10, 12, 10, tzinfo=UTC)

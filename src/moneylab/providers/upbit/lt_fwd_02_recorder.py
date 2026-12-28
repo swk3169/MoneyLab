@@ -757,6 +757,8 @@ def snapshot_window(client: HttpClient, roots: Roots, *, utcnow: Callable[[], da
             sleep((ahead[0] - now).total_seconds())
             continue  # re-check the clock after waking (R1)
         used.update(t for t in slots if t <= max(passed))  # the latest passed slot only, never a burst
+        if has_valid_snapshot(roots, base):  # another process got it meanwhile: stop after success (review 11 MINOR 1)
+            break
         try:
             _create_plain(claim_of(max(passed)), _json_bytes({"schema": SCHEMA, "study": ddc.STUDY_ID,
                                                               "kind": "snapshot_slot", "slot_utc": utc_iso(max(passed)),
@@ -1251,9 +1253,16 @@ def write_quality(roots: Roots, kind: str, *, now: datetime, cal: lf.Calendar | 
                   r_day: datetime | None = None, monday: datetime | None = None,
                   code_commit: str = "unknown", clean: bool = False, hash_mirror: Path | None = None
                   ) -> tuple[Path, dict[str, Any]]:
-    """See _write_quality. The final checks hold the study lock (they cannot overlap a final refill or the
-    final report, review 7 MINOR-03); the weekly and recheck kinds run inside or beside a record run as before."""
+    """See _write_quality. The final checks hold the candle lock and then the study lock: no collection can be
+    admitted between their state check and their publication (review 11 MAJOR 1), and they cannot overlap a
+    final refill or the final report (review 7 MINOR-03). A recheck holds the study lock, so two rechecks of
+    one Monday never both pass the once-only check (review 11 MAJOR 2). The weekly kind runs inside a record
+    run (which holds the study lock) as before. Locks are always taken in that order (candle, then study)."""
     if kind in ("final", "final_recheck"):
+        with CandleRunLock(roots), StudyLock(roots):
+            return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
+                                  code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
+    if kind == "recheck":
         with StudyLock(roots):
             return _write_quality(roots, kind, now=now, cal=cal, r_day=r_day, monday=monday,
                                   code_commit=code_commit, clean=clean, hash_mirror=hash_mirror)
