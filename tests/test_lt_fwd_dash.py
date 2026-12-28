@@ -697,3 +697,20 @@ def test_mirror_counts_use_singular_and_plural(data, tmp_path):
     s["intents"] = 1
     page = dash.render([s], now=datetime(2026, 12, 25, 2, tzinfo=UTC), code_commit=CODE)
     assert "1 publication intent, 2 journal copies</p>" in page
+
+
+@pytest.mark.parametrize("with_copy", [True, False])
+def test_a_study_row_without_its_required_mirror_copy_is_not_ok(data, tmp_path, monkeypatch, with_copy):
+    # PR #84 Codex review 8 NOTE: the recorder requires the hash mirror in study mode (D22)
+    mirror = tmp_path / "m"
+    make_day(data, "2026-12-25", mirror=mirror if with_copy else None)
+    if not with_copy:
+        (mirror / "lt_fwd_01-trial").mkdir(parents=True)
+    monkeypatch.setitem(dash.STUDY_DIRS, "study", "lt_fwd_01-trial")  # the synthetic folder, read as a study
+    (day,) = dash.collect(data, "study", mirror, CODE)["days"]
+    if with_copy:
+        assert day.mirror == "ok" and day.why_not == [] and not day.counts
+    else:
+        assert day.mirror == "missing copy" and day.why_not == ["mirror: missing copy (required in study mode)"]
+        trial_day = _one_day(data, mirror)
+        assert trial_day.mirror == "missing copy" and trial_day.counts  # trial: the mirror came later; unchanged

@@ -434,6 +434,9 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
             day.why_not.append("no hash file")
         if day.mirror in ("differs", "only in mirror"):
             day.why_not.append(f"mirror: {day.mirror}")
+        elif mode == "study" and day.mirror in ("missing copy", "no mirror"):
+            # the recorder requires the hash mirror in study mode (D22); a study row must not read "ok" without it
+            day.why_not.append(f"mirror: {day.mirror} (required in study mode)")
         if out["mirror_problems"]:
             day.why_not.append("mirror journal or publication intent problems")
         if out["start_problem"]:
