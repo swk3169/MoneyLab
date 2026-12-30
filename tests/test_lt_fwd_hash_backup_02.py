@@ -756,6 +756,10 @@ def test_evidence_written_by_the_lt2_recorder_itself_is_selected_and_backed_up(t
     assert sel.files[f"{roots.study.name}/hashes/2026-12-30/{manifest.name}"] == manifest.read_bytes()
     assert e.cycle() == 0
     assert e.remote_files() == want | {".gitattributes", "README.md"}
+    for rel, src in ((f"{folder}/hashes/2026-12-30/{manifest.name}", manifest),
+                     (f"{folder}/hashes/2026-12-30/{marker.name}", marker), (f"{folder}/intents/{intent.name}", intent)):
+        blob = _git(None, "--git-dir", str(e.bare), "cat-file", "blob", f"main:{rel}").stdout
+        assert blob == src.read_bytes(), rel
 
 
 def test_push_url_equal_to_the_origin_passes_and_any_other_stops_before_any_write(

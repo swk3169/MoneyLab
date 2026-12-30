@@ -222,8 +222,8 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
 
 ## 8. LT-FWD-02 (`--study LT-FWD-02`)
 
-준비 문서 `docs/lt_fwd_02_study_start_prep.md` 3.2의 도구 변경이다. 저장소·키·clone·`.cmd`·예약 작업은 아직 없다
-(아래 사용자 단계). 해시 백업은 사전등록 조건이 아니며 판정 입력이 아니다.
+준비 문서 `docs/lt_fwd_02_study_start_prep.md` 3.2의 도구 변경이다. 저장소·키·clone·`.cmd`·예약 작업은 사용자
+단계(아래 §8.2)로 2026-12-30에 만들어졌다. 해시 백업은 사전등록 조건이 아니며 판정 입력이 아니다.
 
 ### 8.1 도구
 
@@ -372,7 +372,8 @@ LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(
 ### 8.4 PR #97 리뷰 8의 후속 (2026-12-30)
 
 - `--push-url <URL>` (prepare·confirm, 선택): `.cmd`가 읽고 push하는 `%URL%`을 받아 clone의 origin URL과 글자 그대로
-  같은지 잠금·쓰기 전에 본다. 다르면 종료 2(`--push-url is not the clone's origin URL`). 빠지면 전과 같다. 두
+  같은지 clone의 잠금과 clone·저장소 쓰기 전에 본다(실행 폴더에는 그 전에 `stop` 한 줄의 `plan.txt`가 먼저
+  만들어진다. push를 계획하지 않는 안전한 값이다). 다르면 종료 2(`--push-url is not the clone's origin URL`). 빠지면 전과 같다. 두
   증거 저장소가 모두 비어 있을 때 `%URL%`을 잘못 적어 다른 스터디 저장소에 첫 push가 가는 경우를 막는다. 지금
   설치된 두 `.cmd`(LT-FWD-01 `44b7833c…`, LT-FWD-02 `9c57485f…`)와 도구 폴더(`da58710`, `7de7002`)는 그대로 둔다.
   둘 다 이미 첫 push를 했고, 확인된 이력(V)이 다른 저장소로의 push를 이어 막는다. 도구 폴더를 이 변경 뒤로 옮길
