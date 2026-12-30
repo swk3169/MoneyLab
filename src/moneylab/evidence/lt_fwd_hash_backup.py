@@ -15,7 +15,8 @@ Commands (see docs/lt_fwd_hash_backup.md for the .cmd):
 
     python -m moneylab.evidence.lt_fwd_hash_backup init-root --clone C:/MoneyLab-evidence
     python -m moneylab.evidence.lt_fwd_hash_backup prepare --data-dir C:/MoneyLab/data --mirror C:/MoneyLab-mirror
-        --clone C:/MoneyLab-evidence --remote <ls-remote output file> --out <push plan file>
+        --clone C:/MoneyLab-evidence --remote <ls-remote output file> --run-dir <a new folder for this run>
+        (the push plan is written to <run folder>/plan.txt; see run_plan_path)
     python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone C:/MoneyLab-evidence
         --remote <ls-remote output file after the push> --sha <the planned commit>
     python -m moneylab.evidence.lt_fwd_hash_backup --study LT-FWD-02 <command> ...   (LT-FWD-02's clone and mirror)
@@ -910,12 +911,38 @@ def check_study(clone: Path, prof: Profile) -> Git:
     return git
 
 
-def check_out(out: Path, clone: Path) -> None:
-    """The plan file (and its .tmp) is written outside the clone (review 2: a stop plan written before the study
-    check must not land in either study's clone)."""
-    o, c = Path(os.path.abspath(out)), Path(os.path.abspath(clone))
-    if o == c or o.is_relative_to(c) or o.resolve().is_relative_to(c.resolve()):
-        raise Stop("--out is inside the clone")
+PLAN_NAME = "plan.txt"
+
+
+def _git_dir_like(d: Path) -> bool:
+    """A folder git would take as a repository folder (a bare repository or a .git folder)."""
+    return os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") and os.path.isdir(d / "refs")
+
+
+def run_plan_path(run_dir: Path) -> Path:
+    """The plan file of this run (PR #97 redesign after review 4): the tool takes a run folder, not a file path, and
+    creates <run folder>/plan.txt itself as a new file. The folder must exist, hold no link or junction on its path
+    from the drive root, lie inside no git repository (no `.git` in it or above it, and neither it nor a folder
+    above it a repository folder), and hold no plan.txt yet (a new folder per run, as the .cmd makes). So no file of
+    any evidence clone, of either study, is ever opened or replaced for the plan, whatever path is given."""
+    d = Path(os.path.abspath(run_dir))
+    check_chain(d)
+    if not stat.S_ISDIR(os.lstat(d).st_mode):
+        raise Stop("--run-dir is not a folder")
+    for anc in (d, *d.parents):
+        if os.path.lexists(anc / ".git") or _git_dir_like(anc):
+            raise Stop(f"--run-dir is inside a git repository ({anc}); use a new folder outside every clone")
+    plan = d / PLAN_NAME
+    if os.path.lexists(plan):
+        raise Stop(f"--run-dir already holds {PLAN_NAME}; use a new folder for each run")
+    return plan
+
+
+def create_plan(plan: Path, text: str) -> None:
+    """Create-new: the run's first plan (`stop`), so an existing file is never opened."""
+    fd = os.open(plan, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(text.encode("ascii"))
 
 
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
@@ -1080,7 +1107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_init = sub.add_parser("init-root")
     p_init.add_argument("--clone", type=Path, required=True)
     p_prep = sub.add_parser("prepare")
-    for name in ("--data-dir", "--mirror", "--clone", "--remote", "--out"):
+    for name in ("--data-dir", "--mirror", "--clone", "--remote", "--run-dir"):
         p_prep.add_argument(name, type=Path, required=True)
     p_conf = sub.add_parser("confirm")
     p_conf.add_argument("--clone", type=Path, required=True)
@@ -1100,9 +1127,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "init-root":
             code = init_root(args.clone, log, prof)
         elif args.cmd == "prepare":
-            check_out(args.out, args.clone)
-            write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
-            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log, prof)
+            plan = run_plan_path(args.run_dir)
+            create_plan(plan, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
+            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, plan, log, prof)
         else:
             code = confirm(args.clone, args.remote, args.sha, log, prof)
     except Busy:

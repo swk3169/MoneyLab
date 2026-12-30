@@ -46,6 +46,7 @@ class Env:
         self.data, self.mirror = tmp / "data", tmp / "mirror"
         self.bare, self.clone = tmp / "remote.git", tmp / "clone"
         self.remote_file, self.plan = tmp / "remote.txt", tmp / "plan.txt"
+        self.runs = 0
         self.data.mkdir()
         self.mirror.mkdir()
         _git(None, "init", "-q", "--bare", str(self.bare))
@@ -92,10 +93,18 @@ class Env:
         res = _git(None, "ls-remote", str(self.bare), "refs/heads/main")
         self.remote_file.write_bytes(res.stdout)
 
+    def run_dir(self) -> str:
+        """A new folder for one prepare, as the .cmd makes (PR #97: --run-dir; the plan is <run>/plan.txt)."""
+        self.runs += 1
+        run = self.tmp / f"run{self.runs}"
+        run.mkdir()
+        self.plan = run / "plan.txt"
+        return str(run)
+
     def prepare(self) -> int:
         self.ls_remote()
         return hb.main(["prepare", "--data-dir", str(self.data), "--mirror", str(self.mirror), "--clone",
-                        str(self.clone), "--remote", str(self.remote_file), "--out", str(self.plan)])
+                        str(self.clone), "--remote", str(self.remote_file), "--run-dir", self.run_dir()])
 
     def planned(self) -> str | None:
         text = self.plan.read_text().strip()
@@ -440,7 +449,7 @@ def test_unknown_remote_commit_stops(env: Env) -> None:
     env.cycle()
     env.remote_file.write_text("b" * 40 + "\trefs/heads/main\n")
     code = hb.main(["prepare", "--data-dir", str(env.data), "--mirror", str(env.mirror), "--clone",
-                    str(env.clone), "--remote", str(env.remote_file), "--out", str(env.plan)])
+                    str(env.clone), "--remote", str(env.remote_file), "--run-dir", env.run_dir()])
     assert code == 2
 
 
@@ -531,7 +540,7 @@ def test_git_runs_only_local_subcommands_without_replace_objects(env: Env, monke
     env.ls_remote()  # the .cmd's network step, before the spy: every call recorded below is the tool's
     monkeypatch.setattr(hb.subprocess, "run", spy)
     assert hb.main(["prepare", "--data-dir", str(env.data), "--mirror", str(env.mirror), "--clone",
-                    str(env.clone), "--remote", str(env.remote_file), "--out", str(env.plan)]) == 0
+                    str(env.clone), "--remote", str(env.remote_file), "--run-dir", env.run_dir()]) == 0
     assert len(calls) > 5
     for cmd, e in calls:
         i = cmd.index("-C") + 2

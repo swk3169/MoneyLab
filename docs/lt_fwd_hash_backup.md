@@ -18,7 +18,7 @@ LT-FWD-02: 같은 도구를 `--study LT-FWD-02`로 쓴다(§8). 기본값은 LT-
 
 ```
 python -m moneylab.evidence.lt_fwd_hash_backup init-root --clone <clone>
-python -m moneylab.evidence.lt_fwd_hash_backup prepare --data-dir <data> --mirror <mirror> --clone <clone> --remote <ls-remote 출력 파일> --out <계획 파일>
+python -m moneylab.evidence.lt_fwd_hash_backup prepare --data-dir <data> --mirror <mirror> --clone <clone> --remote <ls-remote 출력 파일> --run-dir <이 실행의 새 폴더>
 python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone <clone> --remote <push 뒤 ls-remote 출력 파일> --sha <계획한 commit>
 ```
 
@@ -105,7 +105,7 @@ cd /d "%RUN%" || goto end
 (echo ==== %DATE% %TIME%) >> "%LOG%" || goto end
 git %GITNET% ls-remote "%URL%" refs/heads/main > "%RUN%\remote.txt" 2>nul
 if errorlevel 1 ( (echo ls-remote failed) >> "%LOG%" & goto end )
-"%PY%" -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --expect-module-root "%TOOL%\src" prepare --data-dir C:\MoneyLab\data --mirror C:\MoneyLab-mirror --clone "%CLONE%" --remote "%RUN%\remote.txt" --out "%RUN%\plan.txt" >> "%LOG%" 2>&1
+"%PY%" -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --expect-module-root "%TOOL%\src" prepare --data-dir C:\MoneyLab\data --mirror C:\MoneyLab-mirror --clone "%CLONE%" --remote "%RUN%\remote.txt" --run-dir "%RUN%" >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="4" ( set "RC=0" & goto end )
 rem 0과 3만 계획을 쓴다. 그 밖의 종료(파이썬 시작 실패 포함)는 push하지 않는다
@@ -223,7 +223,16 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   (`moneylab.lt_fwd_02.recorder/1`, `lt_fwd_02-trial`·`lt_fwd_02`, README `# moneylab-lt-fwd2-evidence`)다. 두 기록기는 표식·해시 파일·의도를 같은 키·형식으로 쓴다(검사 규칙은 같다).
 - 기본값은 LT-FWD-01이다. LT-FWD-01의 상수·정규식·README 바이트는 그대로이고, 같은 입력에서 같은 증거 트리
   (git tree id)와 같은 출력 줄을 낸다(`tests/test_lt_fwd_hash_backup_02.py`, main `bdaf29c`의 코드로 계산한 값과
-  비교). 지금 쓰는 LT-FWD-01 `.cmd`와 도구 폴더 `C:\MoneyLab-hash-backup-tool`은 바꿀 필요가 없다.
+  비교). 지금의 LT-FWD-01 백업은 고정한 도구 폴더 `C:\MoneyLab-hash-backup-tool`(detached `da58710`)과
+  `--expect-module-root`로 돌기 때문에 main의 이 변경과 상관없이 그대로 돈다. 바꿀 것이 없다(§8.3은 나중에 도구를
+  옮길 때만).
+- 계획 파일(PR #97 재설계, 리뷰 4): `prepare`는 파일 경로(`--out`) 대신 실행 폴더(`--run-dir`)를 받고, 그 안에
+  `plan.txt`를 스스로 새로 만든다(생성 전용). 실행 폴더는 있어야 하고, 드라이브 루트부터 경로에 링크·junction이
+  없어야 하고, 어떤 git 저장소 안에도 없어야 하고(그 폴더나 위 폴더에 `.git`이 없고, 그 폴더나 위 폴더가 저장소
+  폴더가 아님), 아직 `plan.txt`가 없어야 한다(실행마다 새 폴더, §3의 `.cmd`가 그렇게 만든다). 그래서 어떤 경로를
+  주어도 어느 스터디의 clone 파일도 계획 때문에 열리거나 바뀌지 않는다. 마지막 계획은 같은 폴더의 새 임시
+  파일(`plan.txt.<16진 16자>.tmp`, 생성 전용)에 써서 `plan.txt`로 이름을 바꾼다. 거부되면 종료 2이고 계획 파일을
+  만들지 않는다(`.cmd`는 0과 3에서만 계획을 읽는다).
 - `prepare`·`confirm`은 도구 잠금 파일을 만들기 전, 오래된 git 잠금을 지우기 전, 상태 파일을 바꾸기 전에 clone의
   루트 파일이 그 스터디의 것인지 읽기만으로 본다(`check_study`). 다른 스터디의 clone이면 멈춘다(종료 2, `prepare`의
   계획 `stop`). 그 clone의 파일은 `.git` 안까지 한 바이트도 바뀌지 않는다(도구 잠금 파일·git 잠금·`pending`/
@@ -240,11 +249,8 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   - 무엇이든 든 clone에 `init-root`(commit, 작업 폴더 파일, ref, `pending`/`verified` 상태 중 하나라도 있음. main
     ref를 잃은 clone 포함, 리뷰 3): 전에는 잠금을 잡고(다른 실행이 쥐었으면 종료 4) 오래된 git 잠금을 지운 뒤(로그 한
     줄) 멈췄다. 이제는 잠금과 정리 전에 종료 2로 멈춘다. 처음 설정(빈 저장소의 새 clone)은 그대로 된다.
-  - 계획 파일은 늘 새 이름의 새 임시 파일(`plan.txt.<16진 16자>.tmp`, 생성 전용)로 쓴 뒤 `--out`으로 이름을 바꾼다.
-    전에는 고정 이름 `plan.txt.tmp`를 열어 덮어썼으므로, 그 자리에 다른 파일로 이어진 링크가 있으면 그 파일이
-    바뀔 수 있었다(리뷰 3). 계획 파일의 내용은 같다.
-  - `prepare --out`이 clone 안이다: 이제 거부한다(종료 2, 계획 파일을 쓰지 않는다). §3의 `.cmd`는 clone 밖의
-    `%WORK%`에 쓰므로 해당하지 않는다.
+  - 명령줄: `prepare --out <파일>`이 `prepare --run-dir <폴더>`로 바뀐다(위). 계획 파일의 이름(`<폴더>\plan.txt`)과
+    내용은 같다. 새 도구로 옮기는 LT-FWD-01 `.cmd`는 한 줄을 바꾼다(§8.3).
 - LT-FWD-02 실행은 로그에 `study LT-FWD-02` 줄을 더 쓴다(LT-FWD-01 출력은 그대로).
 
 ### 8.2 사용자 단계 (순서대로, 각 단계 별도 결정. 에이전트는 하지 않는다)
@@ -301,3 +307,22 @@ LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(
    그때는 로그오프 중의 백업이 빠진다. 등록 뒤 한 번 실행해 결과 코드와 로그를 본다.
 10. LT-FWD-02 최종 보고와 마지막 백업 확인이 끝나면 GitHub에서 배포 키를 지우고 PC의 키 파일을 지운다(그때 따로
     확인).
+
+### 8.3 LT-FWD-01 도구를 나중에 새 코드로 옮길 때 (선택, 사용자 명령)
+
+지금은 할 필요가 없다. 옮기면 같은 실행에서 도구 폴더와 `.cmd` 한 줄을 함께 바꿔야 한다(새 도구는 `--out`을 받지
+않아 종료 2로 멈추고 push하지 않는다. 옛 도구는 `--run-dir`을 받지 않는다).
+
+1. 백업 실행 사이(10:40·20:00 KST를 피해서)에, 지금 상태를 기록한다:
+   `git -C C:\MoneyLab-hash-backup-tool rev-parse HEAD` (지금 `da58710…`)
+2. 도구 폴더를 merge commit으로 옮긴다(detached, 변경 없음 확인):
+   ```
+   git -C C:\MoneyLab-hash-backup-tool fetch origin
+   git -C C:\MoneyLab-hash-backup-tool checkout --detach <merge commit 전체 SHA>
+   git -C C:\MoneyLab-hash-backup-tool status --short
+   ```
+3. `C:\MoneyLab-state\lt_fwd_01\lt_fwd_hash_backup.cmd`의 prepare 줄에서 `--out "%RUN%\plan.txt"`를
+   `--run-dir "%RUN%"`로 바꾼다. 그 밖의 줄은 그대로다.
+4. 손으로 한 번 실행해 로그에 `selected … plan: …`가 나오는지 본다.
+5. 되돌리기: `git -C C:\MoneyLab-hash-backup-tool checkout --detach da587105fc2397efdd413f195f6c13ef3d7fa0ce`와
+   3번 줄을 원래대로.

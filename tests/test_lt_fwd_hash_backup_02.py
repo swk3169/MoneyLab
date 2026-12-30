@@ -74,6 +74,7 @@ class Env:
         self.data, self.mirror = tmp / "data", tmp / "mirror"
         self.bare, self.clone = tmp / "remote.git", tmp / "clone"
         self.remote_file, self.plan = tmp / "remote.txt", tmp / "plan.txt"
+        tmp.mkdir(parents=True, exist_ok=True)
         self.data.mkdir()
         self.mirror.mkdir()
         _git(None, "init", "-q", "--bare", str(self.bare))
@@ -126,10 +127,21 @@ class Env:
     def ls_remote(self) -> None:
         self.remote_file.write_bytes(_git(None, "ls-remote", str(self.bare), "refs/heads/main").stdout)
 
+    def run_args(self) -> list[str]:
+        """A new folder for one prepare, as the .cmd makes. This tool takes --run-dir; the module at main bdaf29c
+        (the golden run) took --out <file>, given here as <run folder>/plan.txt."""
+        self.runs = getattr(self, "runs", 0) + 1
+        run = self.data.parent / f"run{self.runs}"
+        run.mkdir()
+        self.plan = run / "plan.txt"
+        if hasattr(self.mod, "run_plan_path"):
+            return ["--run-dir", str(run)]
+        return ["--out", str(self.plan)]
+
     def prepare(self, study: str | None = None) -> int:
         self.ls_remote()
         return self.main("prepare", "--data-dir", str(self.data), "--mirror", str(self.mirror), "--clone",
-                         str(self.clone), "--remote", str(self.remote_file), "--out", str(self.plan), study=study)
+                         str(self.clone), "--remote", str(self.remote_file), *self.run_args(), study=study)
 
     def planned(self) -> str | None:
         text = self.plan.read_text().strip()
@@ -187,7 +199,7 @@ def _lt1_run(tmp: Path, capsys: pytest.CaptureFixture[str], mod: ModuleType,
         step(e.prepare())
     e.remote_file.write_bytes(b"not ls-remote output\n")
     step(e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
-                "--remote", str(e.remote_file), "--out", str(e.plan)))
+                "--remote", str(e.remote_file), *e.run_args()))
     messages = _git(None, "--git-dir", str(e.bare), "log", "--format=%B%x00", "main").stdout.decode().split("\0")
     return e.remote_tree(), out, codes, [m.strip("\n") for m in messages if m.strip("\n")]
 
@@ -354,36 +366,67 @@ def test_confirm_without_a_main_ref_changes_nothing(tmp_path: Path, capsys: pyte
     assert _clone_bytes(e.clone) == before
 
 
-@pytest.mark.parametrize("cmd", ["prepare", "plan-tmp"])
-def test_plan_file_inside_the_clone_is_refused_before_any_write(tmp_path: Path, cmd: str) -> None:
-    """Review 2: the stop plan is written before the study check, so --out must not point into a clone."""
-    e = Env(tmp_path, study="LT-FWD-02")
-    assert e.main("init-root", "--clone", str(e.clone)) == 0
-    e.lt2("lt_fwd_02-trial", "2026-12-30")
-    e.ls_remote()
-    before = _clone_bytes(e.clone)
-    out = e.clone / "plan.txt" if cmd == "prepare" else e.clone / ".git" / "plan.txt"
-    for study in ("", "LT-FWD-02"):
-        assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
-                      "--remote", str(e.remote_file), "--out", str(out), study=study) == 2
-        assert _clone_bytes(e.clone) == before
+def _two_clones(tmp_path: Path) -> tuple[Env, Env]:
+    """LT-FWD-01's and LT-FWD-02's clones side by side, each with a pushed and confirmed backup."""
+    e1, e2 = Env(tmp_path / "s1", study=""), Env(tmp_path / "s2", study="LT-FWD-02")
+    for e in (e1, e2):
+        assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e1.lt1("lt_fwd_01-trial", "2026-12-30")
+    e2.lt2("lt_fwd_02-trial", "2026-12-30")
+    assert e1.cycle() == 0 and e2.cycle() == 0
+    return e1, e2
+
+
+def _bad_run_dirs(e1: Env, e2: Env) -> list[Path]:
+    """Run folders the tool must refuse: inside either clone (worktree, git folder, deep under it) or a bare
+    repository, or a folder that already holds a plan.txt."""
+    used = e1.data.parent / "used"
+    used.mkdir()
+    (used / "plan.txt").write_bytes(b"keep\n")
+    return [e1.clone, e1.clone / ".git", e1.clone / ".git" / "refs" / "heads", e2.clone, e2.clone / ".git",
+            e2.clone / ".git" / "objects", e1.bare, e1.bare / "refs", used]
 
 
 @pytest.mark.parametrize("run_as", ["", "LT-FWD-02"])
-def test_a_link_at_the_old_temporary_plan_path_is_never_written_through(tmp_path: Path, run_as: str) -> None:
-    """Review 3: a hard link left next to --out (at the earlier fixed name plan.txt.tmp) to a file of the other
-    study's clone. The plan goes through a new file under a fresh name, so the linked file keeps its bytes."""
-    e = Env(tmp_path, study="LT-FWD-01")
-    assert e.main("init-root", "--clone", str(e.clone)) == 0
-    e.lt1("lt_fwd_01-trial", "2026-12-30")
-    assert e.cycle() == 0
-    os.link(e.clone / "README.md", e.plan.with_name(e.plan.name + ".tmp"))
-    before = _clone_bytes(e.clone)
+def test_run_folders_inside_any_clone_are_refused_and_nothing_changes(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], run_as: str) -> None:
+    """Review 4 and the redesign: a run of either study, with its own correct clone, given a run folder inside
+    the other study's clone (or its own, or any repository, or a used folder): refused before anything is
+    written; no byte of either clone changes."""
+    e1, e2 = _two_clones(tmp_path)
+    e = e1 if run_as == "" else e2
     e.ls_remote()
-    assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
-                  "--remote", str(e.remote_file), "--out", str(e.plan), study=run_as) in (0, 2)
-    assert _clone_bytes(e.clone) == before
-    assert not [p for p in e.plan.parent.iterdir() if p.name.startswith("plan.txt.") and p.name != "plan.txt.tmp"]
+    for bad in _bad_run_dirs(e1, e2):
+        before = (_clone_bytes(e1.clone), _clone_bytes(e2.clone), _clone_bytes(e1.bare), _clone_bytes(e2.bare))
+        capsys.readouterr()
+        assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                      "--remote", str(e.remote_file), "--run-dir", str(bad), study=run_as) == 2, bad
+        assert "--run-dir" in capsys.readouterr().out
+        after = (_clone_bytes(e1.clone), _clone_bytes(e2.clone), _clone_bytes(e1.bare), _clone_bytes(e2.bare))
+        assert after == before, bad
+    assert (e1.data.parent / "used" / "plan.txt").read_bytes() == b"keep\n"
+
+
+def test_a_run_folder_through_a_junction_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    e = Env(tmp_path, study="")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    run = tmp_path / "run"
+    run.mkdir()
+    real = hb._is_link
+    monkeypatch.setattr(hb, "_is_link", lambda st: real(st) or os.path.samestat(st, os.lstat(run)))
+    with pytest.raises(hb.Stop, match="link or reparse point"):
+        hb.run_plan_path(run)
+    assert not (run / "plan.txt").exists()
+
+
+def test_the_plan_is_made_in_the_run_folder_only(tmp_path: Path) -> None:
+    """A good run: the only new files outside the clones are the run folder's plan.txt (no temporary file left)."""
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    assert e.prepare() == 0
+    assert [p.name for p in e.plan.parent.iterdir()] == ["plan.txt"]
+    assert e.plan.read_text().startswith("push ")
 
 
 def test_write_plan_never_opens_an_existing_file(tmp_path: Path) -> None:
