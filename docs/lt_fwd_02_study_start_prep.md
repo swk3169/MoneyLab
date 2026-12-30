@@ -126,8 +126,8 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
 | --- | --- | --- |
 | 00:58–03:20 (09:58–12:20) | 시범 셋째 날: 스냅샷·일별 실행(기존 예약 작업, trial) | 건드리지 않음 |
 | 03:20 뒤 (12:20 뒤) | 셋째 날 읽기 전용 확인, 검토표 완성 | `lt-fwd2-status --mode trial`, 대시보드 |
-| 그다음 (매 정시 첫 3분은 피함) | 준비 수집 dry-run | `lt-fwd2-collect --mode study --readiness 2027-01-01 --dry-run` (일봉 ≤2, 시간봉 ≤5, 합계 ≤7) |
-| 이어서 | 준비 수집(실데이터, 사용자 승인) | `lt-fwd2-collect --mode study --readiness 2027-01-01` |
+| 그다음 (매 정시 첫 3분은 피함) | 준비 수집 dry-run | `lt-fwd2-collect --mode study --readiness 2027-01-01 --max-pages 5 --dry-run` (일봉 ≤2, 시간봉 ≤5, 합계 ≤7) |
+| 이어서 | 준비 수집(실데이터, 사용자 승인) | `lt-fwd2-collect --mode study --readiness 2027-01-01 --max-pages 5` (`CLAUDE.md`: 캔들 수집은 `--max-pages`를 지정) |
 | 이어서 | 준비 검사(오프라인, 생성 1회) | `lt-fwd2-quality --mode study --kind readiness --r-day 2027-01-01` → 경로·SHA-256·결과 |
 | 이어서 | 준비 완료 기록 문서 작성 → PR → Codex → Windows CI → merge (merge는 사용자 결정) | `docs/lt_fwd_02_readiness_record.md` (LT-FWD-01 기록 형식) |
 | merge 뒤 같은 UTC 날짜 | study 시작 기록(사용자 결정) | `lt-fwd2-init --mode study --r-day 2027-01-01` (미러 필요, J0 = 01-02) |
@@ -136,8 +136,14 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
 | J0 02:20 (11:20) | 첫 study 일별 실행(첫 판단 확인 포함) | 예약 작업, 그 뒤 읽기 전용 점검 |
 
 - merge가 그 UTC 날짜를 넘기면 R이 바뀌므로, 새 R로 준비 수집·검사를 다시 하고 문서를 고친다(LT-FWD-01과 같다).
-- R일 요청: 시범 스냅샷 ≤3 + 시범 일별 ≤4 + 준비 수집 ≤7 = ≤14 / 40.
-- 시범 일별 실행(02:20–03:20)이 잠금을 쥐는 동안에는 준비 수집을 돌리지 않는다(같은 잠금, 같은 요청 예산).
+- R일 요청: 시범 스냅샷 ≤3 + 시범 일별 ≤4 + (정규 실행이 실패하면) 재시도 ≤4 + 준비 수집 ≤7 = ≤18 / 40.
+  R = 01-01이면 그날 시범 정규 실행이 셋째 날이라 성공이 전제다. R이 01-02 ~ 01-04이면 R일 시범 실행이 실패해도
+  준비 조건(이미 지난 세 날)에는 영향이 없다.
+- 시범과 study는 잠금 하나와 요청 예산 하나를 같이 쓴다(구현 결정 Y1, Y16). 준비 수집·준비 검사·시작 기록은 예약
+  실행과 겹치지 않게 돌린다: 00:58–01:00(스냅샷), 02:20–03:20(정규), 14:20–15:20(재시도), 월요일 03:35(주간 검사)
+  를 피한다. 겹치면 뒤에 온 명령이 잠금 때문에 거부된다.
+- study 시작 기록이 생기면 그 뒤의 시범 수집은 거부된다(기록기: study가 시작되면 trial 수집을 받지 않는다). R일
+  시범 정규 실행이 실패해 14:20 재시도가 필요한 경우에는 시작 기록을 15:20 뒤에 만든다.
 
 ## 3. LT-FWD-02 미러와 해시 백업 (설정안)
 
@@ -194,8 +200,14 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
 - 바뀌는 점: `lt_fwd2_daily.cmd`·`lt_fwd2_weekly.cmd`는 `--mode study`와
   `set MONEYLAB_LT_FWD2_HASH_MIRROR=C:\MoneyLab-mirror-02`. `lt_fwd2_snapshot.cmd`는 모드가 없어 안 A면 그대로,
   안 B면 `cd /d`만 바뀐다. 전환 뒤 시범 기록은 멈춘다(LT-FWD-01과 같다). 시범 폴더는 그대로 남는다.
-- 시점: R일의 study 시작 기록 뒤, **R일 15:20 UTC(00:20 KST) 뒤 ~ J0 00:58 UTC(09:58 KST) 전**. 15:20 전에 바꾸면
-  R일 재시도 칸이 study 모드로 돌아 요청 4건을 쓰고 "nothing to record"로 끝난다(해는 없지만 피한다).
+- 시점: R일의 study 시작 기록 뒤, **R일 15:20 UTC(00:20 KST) 뒤 ~ J0 00:58 UTC(09:58 KST) 전**. 14:20 재시도
+  작업이 돌기 전에 바꾸면 R일 재시도 칸이 study 모드로 돌아 요청을 최대 4건 쓰고 "nothing to record"로 끝난다(해는
+  없지만 피한다). 15:20 뒤면 그날 칸이 모두 끝나 어느 쪽 모드도 돌지 않는다.
+- study `.cmd` 초안은 캔들 수집에 `--max-pages 2`를 적는다(`CLAUDE.md`).
+- 주간 검사 시각: 예약 작업은 월요일 03:35 UTC(12:35 KST)이고, 사전등록 9.2·9.3은 03:30 UTC와 "그 전에 끝난
+  수집본"을 정한다. 기록기는 03:30 뒤 실행을 받아 실행 시각을 입력 마감으로 쓰지만, 03:20(정규 실행 제한)과 03:35
+  사이에는 예약 수집이 없으므로 입력은 03:30 마감과 같다. 이 5분 동안 손으로 재수집하지 않는다. 같게 맞추려면
+  주간 작업을 `/st 12:30`으로 다시 등록한다(그러면 03:30:00 전에 시작하지 않는지 로그로 확인).
 - 사용자 명령(cmd):
   ```
   copy /-Y C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.cmd C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.trial.cmd
@@ -208,7 +220,11 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
   ```
   (앞 두 줄은 시범 파일을 남겨 두는 사본이다. 안 B면 snapshot `.cmd`도 같은 방식으로 바꾼다.)
 - 첫 study 실행 전에 study 일별 계획을 dry-run으로 한 번 보인다(조건 4, `CLAUDE.md` 상시 승인):
-  `lt-fwd2-daily --mode study --dry-run` (R일, 시작 기록 뒤).
+  `lt-fwd2-daily --mode study --max-pages 2 --dry-run` (R일, 시작 기록 뒤).
+- 지금 시범 `.cmd`의 수정(사용자): 등록된 시범 일별 `.cmd`는 `--max-pages`를 적지 않아 기본값 2로 돈다(동작은 같다).
+  `CLAUDE.md`대로 적으려면 `C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.cmd`의 실행 줄을
+  `… lt-fwd2-daily --mode trial --max-pages 2 >> …`로 바꾼다. 초안 `C:\mltmp\lt-fwd2-tasks\lt_fwd2_daily.cmd`는
+  고쳐 두었다.
 - 해시 백업 작업(3.2)은 도구 PR 뒤 따로 등록한다.
 
 ## 5. 남은 결정 (사용자)
