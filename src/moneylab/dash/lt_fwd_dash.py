@@ -91,14 +91,16 @@ class Spec:
     orderbook: str  # raw/upbit/<orderbook>/<date>/
     candles: str  # raw/upbit/<candles>/<pull dir>/
     readiness: bool  # whether trial days are counted toward a readiness record on this page
+    check_every_run: bool  # every committed run of a date (risk confirmations too) must be by the cited commit
 
 
-LT1 = Spec(STUDY_ID, SCHEMA, STUDY_DIRS, CANDIDATES, CELLS, "lt_fwd_01_orderbook", "lt_fwd_01_candles", True)
+LT1 = Spec(STUDY_ID, SCHEMA, STUDY_DIRS, CANDIDATES, CELLS, "lt_fwd_01_orderbook", "lt_fwd_01_candles", True,
+           False)
 # LT-FWD-02 (prereg docs/research_lowturn_ddc20_preregistration.md): one candidate, DDC, and the baselines B2 and B3. Its
 # readiness is not counted here (its own rule; the page only shows the checks).
 LT2 = Spec("LT-FWD-02", "moneylab.lt_fwd_02.recorder/1", {"trial": "lt_fwd_02-trial", "study": "lt_fwd_02"},
            ("DDC",), tuple(f"{c}/{e}" for c in ("DDC", "B2", "B3") for e in ("E0", "E1", "E2")),
-           "lt_fwd_02_orderbook", "lt_fwd_02_candles", False)
+           "lt_fwd_02_orderbook", "lt_fwd_02_candles", False, True)
 LT2_DAY_BUDGET = 40  # lt_fwd_02_recorder.DAY_BUDGET (prereg 9.1; a test keeps them equal)
 LT2_REQUEST_KINDS = frozenset({"snapshot", "daily", "risk_refill", "other"})
 _REQ = re.compile(r"req_(\d{8}T\d{12}Z)_([a-z_]+)\.json")
@@ -363,7 +365,7 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
         why.append("its commit has problems")
     if commit.published != d:
         why.append("published after the record date")
-    if run.get("code_commit") != code_commit:
+    if not code_commit or run.get("code_commit") != code_commit:  # an unknown cited commit matches nothing
         why.append("not made by the cited commit")
     if run.get("recovered") is not False:
         why.append("recovered")
@@ -443,10 +445,13 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str | None,
                 status = (_doc(p / "pull.json") or {}).get("status")
                 day.pulls.append(f"{_one(p.name.split('_', 1)[0], INTERVALS)}:{_one(status, PULL_STATUS)}")
         daily: list[tuple[dict[str, Any], Commit]] = []
+        other_code = False  # a committed run of any kind not made by the cited commit (spec.check_every_run)
         for rf in _files(study / "records" / d, "run_*.json"):
             rel = rf.relative_to(data).as_posix()
             run = _doc(rf) or {}
             c = committed.get(rel)
+            if c is not None and (not code_commit or run.get("code_commit") != code_commit):
+                other_code = True
             kind = run.get("kind", "daily")
             day.runs.append(f"{_one(kind, KINDS)} {_fmt(run.get('code_commit'), _HEX, 8)}"
                             f"{' recovered' if run.get('recovered') else ''}"
@@ -474,6 +479,8 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str | None,
             day.why_not = _ready(data, d, run, c, code_commit, spec)
         else:
             day.why_not = ["no committed daily run" if not daily else "more than one committed daily run"]
+        if spec.check_every_run and other_code and "not made by the cited commit" not in day.why_not:
+            day.why_not.append("a committed run not made by the cited commit")
         if day.mismatches:
             day.why_not.append("hash problems")
         if day.hash_files == 0:
@@ -509,21 +516,27 @@ def lt2_requests(data: Path, last: int = 14) -> list[dict[str, Any]]:
     for p in [p for p in _dirs(data / "raw" / "upbit" / "lt_fwd_02_requests") if _is_date(p.name)][-last:]:
         kinds: dict[str, int] = {}
         sent = set()
+        malformed = 0  # req_ / res_ files whose name is not the recorder's (the recorder stops on them)
         for f in _files(p, "req_*.json"):
             m = _REQ.fullmatch(f.name)
             kind = m.group(2) if m and m.group(2) in LT2_REQUEST_KINDS else UNSHOWN
             kinds[kind] = kinds.get(kind, 0) + 1
             if m:
                 sent.add(m.groups())
-        answered, not_ok = set(), 0
+            else:
+                malformed += 1
+        answered, not_ok, odd_res = set(), 0, 0
         for f in _files(p, "res_*.json"):
             if m := _RES.fullmatch(f.name):
                 answered.add(m.groups())
+            else:
+                odd_res += 1
             doc = _doc(f) or {}
             if doc.get("status_code") != 200 or doc.get("rate_limited") or doc.get("transport_error"):
                 not_ok += 1
+        # a request whose name cannot be matched to a response counts as unanswered (conservative)
         out.append({"date": p.name, "kinds": kinds, "total": sum(kinds.values()), "not_ok": not_ok,
-                    "unanswered": len(sent - answered)})
+                    "unanswered": len(sent - answered) + malformed, "malformed": malformed + odd_res})
     return out
 
 
@@ -645,14 +658,14 @@ def _requests_html(reqs: list[dict[str, Any]]) -> list[str]:
     if not reqs:
         return parts + ["<p class='muted'>No request records.</p>"]
     parts.append("<table><tr><th>UTC date</th><th>requests</th><th>by kind</th><th>not ok responses</th>"
-                 "<th>no response record</th></tr>")
+                 "<th>no response record</th><th>unexpected file names</th></tr>")
     for r in reqs:
         kinds = ", ".join(f"{_e(k)} {_e(n)}" for k, n in sorted(r["kinds"].items())) or "—"
         over = r["total"] > LT2_DAY_BUDGET
         parts.append(f"<tr><td>{_e(r['date'])}</td><td class='{'bad' if over else 'ok'}'>{_e(r['total'])} of "
                      f"{LT2_DAY_BUDGET}</td><td>{kinds}</td><td class='{'bad' if r['not_ok'] else 'ok'}'>"
                      f"{_e(r['not_ok'])}</td><td class='{'bad' if r['unanswered'] else 'ok'}'>{_e(r['unanswered'])}"
-                     "</td></tr>")
+                     f"</td><td class='{'bad' if r['malformed'] else 'ok'}'>{_e(r['malformed'])}</td></tr>")
     return parts + ["</table>"]
 
 

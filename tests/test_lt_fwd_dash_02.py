@@ -37,7 +37,8 @@ def _cell(key: str) -> dict:
             "measure": {"equity": SECRET}}
 
 
-def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema) -> dict[str, str]:
+def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema,
+              confirmation_code: str | None = None) -> dict[str, str]:
     """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC)."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T02:20:04.000000Z"
@@ -63,11 +64,21 @@ def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.s
     end_sha = _w(data / end_rel, json.dumps({"study": "LT-FWD-02", "run_file": run_rel, "run_sha256": run_sha,
                                              "record_date": run["record_date"], "run_utc": run["run_utc"]}))
     listed += [(run_rel, run_sha), (end_rel, end_sha)]
+    runs = [[end_rel, run_rel]]
+    if confirmation_code is not None:  # a committed risk confirmation run beside the daily run
+        cstamp = f"{ymd}T022004500000Z"
+        crun = {**run, "kind": "risk_confirmation", "code_commit": confirmation_code, "run_utc": f"{d}T02:20:04.500000Z"}
+        crel, cend = f"{TRIAL2}/records/{d}/run_{cstamp}.json", f"{TRIAL2}/records/{d}/end_state_{cstamp}.json"
+        csha = _w(data / crel, json.dumps(crun))
+        cesha = _w(data / cend, json.dumps({"study": "LT-FWD-02", "run_file": crel, "run_sha256": csha,
+                                            "record_date": crun["record_date"], "run_utc": crun["run_utc"]}))
+        listed += [(crel, csha), (cend, cesha)]
+        runs.append([cend, crel])
     man_rel = f"{TRIAL2}/hashes/{d}/daily_hashes_{stamp}.json"
     man_sha = _w(data / man_rel, json.dumps({"files": [{"path": p, "sha256": s} for p, s in listed]}))
     mk_rel = f"{TRIAL2}/hashes/{d}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
     _w(data / mk_rel, json.dumps({"schema": schema, "study": "LT-FWD-02", "manifest": man_rel,
-                                  "manifest_sha256": man_sha, "runs": [[end_rel, run_rel]],
+                                  "manifest_sha256": man_sha, "runs": runs,
                                   "published_utc": pub.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}))
     return {"run": run_rel, "manifest": man_rel, "marker": mk_rel}
 
@@ -114,6 +125,27 @@ def test_an_lt2_run_by_another_commit_than_its_start_record_is_flagged(data):
     assert day.why_not == ["not made by the cited commit"]
 
 
+def test_a_committed_risk_confirmation_by_another_commit_is_flagged(data):
+    make_day2(data, "2026-12-30", confirmation_code="c" * 40)  # review 1 MAJOR
+    (day,) = _collect(data)["days"]
+    assert day.why_not == ["a committed run not made by the cited commit"], day.why_not
+    assert len(day.runs) == 2 and any(r.startswith("risk_confirmation cccccccc") for r in day.runs)
+    make_day2(data, "2026-12-31", confirmation_code=CODE2)
+    assert _collect(data)["days"][1].why_not == []  # the same commit: fine
+
+
+def test_the_lt1_page_keeps_checking_only_its_daily_runs_commit():
+    assert dash.LT1.check_every_run is False and dash.LT2.check_every_run is True
+
+
+def test_an_invalid_start_record_commit_matches_no_run(data):
+    _w(data / TRIAL2 / "start.json", json.dumps({"label": "DRY_RUN", "r_day": "2026-12-29T00:00:00Z",
+                                                 "j0": "2026-12-30T00:00:00Z", "code_commit": "not-a-sha"}))
+    make_day2(data, "2026-12-30", code="")  # review 1 MINOR 1: "" must not equal the unknown commit
+    s = _collect(data)
+    assert s["code_commit"] == "" and "not made by the cited commit" in s["days"][0].why_not
+
+
 def test_an_lt2_marker_with_the_lt1_schema_commits_nothing(data):
     make_day2(data, "2026-12-30", schema=dash.SCHEMA)
     s = _collect(data)
@@ -153,9 +185,20 @@ def test_the_request_journal_is_counted_per_utc_date(data):
     reqs = dash.lt2_requests(data)
     assert [r["date"] for r in reqs] == ["2026-12-29", "2026-12-30"]
     assert reqs[0] == {"date": "2026-12-29", "kinds": {"other": 1, "daily": 1}, "total": 2, "not_ok": 0,
-                       "unanswered": 0}
+                       "unanswered": 0, "malformed": 0}
     assert reqs[1]["kinds"] == {"snapshot": 1, "daily": 2, "?": 1} and reqs[1]["total"] == 4
-    assert reqs[1]["not_ok"] == 1 and reqs[1]["unanswered"] == 1
+    assert reqs[1]["not_ok"] == 1 and reqs[1]["unanswered"] == 1 and reqs[1]["malformed"] == 0
+
+
+def test_a_malformed_request_name_counts_as_unanswered_and_unexpected(data):
+    base = data / "raw/upbit/lt_fwd_02_requests/2026-12-30"
+    _w(base / "req_broken.json", "{}")  # review 1 MINOR 2
+    _w(base / "res_broken.json", json.dumps({"status_code": 200}))
+    (r,) = dash.lt2_requests(data)
+    assert r["total"] == 1 and r["kinds"] == {"?": 1} and r["unanswered"] == 1 and r["malformed"] == 2
+    page = dash.render([], now=datetime(2026, 12, 30, tzinfo=UTC), code_commit=dash.DEFAULT_CODE, lt2=[],
+                       lt2_reqs=[r])
+    assert "broken" not in page and "<th>unexpected file names</th>" in page
 
 
 def test_the_page_shows_the_lt2_panel_with_statuses_only(data):
