@@ -344,8 +344,14 @@ def cmd_status(args: argparse.Namespace, settings: Any) -> int:
     if args.json:
         print(json.dumps(rep_, ensure_ascii=False, indent=2, sort_keys=True))
     else:
-        print(f"{ddc.STUDY_ID} status ({rep_['label']}, mode {rep_['mode']}) at {rep_['now_utc']}, expected record "
-              f"date {rep_['expected_record_date']}")
+        # expected_record_date is the alert threshold: the last date that must be recorded by now. A date is due
+        # only after its 02:20 UTC run's limit (03:20 UTC), so between a finished run and 03:20 it reads one day
+        # behind the newest record; say so instead of calling it the expected date.
+        nxt = rep_.get("next_record_due_utc")
+        due = (f"; {nxt[:10]} is due after {_both(datetime.strptime(nxt, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=UTC))}"
+               if nxt else "")
+        print(f"{ddc.STUDY_ID} status ({rep_['label']}, mode {rep_['mode']}) at {rep_['now_utc']}, records due "
+              f"through {rep_['expected_record_date']}{due}")
         for c, v in rep_["candidates"].items():
             print(f"  {c}: {v}")
         for q in rep_["weekly_quality"][-3:]:
