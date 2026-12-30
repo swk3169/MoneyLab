@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -71,8 +73,14 @@ class Env:
         _git(self.clone, "symbolic-ref", "HEAD", "refs/heads/main")
 
     def main(self, *args: str, study: str | None = None) -> int:
-        s = study if study is not None else self.study
+        """study None: this Env's study; "": no --study option (the default)."""
+        s = self.study if study is None else study
         return self.mod.main([*(["--study", s] if s else []), *args])
+
+    def confirm(self, sha: str, study: str | None = None) -> int:
+        self.ls_remote()
+        return self.main("confirm", "--clone", str(self.clone), "--remote", str(self.remote_file), "--sha", sha,
+                         study=study)
 
     def day(self, schema: str, study_id: str, folder: str, mode: str, day: str, hhmmss: str = "011012",
             raw: str = "lt_fwd_01_orderbook") -> None:
@@ -229,21 +237,73 @@ def test_lt2_refuses_lt1_content() -> None:
         == "not an evidence path"
 
 
-@pytest.mark.parametrize(("made_for", "run_as"), [(None, "LT-FWD-02"), ("LT-FWD-02", None),
-                                                    ("LT-FWD-02", "LT-FWD-01")])
-def test_a_clone_of_the_other_study_stops_before_anything_is_written(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str | None, run_as: str | None) -> None:
+def _clone_bytes(clone: Path) -> dict[str, bytes]:
+    """Every file of the clone, its git folder included (state files, locks, index, refs, objects)."""
+    return {p.relative_to(clone).as_posix(): p.read_bytes() for p in sorted(clone.rglob("*")) if p.is_file()}
+
+
+def _stale_git_lock(clone: Path) -> None:
+    """An old git index lock, which the clone's own run would remove (clear_stale_git_locks)."""
+    lock = clone / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    old = time.time() - 2 * hb.GIT_LOCK_STALE_S
+    os.utime(lock, (old, old))
+
+
+# made_for / run_as: the study the clone was made for and the --study of the run ("" = no --study, the default)
+WRONG = [("", "LT-FWD-02"), ("LT-FWD-01", "LT-FWD-02"), ("LT-FWD-02", ""), ("LT-FWD-02", "LT-FWD-01")]
+
+
+@pytest.mark.parametrize(("made_for", "run_as"), WRONG)
+def test_prepare_on_the_other_study_clone_changes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str, run_as: str) -> None:
     e = Env(tmp_path, study=made_for)
     assert e.main("init-root", "--clone", str(e.clone)) == 0
     e.lt1("lt_fwd_01-trial", "2026-12-30")
     e.lt2("lt_fwd_02-trial", "2026-12-30")
-    head = _git(e.clone, "rev-parse", "HEAD").stdout
+    assert e.cycle() == 0  # the clone's own study: verified state written, nothing pending
+    e.lt1("lt_fwd_01-trial", "2026-12-31")
+    e.lt2("lt_fwd_02-trial", "2026-12-31")
+    _stale_git_lock(e.clone)
+    before = _clone_bytes(e.clone)
     capsys.readouterr()
-    assert e.prepare(study=run_as or "LT-FWD-01") == 2
+    assert e.prepare(study=run_as) == 2
     assert e.plan.read_text() == "stop\n"
     assert "is not LT-FWD-0" in capsys.readouterr().out
-    assert _git(e.clone, "rev-parse", "HEAD").stdout == head
-    assert _git(e.clone, "status", "--porcelain=v1", "--untracked-files=all").stdout == b""
+    assert _clone_bytes(e.clone) == before  # no tool lock file, git lock kept, no state, no new object
+
+
+@pytest.mark.parametrize(("made_for", "run_as"), WRONG)
+def test_confirm_on_the_other_study_clone_changes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str, run_as: str) -> None:
+    e = Env(tmp_path, study=made_for)
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt1("lt_fwd_01-trial", "2026-12-30")
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    assert e.prepare() == 0
+    sha = e.planned()
+    assert sha is not None
+    _git(e.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")  # pushed, pending, not yet confirmed
+    _stale_git_lock(e.clone)
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert e.confirm(sha, study=run_as) == 2
+    assert "is not LT-FWD-0" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before  # pending stays, verified not written
+    assert e.confirm(sha) == 0  # the clone's own study confirms it
+
+
+@pytest.mark.parametrize(("made_for", "run_as"), WRONG)
+def test_init_root_on_an_existing_clone_changes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str, run_as: str) -> None:
+    e = Env(tmp_path, study=made_for)
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    _stale_git_lock(e.clone)
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
+    assert "already has commits" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
 
 
 def test_unknown_study_is_refused(tmp_path: Path) -> None:

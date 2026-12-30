@@ -889,8 +889,7 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
 
 
 def check_root(git: Git, prof: Profile) -> None:
-    """The clone's root files are this study's (its README names the study). Checked before anything is written,
-    so a run with the other study's profile, or on the other study's clone, changes nothing."""
+    """The clone's root files are this study's (its README names the study)."""
     tree = git.tree("HEAD")
     held = git.blobs(tree[rel][2] for rel in prof.root_files if rel in tree)
     for rel, data in prof.root_files.items():
@@ -898,9 +897,21 @@ def check_root(git: Git, prof: Profile) -> None:
             raise Stop(f"the clone's {rel} is not {prof.study_id}'s (another study's evidence clone?)")
 
 
+def check_study(clone: Path, prof: Profile) -> Git:
+    """Before the tool lock is made and before any cleanup or state change: the clone checks of check_clone and,
+    when it has commits, that its root files are this study's. Read only (git config --list, symbolic-ref,
+    for-each-ref, rev-parse, ls-tree, cat-file), so a run with the other study's profile, or on the other study's
+    clone, leaves that clone exactly as it was (no lock file, no removed git lock, no state file)."""
+    git = check_clone(clone)
+    if git.head() is not None:
+        check_root(git, prof)
+    return git
+
+
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
             log: list[str], prof: Profile = LT1) -> int:
     check_dot(clone)
+    check_study(clone, prof)
     with ToolLock(clone):
         git = check_clone(clone)
         clear_stale_git_locks(clone, log)
@@ -978,12 +989,15 @@ def write_plan(out: Path, text: str) -> None:
     os.replace(tmp, out)
 
 
-def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
+def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Profile = LT1) -> int:
     if not SHA1_RE.fullmatch(sha):
         raise Stop("--sha is not a commit id")
     check_dot(clone)
+    check_study(clone, prof)
     with ToolLock(clone):
         git = check_clone(clone)
+        if git.head() is not None:
+            check_root(git, prof)
         remote = parse_remote(remote_file)
         pending, verified = read_state(clone, "pending"), read_state(clone, "verified")
         if remote == sha and verified == sha and git.is_commit(sha):
@@ -1003,6 +1017,8 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
 
 def init_root(clone: Path, log: list[str], prof: Profile = LT1) -> int:
     check_dot(clone)
+    if check_clone(clone).head() is not None:  # before the lock and the git-lock cleanup: an existing clone of
+        raise Stop("the clone already has commits")  # either study is left as it was
     with ToolLock(clone):
         git = check_clone(clone)
         clear_stale_git_locks(clone, log)
@@ -1052,7 +1068,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
             code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log, prof)
         else:
-            code = confirm(args.clone, args.remote, args.sha, log)
+            code = confirm(args.clone, args.remote, args.sha, log, prof)
     except Busy:
         log.append("another backup run holds the lock; skipped")
         code = 4
