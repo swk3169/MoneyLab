@@ -252,6 +252,11 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   - clone이 다른 git 저장소 안에 있다(위 폴더에 `.git`이 있거나 위 폴더가 저장소 폴더. 다른 스터디 clone의 작업
     폴더·`.git`·bare 저장소 안에 둔 clone 포함, 리뷰 5): 세 명령 모두 잠금과 쓰기 전에 종료 2로 멈춘다. §8.2의
     clone 위치(`C:\MoneyLab-evidence`, `C:\MoneyLab-evidence-02`)는 해당하지 않는다.
+  - clone의 origin URL 끝 이름(`….git` 앞)이 그 스터디의 증거 저장소(LT-FWD-01 `moneylab-lt-fwd-evidence`,
+    LT-FWD-02 `moneylab-lt-fwd2-evidence`)가 아니면 세 명령 모두 쓰기 전에 종료 2로 멈춘다(리뷰 7). 빈 clone에
+    `init-root`를 `--study` 없이(또는 다른 스터디로) 실행하는 실수도 여기서 막힌다. 실제 `C:\MoneyLab-evidence`의
+    origin은 `moneylab-lt-fwd-evidence`로 통과한다(읽기 전용 확인, 2026-12-30). §8.2의 URL
+    (`git@github-evidence2:<owner>/moneylab-lt-fwd2-evidence.git`)은 LT-FWD-02로 통과한다.
   - `.git` 안 어디에든 링크·junction이 있거나, `objects\`·`lt_fwd_backup_tmp\` 밖의 파일에 이름이 둘 이상(hard
     link)이면 멈춘다(종료 2, git이 쓰기 전. 리뷰 6: git의 reflog 덧붙이기가 다른 clone에 닿지 않게). 실제
     `C:\MoneyLab-evidence\.git`은 이 검사를 통과한다(읽기 전용으로 확인, 2026-12-30).

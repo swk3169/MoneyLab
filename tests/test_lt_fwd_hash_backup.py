@@ -44,7 +44,8 @@ class Env:
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
         self.data, self.mirror = tmp / "data", tmp / "mirror"
-        self.bare, self.clone = tmp / "remote.git", tmp / "clone"
+        # named as LT-FWD-01's evidence repository: the clone's origin URL ends with it (PR #97, check_origin)
+        self.bare, self.clone = tmp / "moneylab-lt-fwd-evidence.git", tmp / "clone"
         self.remote_file, self.plan = tmp / "remote.txt", tmp / "plan.txt"
         self.runs = 0
         self.data.mkdir()

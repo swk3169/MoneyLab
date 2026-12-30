@@ -104,6 +104,7 @@ class Profile:
     def __init__(self, study_id: str, schema: str, folders: Mapping[str, str], repo: str,
                  path_prefixes: tuple[str, ...] | None = None) -> None:
         self.study_id, self.schema, self.folders = study_id, schema, dict(folders)
+        self.repo = repo  # the evidence repository's name: the last part of the clone's origin URL (check_origin)
         # the paths a document of this study may name (runs, files[].path); None: any path of the right form
         # (LT-FWD-01, unchanged)
         self.path_prefixes = path_prefixes
@@ -949,6 +950,30 @@ def check_root(git: Git, prof: Profile) -> None:
             raise Stop(f"the clone's {rel} is not {prof.study_id}'s (another study's evidence clone?)")
 
 
+def origin_name(git: Git) -> str | None:
+    """The repository name the clone's origin URL ends with (`git@host:owner/<name>.git`, `https://host/owner/<name>`,
+    or a local path), read from `git config --list` only; None without exactly one origin URL."""
+    urls = []
+    for entry in (e for e in git.out(*CONFIG_READ).decode("utf-8").split("\0") if e):
+        key, _, value = entry.partition("\n")
+        if key == "remote.origin.url":
+            urls.append(value)
+    if len(urls) != 1:
+        return None
+    name = re.split(r"[/\\:]", urls[0].rstrip("/\\"))[-1]
+    return name[:-4] if name.endswith(".git") else name
+
+
+def check_origin(git: Git, prof: Profile) -> None:
+    """Review 7: the clone is the study's own evidence repository by its origin URL, checked before anything is
+    written, so init-root (whose clone is still empty, so has no root files to tell the study by) with the wrong
+    --study, or left out, and a run with the wrong study on either clone, both stop."""
+    name = origin_name(git)
+    if name != prof.repo:
+        raise Stop(f"the clone's origin is {name!r}, not {prof.repo!r}: it is not {prof.study_id}'s evidence "
+                   "repository; check --study and --clone")
+
+
 def check_study(clone: Path, prof: Profile) -> Git:
     """Before the tool lock is made and before any cleanup or state change: the clone checks of check_clone, a
     commit on main (review 2: without one the study cannot be told, so nothing goes on), and root files that are
@@ -956,6 +981,7 @@ def check_study(clone: Path, prof: Profile) -> Git:
     with the other study's profile, or on the other study's clone, leaves that clone exactly as it was (no lock
     file, no removed git lock, no state file)."""
     git = check_clone(clone)
+    check_origin(git, prof)
     if git.head() is None:
         raise Stop("the clone has no root commit; run init-root first")
     check_root(git, prof)
@@ -1007,6 +1033,7 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
     check_study(clone, prof)
     with ToolLock(clone):
         git = check_clone(clone)
+        check_origin(git, prof)
         clear_stale_git_locks(clone, log)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
@@ -1135,6 +1162,7 @@ def init_root(clone: Path, log: list[str], prof: Profile = LT1) -> int:
     # before the tool lock and the git-lock cleanup (reviews 2, 3): a clone that holds anything already, of either
     # study and even one that lost its main ref, is left exactly as it was
     git = check_clone(clone)
+    check_origin(git, prof)
     if git.head() is not None:
         raise Stop("the clone already has commits")
     names = {e.name for e in _entries(clone)} - {".git"}
@@ -1147,6 +1175,7 @@ def init_root(clone: Path, log: list[str], prof: Profile = LT1) -> int:
         raise Stop(f"the clone holds backup state {held}; refused")
     with ToolLock(clone):
         git = check_clone(clone)
+        check_origin(git, prof)
         clear_stale_git_locks(clone, log)
         if git.head() is not None:
             raise Stop("the clone already has commits")

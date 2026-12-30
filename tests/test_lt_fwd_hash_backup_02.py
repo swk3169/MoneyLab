@@ -73,7 +73,9 @@ class Env:
     def __init__(self, tmp: Path, mod: ModuleType = hb, study: str | None = None) -> None:
         self.mod, self.study = mod, study
         self.data, self.mirror = tmp / "data", tmp / "mirror"
-        self.bare, self.clone = tmp / "remote.git", tmp / "clone"
+        # the bare "remote" is named as the study's evidence repository (check_origin); study "" is LT-FWD-01
+        self.bare = tmp / f"{hb.PROFILES[study or 'LT-FWD-01'].repo}.git"
+        self.clone = tmp / "clone"
         self.remote_file, self.plan = tmp / "remote.txt", tmp / "plan.txt"
         tmp.mkdir(parents=True, exist_ok=True)
         self.data.mkdir()
@@ -314,6 +316,15 @@ def test_an_lt2_hash_file_naming_lt1_raw_data_is_skipped(tmp_path: Path, capsys:
     assert not any("/hashes/" in f for f in e.remote_files())  # neither the hash file nor its marker
 
 
+ORIGIN_STOP = "evidence repository; check --study and --clone"
+
+
+def _stopped_for(reason: str, capsys: pytest.CaptureFixture[str]) -> bool:
+    """The run stopped for reason, or, with the other study, earlier at the origin check (review 7)."""
+    out = capsys.readouterr().out
+    return reason in out or ORIGIN_STOP in out
+
+
 def _clone_bytes(clone: Path) -> dict[str, bytes]:
     """Every file of the clone, its git folder included (state files, locks, index, refs, objects)."""
     return {p.relative_to(clone).as_posix(): p.read_bytes() for p in sorted(clone.rglob("*")) if p.is_file()}
@@ -379,7 +390,7 @@ def test_init_root_on_an_existing_clone_changes_nothing(
     before = _clone_bytes(e.clone)
     capsys.readouterr()
     assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
-    assert "already has commits" in capsys.readouterr().out
+    assert _stopped_for("already has commits", capsys)
     assert _clone_bytes(e.clone) == before
 
 
@@ -399,7 +410,7 @@ def test_confirm_without_a_main_ref_changes_nothing(tmp_path: Path, capsys: pyte
     before = _clone_bytes(e.clone)
     capsys.readouterr()
     assert e.confirm(sha, study=run_as) == 2
-    assert "no root commit" in capsys.readouterr().out
+    assert _stopped_for("no root commit", capsys)
     assert _clone_bytes(e.clone) == before
 
 
@@ -490,14 +501,14 @@ def test_init_root_on_a_clone_that_lost_its_main_ref_changes_nothing(
     before = _clone_bytes(e.clone)
     capsys.readouterr()
     assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
-    assert "the clone is not empty" in capsys.readouterr().out
+    assert _stopped_for("the clone is not empty", capsys)
     assert _clone_bytes(e.clone) == before
     for p in sorted(e.clone.iterdir()):  # worktree files gone too: the refs and the state still stop it
         if p.name != ".git":
             shutil.rmtree(p) if p.is_dir() else p.unlink()
     before = _clone_bytes(e.clone)
     assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
-    assert "refs but no commit on main" in capsys.readouterr().out
+    assert _stopped_for("refs but no commit on main", capsys)
     assert _clone_bytes(e.clone) == before
 
 
@@ -654,6 +665,58 @@ def test_a_remote_file_inside_a_repository_is_never_opened(
         assert e2.main(*args) == 2, remote
         assert "--remote is inside a git repository" in capsys.readouterr().out, remote
     assert not [p for p in opened if "s1" in Path(p).parts]
+
+
+@pytest.mark.parametrize(("made_for", "run_as"), [("LT-FWD-02", ""), ("LT-FWD-02", "LT-FWD-01"),
+                                                  ("LT-FWD-01", "LT-FWD-02"), ("", "LT-FWD-02")])
+def test_init_root_with_the_wrong_or_missing_study_changes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str, run_as: str) -> None:
+    """Review 7 MAJOR: the new, empty clone of one study's evidence repository and init-root with the other
+    study (or --study left out on LT-FWD-02's). The origin URL tells the study; nothing is written."""
+    e = Env(tmp_path, study=made_for)
+    _stale_git_lock(e.clone)
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
+    assert "evidence repository; check --study and --clone" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
+    assert e.main("init-root", "--clone", str(e.clone), study=made_for) == 0  # the right study still sets it up
+
+
+@pytest.mark.parametrize("cmd", ["prepare", "confirm"])
+def test_a_clone_whose_origin_is_another_repository_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], cmd: str) -> None:
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    assert e.cycle() == 0
+    _git(e.clone, "remote", "set-url", "origin", "git@github-evidence:owner/moneylab-lt-fwd-evidence.git")
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert (e.prepare() if cmd == "prepare" else e.confirm("a" * 40)) == 2
+    assert "not 'moneylab-lt-fwd2-evidence'" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
+
+
+@pytest.mark.parametrize(("url", "name"), [
+    ("git@github-evidence:owner/moneylab-lt-fwd-evidence.git", "moneylab-lt-fwd-evidence"),
+    ("git@github-evidence2:owner/moneylab-lt-fwd2-evidence.git", "moneylab-lt-fwd2-evidence"),
+    ("https://github.com/owner/moneylab-lt-fwd2-evidence", "moneylab-lt-fwd2-evidence"),
+    ("https://github.com/owner/moneylab-lt-fwd2-evidence.git/", "moneylab-lt-fwd2-evidence"),
+    ("C:\\x\\moneylab-lt-fwd-evidence.git", "moneylab-lt-fwd-evidence"),
+    ("git@github-evidence:owner/moneylab-lt-fwd2-evidence-copy.git", "moneylab-lt-fwd2-evidence-copy"),
+])
+def test_origin_name_forms(tmp_path: Path, url: str, name: str) -> None:
+    e = Env(tmp_path, study="")
+    _git(e.clone, "remote", "set-url", "origin", url)
+    assert hb.origin_name(hb.Git(e.clone)) == name
+
+
+def test_a_clone_without_an_origin_is_refused(tmp_path: Path) -> None:
+    e = Env(tmp_path, study="")
+    _git(e.clone, "remote", "remove", "origin")
+    assert hb.origin_name(hb.Git(e.clone)) is None
+    assert e.main("init-root", "--clone", str(e.clone)) == 2
 
 
 def test_unknown_study_is_refused(tmp_path: Path) -> None:
