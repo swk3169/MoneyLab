@@ -3134,7 +3134,8 @@ def status_report(roots: Roots, *, now: datetime, hash_mirror: Path | None = Non
     want = today if now >= today + DAILY_SLOT + RUN_LIMIT else today - lf.DAY  # after the 02:20 run's limit
     want = min(want, cal.final + lf.DAY)
     # display only: the next date becomes due after its own 02:20 run's limit (want itself is unchanged)
-    next_due = None if want >= cal.final + lf.DAY else want + lf.DAY + DAILY_SLOT + RUN_LIMIT
+    # (the first record date is J0 = R + 1: before 03:20 on R day want is R - 1, but the next date is J0)
+    next_due = None if want >= cal.final + lf.DAY else max(want + lf.DAY, cal.j0) + DAILY_SLOT + RUN_LIMIT
     cells: dict[str, Any] = {}
     for c in CANDIDATES:
         key = f"{c}/{lf.SCENARIO_JUDGED}"

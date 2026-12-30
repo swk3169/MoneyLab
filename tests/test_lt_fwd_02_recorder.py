@@ -1049,8 +1049,18 @@ def test_status_says_when_the_next_record_date_is_due(tmp_path):
     assert after["expected_record_date"] == j0.strftime("%Y-%m-%d")
     assert after["next_record_due_utc"] == rec.utc_iso(j0 + DAY + timedelta(hours=3, minutes=20))
     assert [a for a in after["alerts"] if a["kind"] == "RECORD_MISSING"]  # same alert rule as before
-    end = rec.status_report(ro, now=lf.Calendar(R_DAY).final + 3 * DAY)
+    at = rec.status_report(ro, now=j0 + timedelta(hours=3, minutes=20))  # due from 03:20 exactly
+    assert at["expected_record_date"] == j0.strftime("%Y-%m-%d")
+    r_day = rec.status_report(ro, now=R_DAY + timedelta(hours=2, minutes=36))  # R day: the next date is J0, not R
+    assert r_day["expected_record_date"] == (R_DAY - DAY).strftime("%Y-%m-%d")
+    assert r_day["next_record_due_utc"] == rec.utc_iso(j0 + timedelta(hours=3, minutes=20))
+    last = lf.Calendar(R_DAY).final + DAY
+    near = rec.status_report(ro, now=last + timedelta(hours=3, minutes=19))
+    assert near["next_record_due_utc"] == rec.utc_iso(last + timedelta(hours=3, minutes=20))
+    end = rec.status_report(ro, now=last + timedelta(hours=3, minutes=20))
+    assert end["expected_record_date"] == last.strftime("%Y-%m-%d")
     assert end["next_record_due_utc"] is None  # nothing after the last record date
+    assert rec.status_report(ro, now=last + 3 * DAY)["next_record_due_utc"] is None
 
 
 def test_status_line_reads_records_due_through(tmp_path, capsys, monkeypatch):
