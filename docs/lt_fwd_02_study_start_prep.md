@@ -17,7 +17,9 @@
   따라서 조건 2의 "연속 3 UTC일"은 **12-30, 12-31, 2027-01-01**이다. 세 번째 성공일은 01-01이다.
 - 조건 5: 준비 완료 기록은 세 번째 성공일로부터 3 UTC일 안에 merge한다 → **R은 2027-01-01 ~ 01-04** 중 하나
   (merge한 UTC 날짜가 R). 세 날 중 하나라도 실패하면 연속 3일을 다시 센다.
-- 가장 이른 R = 01-01: 01-01의 일별 실행 제한 시간(03:20 UTC, 12:20 KST)이 지나 세 번째 날을 확인한 뒤 같은 UTC
+- 가장 이른 R = 01-01: 01-01의 정규 실행이 끝난 뒤(정규 실행은 [02:20, 03:20) UTC 안에 시작하고 시작부터 1시간
+  제한이므로, 정시 시작이면 몇 분 안에 끝나고 늦게 시작하면 04:20 UTC 직전까지 갈 수 있다. 로그의 `exit` 줄로 확인)
+  세 번째 날을 확인한 뒤 같은 UTC
   날짜 안(23:59 UTC, 01-02 08:59 KST 전)에 merge해야 한다.
 
 ## 1. 시험 결과 검토표 (01-01 세 번째 날 뒤에 채운다)
@@ -32,7 +34,7 @@ SHA-256 재계산). 표에는 날짜, 파일 이름, 해시, 상태 코드만 �
 | 기록기 구현 merge | PR #87 `8562721`, 후속 #88 `a527abd`, #89 `83d99d1`, 표시 수정 #92 `35477ca` | |
 | 각 PR의 Windows CI | 성공(run 링크) | |
 | 작성하지 않은 세션의 리뷰 | 정확한 head의 `CODEX-REVIEW v1 … verdict=APPROVE` 댓글, agent_merge G1–G5 | |
-| study가 쓸 commit | 2절의 선택(A: `b87234a` / B: 새 main) | |
+| study가 쓸 commit | `b87234a` (시범과 같은 실행 폴더, 2.1 결정) | |
 
 ### 조건 2: 시범 운영 연속 3 UTC일 (날짜마다)
 
@@ -84,30 +86,23 @@ SHA-256 재계산). 표에는 날짜, 파일 이름, 해시, 상태 코드만 �
 
 ## 2. study 실행 폴더와 R일 절차 (초안)
 
-### 2.1 실행 폴더: 두 가지 안 (사용자 결정)
+### 2.1 실행 폴더: 안 A로 결정 (2026-12-30)
 
-시범 3일은 `b87234a`에서 돈다. 그 뒤 main(`35477ca`, PR #93 merge 뒤에는 그 commit)에서 기록기 관련 코드의 차이는
-PR #92의 상태 표시 변경뿐이다(`lt_fwd_02_commands.py` 상태 줄, `status_report`의 `next_record_due_utc` 필드 추가,
-기록·해시·잠금·요청 로직 변화 없음). 대시보드(PR #93)는 기록기 밖이다.
+**결정(사용자, 2026-12-30): study는 시범 실행 폴더 `C:\MoneyLab-lt-fwd2-run`(`b87234a`)에서 그대로 돌린다.**
+새 실행 폴더를 만들지 않는다.
 
-- **안 A (추천): study도 `C:\MoneyLab-lt-fwd2-run`(`b87234a`)에서 돌린다.** 시범 3일과 study가 같은 commit이어서
-  조건 1·2가 같은 commit을 가리킨다. LT-FWD-01도 시범과 study를 같은 실행 폴더·commit으로 돌렸다. 새 폴더가 없다.
-  상태 줄은 옛 표기("expected record date")로 나오지만, 점검은 main의 코드로 읽기 전용 실행하면 된다.
-- **안 B: 새 main으로 study 전용 폴더를 만든다.** 시범 3일의 commit(`b87234a`)과 study commit이 달라지므로,
-  준비 완료 기록에 "차이는 상태 표시뿐"을 편차로 적는다. LT-FWD-01 때 사용자는 같은 경우에 구현 commit으로 3일을
-  다시 돌리게 했다(2026-12-24 결정) — 같은 기준이면 R이 그만큼 늦어진다.
+- 이유: 시범 3일과 study가 같은 commit이어서 조건 1·2가 같은 commit을 가리킨다. LT-FWD-01도 시범과 study를 같은
+  실행 폴더·commit으로 돌렸다.
+- `b87234a` 뒤 main의 기록기 관련 차이는 PR #92의 상태 표시 변경뿐이다(`lt_fwd_02_commands.py` 상태 줄,
+  `status_report`의 `next_record_due_utc` 필드 추가, 기록·해시·잠금·요청 로직 변화 없음). 대시보드(PR #93)는
+  기록기 밖이다. 실행 폴더의 상태 줄은 옛 표기("expected record date")로 나온다. 새 표기가 필요하면 main 코드로
+  읽기 전용 실행한다.
+- 실행 폴더는 detached `b87234a`, clean이어야 한다(R일 확인: `git -C C:\MoneyLab-lt-fwd2-run status --short`는 빈
+  출력, `rev-parse HEAD`는 `b87234a…`, `branch --show-current`는 빈 출력).
 
-안 B의 명령(사용자 또는 승인 뒤 에이전트; `<main>`은 그때의 main merge commit 전체 SHA):
-
-```
-git -C C:\MoneyLab fetch origin
-git -C C:\MoneyLab worktree add --detach C:\MoneyLab-lt-fwd2-study <main>
-git -C C:\MoneyLab-lt-fwd2-study status --short
-git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
-```
-
-(`status --short`는 빈 출력, `rev-parse`는 `<main>`이어야 한다. venv는 LT-FWD-01처럼 `C:\MoneyLab\.venv` +
-`PYTHONPATH=src`를 쓴다. 새로 설치하지 않는다.)
+버린 안 B(기록용): 새 main으로 study 전용 폴더(`C:\MoneyLab-lt-fwd2-study`)를 만드는 안. 시범 commit과 study commit이
+달라져 준비 완료 기록에 편차를 적어야 하고, LT-FWD-01 때의 기준(구현 commit으로 3일 다시 실행, 2026-12-24)을
+따르면 R이 늦어진다. 그래서 고르지 않았다.
 
 ### 2.2 R 전에 끝낼 것
 
@@ -117,7 +112,7 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
 
 ### 2.3 R일 순서 (예: R = 2027-01-01)
 
-실행 폴더를 `<RUN>`(안 A `C:\MoneyLab-lt-fwd2-run`, 안 B `C:\MoneyLab-lt-fwd2-study`), 미러를 `<M2>`로 쓴다.
+실행 폴더 `<RUN>`은 `C:\MoneyLab-lt-fwd2-run`(2.1), 미러는 `<M2>`로 쓴다.
 모든 명령의 환경: `cd /d <RUN>`, `set PYTHONPATH=src`, `set PYTHONDONTWRITEBYTECODE=1`,
 `set MONEYLAB_DATA_DIR=C:\MoneyLab\data`, `set MONEYLAB_LT_FWD2_HASH_MIRROR=<M2>`, 파이썬
 `C:\MoneyLab\.venv\Scripts\python.exe -m moneylab …`.
@@ -191,25 +186,40 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
      (`C:\MoneyLab-state\lt_fwd_02\lt_fwd2_hash_backup.cmd`). 도구 PR에서 본문을 확정한다.
   8. 손으로 한 번 실행해 로그 확인.
   9. 예약 작업 하나, 트리거 둘: 매일 **13:10, 00:40 KST** (04:10, 15:40 UTC, 구현 결정 Y12). LT-FWD-01 백업
-     (10:40, 20:00 KST), 스냅샷, 02:20–03:20 일별, 03:30 주간 검사, 14:20–15:20 재시도와 겹치지 않는다.
+     (10:40, 20:00 KST), 스냅샷, 02:20–03:20 일별, 03:30 주간 검사, 14:20–15:20 재시도의 예약 시각과 겹치지 않는다
+     (시작 구간 기준. 늦게 시작한 실행은 정규 04:20, 재시도 16:20 직전까지 이어질 수 있어 04:10·15:40
+     백업과 겹칠 수 있다. 그때 아직 게시되지 않은 그날 해시 파일은 다음 백업에 들어간다. 겹침이 백업 도구에서 문제가
+     되는지는 도구 PR에서 확인한다).
 
 ## 4. 시범 → study 예약 작업 전환 (사용자 명령)
 
-기존 작업 4개(`MoneyLab LT-FWD-02 snapshot / daily / daily retry / weekly`)의 실행 파일 경로는 그대로 두고, 세 `.cmd`
-파일의 내용만 study용으로 바꾼다. 그러면 `schtasks`를 다시 등록하지 않아도 된다. 초안 파일:
-`C:\mltmp\lt-fwd2-tasks\study\` (안 A 기준. 안 B면 `cd /d` 줄만 `C:\MoneyLab-lt-fwd2-study`로 바꾼다).
+기존 작업 4개(`MoneyLab LT-FWD-02 snapshot / daily / daily retry / weekly`)의 실행 파일 경로는 그대로 두고, daily와
+weekly 두 `.cmd` 파일의 내용만 study용으로 바꾼다(snapshot `.cmd`는 그대로). 그러면 `schtasks`를 다시 등록하지 않아도 된다. 초안 파일:
+`C:\mltmp\lt-fwd2-tasks\study\` (실행 폴더는 2.1의 결정대로 `C:\MoneyLab-lt-fwd2-run`).
 
 - 바뀌는 점: `lt_fwd2_daily.cmd`·`lt_fwd2_weekly.cmd`는 `--mode study`와
-  `set MONEYLAB_LT_FWD2_HASH_MIRROR=C:\MoneyLab-mirror-02`. `lt_fwd2_snapshot.cmd`는 모드가 없어 안 A면 그대로,
-  안 B면 `cd /d`만 바뀐다. 전환 뒤 시범 기록은 멈춘다(LT-FWD-01과 같다). 시범 폴더는 그대로 남는다.
+  `set MONEYLAB_LT_FWD2_HASH_MIRROR=C:\MoneyLab-mirror-02`. `lt_fwd2_snapshot.cmd`는 모드가 없고 실행 폴더도
+  같아 그대로 둔다. 전환 뒤 시범 기록은 멈춘다(LT-FWD-01과 같다). 시범 폴더는 그대로 남는다.
 - 시점: R일의 study 시작 기록 뒤, **R일 15:20 UTC(00:20 KST) 뒤 ~ J0 00:58 UTC(09:58 KST) 전**. 14:20 재시도
   작업이 돌기 전에 바꾸면 R일 재시도 칸이 study 모드로 돌아 요청을 최대 4건 쓰고 "nothing to record"로 끝난다(해는
-  없지만 피한다). 15:20 뒤면 그날 칸이 모두 끝나 어느 쪽 모드도 돌지 않는다.
+  없지만 피한다). 15:20 뒤면 그날 칸이 모두 끝나 어느 쪽 모드도 새로 시작하지 않는다.
+- 전환 직전 확인: 15:20은 실행 시작 허용 구간의 끝이고, 실행 제한은 시작부터 1시간이다. 예약 작업이 늦게
+  시작했으면 15:20 뒤에도 돌고 있을 수 있다. 바꾸기 전에 `daily.log`의 마지막 줄이 `exit <코드>`인지,
+  `schtasks /query /tn "MoneyLab LT-FWD-02 daily retry" /v /fo LIST`의 상태가 실행 중이 아닌지 보고,
+  시범·study 공용 잠금 파일(요청 기록 폴더 `lt_fwd_02_requests` 바로 아래 `lt_fwd_02.lock`)이 없는지 확인한다. 하나라도 아니면 끝날 때까지 기다린다.
 - study `.cmd` 초안은 캔들 수집에 `--max-pages 2`를 적는다(`CLAUDE.md`).
-- 주간 검사 시각: 예약 작업은 월요일 03:35 UTC(12:35 KST)이고, 사전등록 9.2·9.3은 03:30 UTC와 "그 전에 끝난
-  수집본"을 정한다. 기록기는 03:30 뒤 실행을 받아 실행 시각을 입력 마감으로 쓰지만, 03:20(정규 실행 제한)과 03:35
-  사이에는 예약 수집이 없으므로 입력은 03:30 마감과 같다. 이 5분 동안 손으로 재수집하지 않는다. 같게 맞추려면
-  주간 작업을 `/st 12:30`으로 다시 등록한다(그러면 03:30:00 전에 시작하지 않는지 로그로 확인).
+- 주간 검사 입력 마감(이 PR 전부터 있던 문제, 사용자 결정 필요): 사전등록 9.2·9.3은 월요일 03:30 UTC와 "그 전에
+  끝난 수집본"을 정한다. 기록기(`b87234a`)는 03:30 뒤 실행을 받고 실행 시각(`now`)을 입력 마감
+  (`input_cutoff_utc`)으로 쓴다. 정규 실행은 [02:20, 03:20) 안에서 시작하면 되고 제한은 시작부터 1시간이므로, 늦게
+  시작한 실행(예: 02:40 시작)은 03:30 뒤에 수집을 끝낼 수 있다. 그런 수집본은 03:35 주간 검사(또는 기록 실행 안에서
+  도는 주간 검사)에 들어가 사전등록 마감과 달라질 수 있다. 정시에 시작한 실행(02:20, 수집은 몇 분)에서는 생기지 않는다.
+  - 운영 절차(코드 변경 없이): 월요일마다 주간 검사 기록이 생긴 뒤 읽기 전용으로 확인한다 — 그 검사의
+    `input_cutoff_utc`가 03:30 뒤이면, 캔들 수집본 중 끝난 시각이 [03:30, `input_cutoff_utc`)인 것이 없어야 한다.
+    있으면 편차로 적고 사용자에게 알린다. 그 5분 동안 손으로 수집하지 않는다.
+  - 근본 수정은 기록기 변경(주간 검사의 입력 마감을 월요일 03:30으로 고정)이고, study가 `b87234a`에서 도는 결정(2.1)과
+    부딪힌다. 이 문서는 고치지 않고 사용자 결정으로 남긴다(5절).
+  - 예약 시각을 03:30에 붙이려면 사용자가 `schtasks /change /tn "MoneyLab LT-FWD-02 weekly" /st 12:30`을 실행할 수
+    있다(로그로 03:30:00 전에 시작하지 않았는지 확인). 늦은 정규 실행 문제는 이것으로 없어지지 않는다.
 - 사용자 명령(cmd):
   ```
   copy /-Y C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.cmd C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.trial.cmd
@@ -220,7 +230,7 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
   schtasks /query /tn "MoneyLab LT-FWD-02 daily retry"
   schtasks /query /tn "MoneyLab LT-FWD-02 weekly"
   ```
-  (앞 두 줄은 시범 파일을 남겨 두는 사본이다. 안 B면 snapshot `.cmd`도 같은 방식으로 바꾼다.)
+  (앞 두 줄은 시범 파일을 남겨 두는 사본이다. snapshot `.cmd`는 바꾸지 않는다.)
 - 첫 study 실행 전에 study 일별 계획을 dry-run으로 한 번 보인다(조건 4, `CLAUDE.md` 상시 승인):
   `lt-fwd2-daily --mode study --max-pages 2 --dry-run` (R일, 시작 기록 뒤).
 - 지금 시범 `.cmd`의 수정(사용자): 등록된 시범 일별 `.cmd`는 `--max-pages`를 적지 않아 기본값 2로 돈다(동작은 같다).
@@ -231,8 +241,10 @@ git -C C:\MoneyLab-lt-fwd2-study rev-parse HEAD
 
 ## 5. 남은 결정 (사용자)
 
-1. 실행 폴더 안 A / 안 B (2.1).
+1. ~~실행 폴더~~: 안 A로 결정(2026-12-30, 2.1).
 2. R 날짜(01-01 ~ 01-04)와 준비 수집 실행 승인.
 3. 미러 폴더 `C:\MoneyLab-mirror-02` 생성.
 4. 준비 완료 기록 merge, study 시작 기록, 예약 작업 전환.
 5. 해시 백업: 도구 PR 진행 여부, 저장소·배포 키·예약 작업.
+6. 주간 검사 입력 마감(4절): 운영 절차로 확인만 할지, 기록기를 고쳐 03:30으로 고정할지(그러면 study commit이
+   `b87234a`가 아니게 된다).
