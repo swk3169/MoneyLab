@@ -898,14 +898,24 @@ def check_root(git: Git, prof: Profile) -> None:
 
 
 def check_study(clone: Path, prof: Profile) -> Git:
-    """Before the tool lock is made and before any cleanup or state change: the clone checks of check_clone and,
-    when it has commits, that its root files are this study's. Read only (git config --list, symbolic-ref,
-    for-each-ref, rev-parse, ls-tree, cat-file), so a run with the other study's profile, or on the other study's
-    clone, leaves that clone exactly as it was (no lock file, no removed git lock, no state file)."""
+    """Before the tool lock is made and before any cleanup or state change: the clone checks of check_clone, a
+    commit on main (review 2: without one the study cannot be told, so nothing goes on), and root files that are
+    this study's. Read only (git config --list, symbolic-ref, for-each-ref, rev-parse, ls-tree, cat-file), so a run
+    with the other study's profile, or on the other study's clone, leaves that clone exactly as it was (no lock
+    file, no removed git lock, no state file)."""
     git = check_clone(clone)
-    if git.head() is not None:
-        check_root(git, prof)
+    if git.head() is None:
+        raise Stop("the clone has no root commit; run init-root first")
+    check_root(git, prof)
     return git
+
+
+def check_out(out: Path, clone: Path) -> None:
+    """The plan file (and its .tmp) is written outside the clone (review 2: a stop plan written before the study
+    check must not land in either study's clone)."""
+    o, c = Path(os.path.abspath(out)), Path(os.path.abspath(clone))
+    if o == c or o.is_relative_to(c) or o.resolve().is_relative_to(c.resolve()):
+        raise Stop("--out is inside the clone")
 
 
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
@@ -995,9 +1005,7 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Prof
     check_dot(clone)
     check_study(clone, prof)
     with ToolLock(clone):
-        git = check_clone(clone)
-        if git.head() is not None:
-            check_root(git, prof)
+        git = check_study(clone, prof)
         remote = parse_remote(remote_file)
         pending, verified = read_state(clone, "pending"), read_state(clone, "verified")
         if remote == sha and verified == sha and git.is_commit(sha):
@@ -1065,6 +1073,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "init-root":
             code = init_root(args.clone, log, prof)
         elif args.cmd == "prepare":
+            check_out(args.out, args.clone)
             write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
             code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log, prof)
         else:

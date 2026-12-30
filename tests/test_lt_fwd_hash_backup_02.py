@@ -36,10 +36,18 @@ OLD_LAYOUT = (r"(lt_fwd_01\-trial|lt_fwd_01)/(?:hashes/(\d{4}-\d{2}-\d{2})/((?:p
 OLD_MANIFEST = r"processed/(lt_fwd_01\-trial|lt_fwd_01)/hashes/(\d{4}-\d{2}-\d{2})/(daily_hashes_\d{8}T\d{12}Z\.json)"
 # _lt1_run below, run with the module at main bdaf29c (before this change): the evidence tree pushed and what the
 # three runs print (the module path line left out)
-GOLDEN_TREE = "93da837d885244d3ea1968ab8fc213ba1a6b7cd2"
+GOLDEN_TREE = "43b5c2eb959d509b619e7b1c2549dcd1521c582a"
 GOLDEN_OUT = [["root commit <sha>"],
               ["selected 9 files, 9 new, 0 intents without a marker yet; plan: push <sha>", "confirmed <sha>"],
-              ["selected 9 files, 0 new, 0 intents without a marker yet; plan: none"]]
+              ["selected 9 files, 0 new, 0 intents without a marker yet; plan: none"],
+              ["selected 12 files, 3 new, 0 intents without a marker yet; plan: push <sha>",
+               "lt_fwd_01-trial/hashes/2026-12-28/published_20261228T011013654321Z.json: Expecting property name "
+               "enclosed in double quotes: line 1 column 2 (char 1); skipped",
+               "confirmed <sha>"],
+              ["another backup run holds the lock; skipped"],
+              ["STOP: ls-remote output is not one line for refs/heads/main"]]
+GOLDEN_CODES = [0, 0, 0, 3, 4, 2]
+GOLDEN_MESSAGES = ["lt-fwd-hash-backup: 3 files", "lt-fwd-hash-backup: 9 files", "lt-fwd-hash-backup: root"]
 
 
 def _bytes(doc: dict) -> bytes:
@@ -150,20 +158,35 @@ def _printed(capsys: pytest.CaptureFixture[str]) -> list[str]:
     return [re.sub(r"\b[0-9a-f]{40}\b", "<sha>", ln) for ln in lines if not ln.startswith("module ")]
 
 
-def _lt1_run(tmp: Path, capsys: pytest.CaptureFixture[str], mod: ModuleType, study: str | None) -> tuple[str, list]:
-    """init-root, two days of trial and study evidence, a push, then a run with nothing new."""
+def _lt1_run(tmp: Path, capsys: pytest.CaptureFixture[str], mod: ModuleType,
+             study: str | None) -> tuple[str, list, list[int], list[str]]:
+    """init-root, two days of trial and study evidence, a push, a run with nothing new, a run with one bad file
+    (exit 3), a run while the tool lock is held (exit 4) and one with a bad remote file (exit 2). Returns the
+    pushed evidence tree, the printed lines of each run, the exit codes and the commit messages."""
     e = Env(tmp, mod, study)
-    out = []
-    assert e.main("init-root", "--clone", str(e.clone)) == 0
-    out.append(_printed(capsys))
+    out, codes = [], []
+
+    def step(code: int) -> None:
+        codes.append(code)
+        out.append([ln.replace(str(tmp), "<tmp>") for ln in _printed(capsys)])
+
+    step(e.main("init-root", "--clone", str(e.clone)))
     e.lt1("lt_fwd_01-trial", "2026-12-26")
     e.lt1("lt_fwd_01-trial", "2026-12-27")
     e.lt1("lt_fwd_01", "2026-12-27")
-    assert e.cycle() == 0
-    out.append(_printed(capsys))
-    assert e.cycle() == 0
-    out.append(_printed(capsys))
-    return e.remote_tree(), out
+    step(e.cycle())
+    step(e.cycle())
+    _put(e.data / "processed" / "lt_fwd_01-trial" / "hashes" / "2026-12-28" / "published_20261228T011013654321Z.json",
+         b"{")  # a marker that is not JSON: left out, the rest goes (exit 3)
+    e.lt1("lt_fwd_01", "2026-12-28")
+    step(e.cycle())
+    with mod.ToolLock(e.clone):
+        step(e.prepare())
+    e.remote_file.write_bytes(b"not ls-remote output\n")
+    step(e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                "--remote", str(e.remote_file), "--out", str(e.plan)))
+    messages = _git(None, "--git-dir", str(e.bare), "log", "--format=%B%x00", "main").stdout.decode().split("\0")
+    return e.remote_tree(), out, codes, [m.strip("\n") for m in messages if m.strip("\n")]
 
 
 # ------------------------------------------------------------------ LT-FWD-01 is unchanged
@@ -181,9 +204,11 @@ def test_lt1_run_matches_the_code_before_profiles(tmp_path: Path, capsys: pytest
                                                   study: str | None) -> None:
     """Same evidence tree (git tree id: paths and bytes) and the same printed lines as main bdaf29c, with no
     --study and with --study LT-FWD-01."""
-    tree, out = _lt1_run(tmp_path, capsys, hb, study)
+    tree, out, codes, messages = _lt1_run(tmp_path, capsys, hb, study)
     assert tree == GOLDEN_TREE
     assert out == GOLDEN_OUT
+    assert codes == GOLDEN_CODES
+    assert messages == GOLDEN_MESSAGES
 
 
 # ------------------------------------------------------------------ LT-FWD-02
@@ -304,6 +329,50 @@ def test_init_root_on_an_existing_clone_changes_nothing(
     assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
     assert "already has commits" in capsys.readouterr().out
     assert _clone_bytes(e.clone) == before
+
+
+@pytest.mark.parametrize("run_as", ["", "LT-FWD-02"])
+def test_confirm_without_a_main_ref_changes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                   run_as: str) -> None:
+    """Review 2: the clone lost its local main after a push was planned (pending state and objects intact). The
+    study cannot be told from the root files, so no confirm of either study changes the state."""
+    e = Env(tmp_path, study="")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt1("lt_fwd_01-trial", "2026-12-30")
+    assert e.prepare() == 0
+    sha = e.planned()
+    assert sha is not None
+    _git(e.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
+    _git(e.clone, "update-ref", "-d", "refs/heads/main")
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert e.confirm(sha, study=run_as) == 2
+    assert "no root commit" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
+
+
+@pytest.mark.parametrize("cmd", ["prepare", "plan-tmp"])
+def test_plan_file_inside_the_clone_is_refused_before_any_write(tmp_path: Path, cmd: str) -> None:
+    """Review 2: the stop plan is written before the study check, so --out must not point into a clone."""
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    e.ls_remote()
+    before = _clone_bytes(e.clone)
+    out = e.clone / "plan.txt" if cmd == "prepare" else e.clone / ".git" / "plan.txt"
+    for study in ("", "LT-FWD-02"):
+        assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                      "--remote", str(e.remote_file), "--out", str(out), study=study) == 2
+        assert _clone_bytes(e.clone) == before
+
+
+def test_init_root_on_an_existing_clone_stops_even_while_a_run_holds_the_lock(tmp_path: Path) -> None:
+    """Documented change (section 8.1): init-root on a clone with commits now stops (2) before the tool lock, so a
+    held lock no longer turns it into 4, and no stale git lock is removed on that path."""
+    e = Env(tmp_path, study="")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    with hb.ToolLock(e.clone):
+        assert e.main("init-root", "--clone", str(e.clone)) == 2
 
 
 def test_unknown_study_is_refused(tmp_path: Path) -> None:
