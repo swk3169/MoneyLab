@@ -27,6 +27,7 @@ This directory contains historical research notes and proposals, not operating i
 - ML-CTX-009: Long-term Agentic AI Trading System vision; future design, not current capability.
 - ML-CTX-010: Strategy and public on-chain research candidates; unverified hypotheses.
 - [ML-CTX-015](ML-CTX-015.md): Mission-centred AI agent operating design for MoneyLab, a virtual research company and Slack operating idea, and a Git context-check procedure; design proposal, not implemented or approved.
+- [ML-CTX-016](ML-CTX-016.md): Crypto quant dashboard case review (open source, commercial, public X posts) and implications for the final MoneyLab dashboard (PC program, later web app), including study-health views without performance, public-view legal limits and the wallet-reading post linked to IDEA-WALLET-001; research reference, not implemented or approved.
 
 ## Source reviews and diagrams
 
