@@ -99,7 +99,7 @@ class Profile:
     """One study's fixed values: what its recorder writes (schema, study id), its study folders (name -> hash file
     `mode`), and the fixed root files of its evidence repository. The regular expressions follow from the folders.
     Both recorders write the three evidence kinds with the same keys, types and stamps (lt_fwd_recorder and
-    lt_fwd_02_recorder: commit_run, write_publication_intent, write_hash_file)."""
+    lt_fwd_02_recorder: commit_run, write_publication_intent, write_daily_hashes)."""
 
     def __init__(self, study_id: str, schema: str, folders: Mapping[str, str], repo: str,
                  path_prefixes: tuple[str, ...] | None = None) -> None:
@@ -950,28 +950,43 @@ def check_root(git: Git, prof: Profile) -> None:
             raise Stop(f"the clone's {rel} is not {prof.study_id}'s (another study's evidence clone?)")
 
 
-def origin_name(git: Git) -> str | None:
-    """The repository name the clone's origin URL ends with (`git@host:owner/<name>.git`, `https://host/owner/<name>`,
-    or a local path), read from `git config --list` only; None without exactly one origin URL."""
+def origin_url(git: Git) -> str | None:
+    """The clone's origin URL, read from `git config --list` only; None without exactly one."""
     urls = []
     for entry in (e for e in git.out(*CONFIG_READ).decode("utf-8").split("\0") if e):
         key, _, value = entry.partition("\n")
         if key == "remote.origin.url":
             urls.append(value)
-    if len(urls) != 1:
+    return urls[0] if len(urls) == 1 else None
+
+
+def origin_name(git: Git) -> str | None:
+    """The repository name the clone's origin URL ends with (`git@host:owner/<name>.git`, `https://host/owner/<name>`,
+    or a local path); None without exactly one origin URL."""
+    url = origin_url(git)
+    if url is None:
         return None
-    name = re.split(r"[/\\:]", urls[0].rstrip("/\\"))[-1]
+    name = re.split(r"[/\\:]", url.rstrip("/\\"))[-1]
     return name[:-4] if name.endswith(".git") else name
 
 
 def check_origin(git: Git, prof: Profile) -> None:
     """Review 7: the clone is the study's own evidence repository by its origin URL, checked before anything is
     written, so init-root (whose clone is still empty, so has no root files to tell the study by) with the wrong
-    --study, or left out, and a run with the wrong study on either clone, both stop."""
-    name = origin_name(git)
-    if name != prof.repo:
-        raise Stop(f"the clone's origin is {name!r}, not {prof.repo!r}: it is not {prof.study_id}'s evidence "
-                   "repository; check --study and --clone")
+    --study, or left out, and a run with the wrong study on either clone, both stop. The message names only the
+    expected repository, never the URL found (PR #97 review 8: a URL may carry a credential)."""
+    if origin_name(git) != prof.repo:
+        raise Stop(f"the clone's origin is not {prof.repo!r}: it is not {prof.study_id}'s evidence repository; "
+                   "check --study and --clone")
+
+
+def check_push_url(git: Git, push_url: str | None) -> None:
+    """PR #97 review 8: the .cmd pushes to and reads the remote at its own %URL%, which the tool never sees unless it
+    is passed as --push-url. Given, it must be exactly the clone's origin URL (checked by check_origin), so a wrong
+    %URL% stops before the first push even while both evidence repositories are still empty. The message names no
+    URL."""
+    if push_url is not None and push_url != origin_url(git):
+        raise Stop("--push-url is not the clone's origin URL; check URL in the .cmd and the clone")
 
 
 def check_study(clone: Path, prof: Profile) -> Git:
@@ -1028,12 +1043,13 @@ def create_plan(plan: Path, text: str) -> None:
 
 
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
-            log: list[str], prof: Profile = LT1) -> int:
+            log: list[str], prof: Profile = LT1, push_url: str | None = None) -> int:
     check_dot(clone)
-    check_study(clone, prof)
+    check_push_url(check_study(clone, prof), push_url)
     with ToolLock(clone):
         git = check_clone(clone)
         check_origin(git, prof)
+        check_push_url(git, push_url)
         clear_stale_git_locks(clone, log)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
@@ -1133,13 +1149,15 @@ def _write_new_then_replace(dest: Path, data: bytes, what: str, *, sync: bool = 
     raise Stop(f"cannot create a new temporary {what} file next to {dest}")
 
 
-def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Profile = LT1) -> int:
+def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Profile = LT1,
+            push_url: str | None = None) -> int:
     if not SHA1_RE.fullmatch(sha):
         raise Stop("--sha is not a commit id")
     check_dot(clone)
-    check_study(clone, prof)
+    check_push_url(check_study(clone, prof), push_url)
     with ToolLock(clone):
         git = check_study(clone, prof)
+        check_push_url(git, push_url)
         remote = parse_remote(remote_file)
         pending, verified = read_state(clone, "pending"), read_state(clone, "verified")
         if remote == sha and verified == sha and git.is_commit(sha):
@@ -1206,6 +1224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conf.add_argument("--clone", type=Path, required=True)
     p_conf.add_argument("--remote", type=Path, required=True)
     p_conf.add_argument("--sha", required=True)
+    for p in (p_prep, p_conf):
+        p.add_argument("--push-url", help="the URL the .cmd reads and pushes (its %%URL%%); must be the clone's origin")
     args = ap.parse_args(argv)
     prof = PROFILES[args.study]
     log: list[str] = [f"module {Path(__file__).resolve()}"]
@@ -1222,9 +1242,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.cmd == "prepare":
             plan = run_plan_path(args.run_dir)
             create_plan(plan, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
-            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, plan, log, prof)
+            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, plan, log, prof, args.push_url)
         else:
-            code = confirm(args.clone, args.remote, args.sha, log, prof)
+            code = confirm(args.clone, args.remote, args.sha, log, prof, args.push_url)
     except Busy:
         log.append("another backup run holds the lock; skipped")
         code = 4

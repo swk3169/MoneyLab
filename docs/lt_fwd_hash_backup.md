@@ -1,6 +1,7 @@
 # LT-FWD-01 해시 전용 외부 백업 (운영 문서)
 
-상태: 도구와 오프라인 테스트만 있다. 저장소, 배포 키, 예약 작업은 아직 없다(사용자 단계, 아래 §5).
+상태: LT-FWD-01 백업은 2026-12-28에 설치되어 돈다(§5, 도구 폴더 `da58710`). LT-FWD-02 백업은 2026-12-30에
+설치되었다(§8.2, 도구 폴더 `7de7002`, 첫 push `abecd5be`). 이 문서의 이전 상태 줄("저장소… 아직 없다")은 설치 전 것이다.
 LT-FWD-02: 같은 도구를 `--study LT-FWD-02`로 쓴다(§8). 기본값은 LT-FWD-01이고 그 동작·출력은 바뀌지 않는다.
 설계: `C:/mltmp/lt-fwd-hash-backup/design.md` 3판 수정본(sha256 `688bca4a…`, Codex 리뷰 5의 MAJOR 5개는 이 구현에서 처리, §6).
 사용자 결정(2026-12-27): 비공개 저장소 `moneylab-lt-fwd-evidence`, SSH 배포 키, 제3자 시각 증명은 나중, 10:40·20:00 KST, git 네트워크 명령은 사용자 `.cmd`에서, 불일치는 알림만, 시범 폴더 포함.
@@ -50,6 +51,15 @@ confirm은 push 뒤 원격 tip이 `--sha`와 같고 그 commit이 V와 P 사이�
 ## 3. 사용자 `.cmd` (본문 예시, 에이전트는 이 파일을 만들지 않는다)
 
 `C:\MoneyLab-state\lt_fwd_01\lt_fwd_hash_backup.cmd`. `<계정>`은 GitHub 계정 이름.
+
+- **줄 끝은 CRLF로 저장한다.** 본문의 한국어 `rem` 줄은 UTF-8이다. cmd는 이 파일을 시스템 코드 페이지(한국어
+  Windows는 949)로 읽는데, 줄 끝이 LF뿐이면 여러 바이트 글자가 줄바꿈과 섞여 줄이 잘못 나뉘고, 조각이 명령으로
+  실행된다(`'s"'은(는) 내부 또는 외부 명령…` 같은 오류, 2026-12-30 LT-FWD-02 첫 실행에서 실제로 났다. 그 실행은
+  ssh·파이썬 전에 멈춰 아무것도 보내거나 만들지 않았다). 지금 도는 LT-FWD-01 `.cmd`는 UTF-8 + CRLF다. 저장한 뒤
+  확인: 파이썬으로 `b.count(b"\r\n") == b.count(b"\n")`(맨 끝 줄 포함), 또는 메모장 상태 표시줄의 `Windows (CRLF)`.
+- 두 파이썬 줄에 `--push-url "%URL%"`를 더하면 도구가 `%URL%`이 clone의 origin과 같은지 보고, 다르면 push 전에
+  멈춘다(종료 2, PR #97 리뷰 8). 이 인자는 이 변경(§8.4)이 든 도구에만 있다. 그보다 오래된 도구 폴더(지금의
+  `da58710`, `7de7002`)에 주면 인자 오류로 종료 2가 되어 push하지 않는다. 도구 폴더를 옮길 때만 함께 더한다.
 
 ```bat
 @echo off
@@ -316,6 +326,10 @@ LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(
    ```
    그리고 두 파이썬 줄의 `--expect-module-root "%TOOL%\src"` 바로 뒤에 `--study LT-FWD-02`를 넣고, prepare 줄의
    `--mirror C:\MoneyLab-mirror`를 `--mirror C:\MoneyLab-mirror-02`로 바꾼다. 그 밖의 줄은 그대로다.
+   **CRLF로 저장한다**(§3 첫 항목). 붙여 넣기 전에 `URL`과 clone의 origin(`git -C C:\MoneyLab-evidence-02 remote
+   get-url origin`)을 눈으로 한 번 대조한다(도구 폴더가 §8.4 이후면 `--push-url "%URL%"`로 도구가 대조한다).
+   2026-12-30 설치본: 에이전트가 `C:\mltmp\lt-fwd2-backup\`에 초안(줄 끝 CRLF)을 만들고 사용자가 `copy`로 넣은 뒤
+   `certutil -hashfile … SHA256`으로 초안과 같은지 확인했다(sha256 `9c57485f…f411`).
 8. 손으로 한 번 실행해 `C:\MoneyLab-state\lt_fwd_02\logs\hash_backup.log`에 `study LT-FWD-02`,
    `selected … plan: push …`, `push exit 0`, `confirmed …`이 있는지, GitHub의 파일 목록이 맞는지 본다.
 9. 예약 작업 하나, 트리거 둘(13:10, 00:40 KST = 04:10, 15:40 UTC, 구현 결정 Y12). §5-10과 같은 설정이다: 2번과
@@ -325,6 +339,14 @@ LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(
    (`/rp` 뒤를 비우면 암호를 묻는다. 암호를 명령줄·대화에 적지 않는다.) 그 뒤 작업 스케줄러 화면에서 00:40 트리거와
    위 설정을 더한다. LT-FWD-01 백업 작업을 "로그온한 경우에만 실행"으로 등록해 두었다면 같은 방식을 골라도 되지만,
    그때는 로그오프 중의 백업이 빠진다. 등록 뒤 한 번 실행해 결과 코드와 로그를 본다.
+   **실제로 쓴 방식(2026-12-30, 트리거 둘을 한 번에):** 지금 도는 LT-FWD-01 백업 작업의 XML을 본으로 삼는다.
+   `schtasks /query /tn "MoneyLab LT-FWD-01 hash backup" /xml`로 읽은 XML에서 네 줄만 바꾼다: `<URI>`(작업 이름),
+   두 `<StartBoundary>`(`…T00:40:00+09:00`, `…T13:10:00+09:00`), `<Command>`(LT-FWD-02 `.cmd`). 계정
+   (`<UserId>`), 로그온 방식(LT-FWD-01과 같은 "로그온한 경우에만 실행", `InteractiveToken`), `IgnoreNew`, `PT1H`,
+   배터리 설정은 그대로 둔다. 파일은 UTF-16(BOM) + CRLF로 저장한다(`schtasks /create /xml`이 읽는 형식). 그다음
+   `schtasks /create /tn "MoneyLab LT-FWD-02 hash backup" /xml <파일>`, `schtasks /run /tn …`으로 한 번 돌려 로그
+   끝이 `plan: none`(새 것 없음)인지, 작업의 마지막 결과가 0인지 본다. 등록된 XML을 다시 읽어 LT-FWD-01 작업과
+   네 줄만 다른지 대조한다.
 10. LT-FWD-02 최종 보고와 마지막 백업 확인이 끝나면 GitHub에서 배포 키를 지우고 PC의 키 파일을 지운다(그때 따로
     확인).
 
@@ -346,3 +368,18 @@ LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(
 4. 손으로 한 번 실행해 로그에 `selected … plan: …`가 나오는지 본다.
 5. 되돌리기: `git -C C:\MoneyLab-hash-backup-tool checkout --detach da587105fc2397efdd413f195f6c13ef3d7fa0ce`와
    3번 줄을 원래대로.
+
+### 8.4 PR #97 리뷰 8의 후속 (2026-12-30)
+
+- `--push-url <URL>` (prepare·confirm, 선택): `.cmd`가 읽고 push하는 `%URL%`을 받아 clone의 origin URL과 글자 그대로
+  같은지 잠금·쓰기 전에 본다. 다르면 종료 2(`--push-url is not the clone's origin URL`). 빠지면 전과 같다. 두
+  증거 저장소가 모두 비어 있을 때 `%URL%`을 잘못 적어 다른 스터디 저장소에 첫 push가 가는 경우를 막는다. 지금
+  설치된 두 `.cmd`(LT-FWD-01 `44b7833c…`, LT-FWD-02 `9c57485f…`)와 도구 폴더(`da58710`, `7de7002`)는 그대로 둔다.
+  둘 다 이미 첫 push를 했고, 확인된 이력(V)이 다른 저장소로의 push를 이어 막는다. 도구 폴더를 이 변경 뒤로 옮길
+  때 두 파이썬 줄에 `--push-url "%URL%"`를 함께 더한다.
+- origin이 다를 때의 메시지는 기대하는 저장소 이름만 쓰고, 찾은 URL은 쓰지 않는다(URL에 자격 정보가 들어 있어도
+  로그에 남지 않게).
+- LT-FWD-02 기록기의 쓰기 함수(`write_daily_hashes`, `write_publication_intent`, `commit_run`)로 만든 증거를 도구가
+  문제없이 고르고 그대로 백업하는지 시험으로 본다(시범·study 두 모드). 기록기의 형식이 바뀌면 이 시험이 깨진다.
+- Profile 설명의 함수 이름을 고쳤다(`write_hash_file` → `write_daily_hashes`).
+- §3·§8.2: `.cmd`는 CRLF로 저장한다. §8.2-9: 실제로 쓴 XML 복사 방식의 작업 등록.

@@ -722,3 +722,81 @@ def test_a_clone_without_an_origin_is_refused(tmp_path: Path) -> None:
 def test_unknown_study_is_refused(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         hb.main(["--study", "LT-FWD-03", "init-root", "--clone", str(tmp_path)])
+
+
+# --- PR #97 review 8 follow-ups ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["trial", "study"])
+def test_evidence_written_by_the_lt2_recorder_itself_is_selected_and_backed_up(tmp_path: Path, mode: str) -> None:
+    """Review 8 MINOR: the LT-FWD-02 recorder's own writers (write_daily_hashes, write_publication_intent,
+    commit_run), in their order, make evidence the LT-FWD-02 profile selects with no problem and backs up whole; a
+    later change of the recorder's formats breaks this test."""
+    from datetime import UTC, datetime
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    roots = rec2.Roots(e.data / "raw", e.data / "processed", mode)
+    (roots.orderbook / "2026-12-30").mkdir(parents=True)
+    (roots.orderbook / "2026-12-30" / "orderbook_20261230T011000123456Z.json").write_bytes(b"{}\n")
+    rec_dir = roots.study / "records" / "2026-12-30"
+    rec_dir.mkdir(parents=True)
+    for name in ("end_state_20261230T011000123456Z.json", "run_20261230T011000123456Z.json"):
+        (rec_dir / name).write_bytes(b"{}\n")
+    runs = [[f"processed/{roots.study.name}/records/2026-12-30/end_state_20261230T011000123456Z.json",
+             f"processed/{roots.study.name}/records/2026-12-30/run_20261230T011000123456Z.json"]]
+    t = [datetime(2026, 12, 30, 2, 20, s, 100000 * s, tzinfo=UTC) for s in (5, 6, 7)]
+    manifest = rec2.write_daily_hashes(roots, utcnow=lambda: t[0])
+    intent = rec2.write_publication_intent(roots, manifest, runs, e.mirror, utcnow=lambda: t[1])
+    marker = rec2.commit_run(roots, manifest, runs, utcnow=lambda: t[2])
+    sel = hb.select(e.data, e.mirror, hb.LT2)
+    assert sel.problems == []
+    folder = roots.study.name
+    want = {f"{folder}/hashes/2026-12-30/{manifest.name}", f"{folder}/hashes/2026-12-30/{marker.name}",
+            f"{folder}/intents/{intent.name}"}
+    assert set(sel.files) == want
+    assert sel.files[f"{roots.study.name}/hashes/2026-12-30/{manifest.name}"] == manifest.read_bytes()
+    assert e.cycle() == 0
+    assert e.remote_files() == want | {".gitattributes", "README.md"}
+
+
+def test_push_url_equal_to_the_origin_passes_and_any_other_stops_before_any_write(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Review 8 MINOR: the .cmd's %URL% given as --push-url must be the clone's origin URL. A wrong one (the other
+    study's repository) stops prepare and confirm before the lock, even with both repositories empty; the message
+    names no URL."""
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    url = hb.origin_url(hb.Git(e.clone))
+    assert url is not None
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    wrong = "git@github-evidence:owner/moneylab-lt-fwd-evidence.git?secret=XYZ"
+    e.ls_remote()
+    before = _clone_bytes(e.clone)
+    for cmd in ("prepare", "confirm"):
+        args = (["prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                 "--remote", str(e.remote_file), *e.run_args()] if cmd == "prepare" else
+                ["confirm", "--clone", str(e.clone), "--remote", str(e.remote_file), "--sha", "a" * 40])
+        capsys.readouterr()
+        assert e.main(*args, "--push-url", wrong) == 2, cmd
+        out = capsys.readouterr().out
+        assert "--push-url is not the clone's origin URL" in out and "XYZ" not in out and "github-evidence:" not in out
+        assert _clone_bytes(e.clone) == before, cmd
+    assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                  "--remote", str(e.remote_file), *e.run_args(), "--push-url", url) == 0
+    sha = e.planned()
+    assert sha is not None
+    _git(e.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
+    e.ls_remote()
+    assert e.main("confirm", "--clone", str(e.clone), "--remote", str(e.remote_file), "--sha", sha,
+                  "--push-url", url) == 0
+
+
+def test_the_origin_mismatch_message_never_shows_the_url_found(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Review 8 MINOR: a credential in a wrongly set origin URL is not written to the log."""
+    e = Env(tmp_path, study="LT-FWD-02")
+    _git(e.clone, "remote", "set-url", "origin", "https://user:TOKEN123@example.invalid/x/other-repo?k=SECRET")
+    capsys.readouterr()
+    assert e.main("init-root", "--clone", str(e.clone)) == 2
+    out = capsys.readouterr().out
+    assert "not 'moneylab-lt-fwd2-evidence'" in out
+    assert "TOKEN123" not in out and "SECRET" not in out and "other-repo" not in out
