@@ -101,8 +101,12 @@ class Profile:
     Both recorders write the three evidence kinds with the same keys, types and stamps (lt_fwd_recorder and
     lt_fwd_02_recorder: commit_run, write_publication_intent, write_hash_file)."""
 
-    def __init__(self, study_id: str, schema: str, folders: Mapping[str, str], repo: str) -> None:
+    def __init__(self, study_id: str, schema: str, folders: Mapping[str, str], repo: str,
+                 path_prefixes: tuple[str, ...] | None = None) -> None:
         self.study_id, self.schema, self.folders = study_id, schema, dict(folders)
+        # the paths a document of this study may name (runs, files[].path); None: any path of the right form
+        # (LT-FWD-01, unchanged)
+        self.path_prefixes = path_prefixes
         self.readme = (f"# {repo}\n\n".encode("ascii")
                        + study_id.encode("ascii")
                        + b" commit markers, the hash files they name, and publication intents, copied unchanged by\n"
@@ -120,7 +124,11 @@ class Profile:
 LT1 = Profile("LT-FWD-01", "moneylab.lt_fwd_01.recorder/1", {"lt_fwd_01-trial": "trial", "lt_fwd_01": "study"},
               "moneylab-lt-fwd-evidence")
 LT2 = Profile("LT-FWD-02", "moneylab.lt_fwd_02.recorder/1", {"lt_fwd_02-trial": "trial", "lt_fwd_02": "study"},
-              "moneylab-lt-fwd2-evidence")
+              "moneylab-lt-fwd2-evidence",
+              # lt_fwd_02_recorder.Roots (fixture folders are never backed up): review 5 MINOR, an LT-FWD-02
+              # document naming another study's paths is refused
+              ("processed/lt_fwd_02-trial/", "processed/lt_fwd_02/", "raw/upbit/lt_fwd_02_orderbook/",
+               "raw/upbit/lt_fwd_02_candles/", "raw/upbit/lt_fwd_02_requests/"))
 PROFILES = {p.study_id: p for p in (LT1, LT2)}
 # LT-FWD-01's values under their earlier names (the default profile)
 SCHEMA, STUDY_ID, FOLDERS = LT1.schema, LT1.study_id, LT1.folders
@@ -189,9 +197,13 @@ def path_value_ok(v: Any) -> bool:
     return parts[0] in ("processed", "raw") and len(parts) >= 2 and all(p not in ("", ".", "..") for p in parts)
 
 
-def _runs_ok(runs: Any) -> bool:
+def _path_ok(v: Any, prof: Profile) -> bool:
+    return path_value_ok(v) and (prof.path_prefixes is None or v.startswith(prof.path_prefixes))
+
+
+def _runs_ok(runs: Any, prof: Profile = LT1) -> bool:
     return isinstance(runs, list) and all(
-        isinstance(r, list) and len(r) == 2 and all(path_value_ok(p) for p in r) for r in runs)
+        isinstance(r, list) and len(r) == 2 and all(_path_ok(p, prof) for p in r) for r in runs)
 
 
 def _fixed(doc: dict[str, Any], prof: Profile = LT1) -> str | None:
@@ -233,7 +245,7 @@ def check_marker(doc: Any, name: str, date_dir: str, folder: str, prof: Profile 
     compact = t[0:4] + t[5:7] + t[8:10] + "T" + t[11:13] + t[14:16] + t[17:19]
     if match is None or not stamp_ok(match.group(1)) or match.group(1)[:15] != compact or date_dir != t[:10]:
         return "name or folder does not match published_utc"
-    if not _runs_ok(runs):
+    if not _runs_ok(runs, prof):
         return "runs is not a list of path pairs"
     if not runs and doc.get("quality_only") is not True:
         return "a marker without runs must be quality_only"
@@ -255,7 +267,7 @@ def check_hash_file(doc: Any, folder: str, prof: Profile = LT1) -> str | None:
         return "created_utc is not a UTC time"
     files = doc.get("files")
     if not isinstance(files, list) or not all(
-            isinstance(f, dict) and set(f) == {"path", "sha256"} and path_value_ok(f["path"])
+            isinstance(f, dict) and set(f) == {"path", "sha256"} and _path_ok(f["path"], prof)
             and isinstance(f["sha256"], str) and SHA256_RE.fullmatch(f["sha256"]) for f in files):
         return "files is not a list of {path, sha256}"
     return None
@@ -275,7 +287,7 @@ def check_intent(doc: Any, name: str, folder: str, prof: Profile = LT1) -> str |
     compact = t[0:4] + t[5:7] + t[8:10] + "T" + t[11:13] + t[14:16] + t[17:19]
     if match is None or not stamp_ok(match.group(1)) or match.group(1)[:15] != compact:
         return "name does not match intent_utc"
-    if not _runs_ok(doc.get("runs")):
+    if not _runs_ok(doc.get("runs"), prof):
         return "runs is not a list of path pairs"
     return None
 
@@ -527,8 +539,13 @@ class Git:
 
 
 def check_dot(clone: Path) -> None:
-    """The clone path and its .git folder hold no link (checked before the lock file is made inside .git)."""
+    """The clone path and its .git folder hold no link (checked before the lock file is made inside .git), and the
+    clone lies inside no other repository (review 5: a clone nested in the other study's worktree, its .git folder or
+    a bare repository would make the tool write there)."""
     check_chain(clone)
+    for anc in Path(os.path.abspath(clone)).parents:
+        if os.path.lexists(anc / ".git") or _git_dir_like(anc):
+            raise Stop(f"the clone lies inside another git repository ({anc}); refused")
     dot = clone / ".git"
     st = os.lstat(dot)
     if _is_link(st) or not stat.S_ISDIR(st.st_mode):
@@ -601,13 +618,9 @@ def read_state(clone: Path, name: str) -> str | None:
 
 
 def write_state(clone: Path, name: str, sha: str) -> None:
-    p = _state(clone, name)
-    tmp = p.with_name(p.name + ".tmp")
-    with open(tmp, "wb") as f:
-        f.write(sha.encode() + b"\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, p)
+    """Through a new temporary file under a fresh name (review 5: the earlier fixed name could be a link to a file
+    elsewhere, whose bytes an open for writing would replace)."""
+    _write_new_then_replace(_state(clone, name), sha.encode() + b"\n", "state", sync=True)
 
 
 def clear_state(clone: Path, name: str) -> None:
@@ -1023,9 +1036,14 @@ def write_plan(out: Path, text: str) -> None:
     """Through a new file (review 3: create-new under a fresh name, so an existing file or a link left at the
     temporary path is never opened or truncated), then renamed over `out` (a rename replaces the directory entry,
     never the bytes of a file a link at `out` named)."""
-    data = text.encode("ascii")
+    _write_new_then_replace(out, text.encode("ascii"), "plan")
+
+
+def _write_new_then_replace(dest: Path, data: bytes, what: str, *, sync: bool = False) -> None:
+    """Create-new a temporary file under a fresh random name next to dest, write, then rename it over dest. No
+    existing file is ever opened for writing, so a link at any name never passes the bytes on."""
     for _ in range(8):
-        tmp = out.with_name(f"{out.name}.{os.urandom(8).hex()}.tmp")
+        tmp = dest.with_name(f"{dest.name}.{os.urandom(8).hex()}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
         except FileExistsError:
@@ -1033,13 +1051,16 @@ def write_plan(out: Path, text: str) -> None:
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            os.replace(tmp, out)
+                if sync:
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.replace(tmp, dest)
         except BaseException:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
             raise
         return
-    raise Stop(f"cannot create a new temporary plan file next to {out}")
+    raise Stop(f"cannot create a new temporary {what} file next to {dest}")
 
 
 def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Profile = LT1) -> int:

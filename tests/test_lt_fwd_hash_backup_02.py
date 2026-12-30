@@ -277,6 +277,42 @@ def test_lt2_refuses_lt1_content() -> None:
         == "not an evidence path"
 
 
+def test_lt2_documents_naming_other_study_paths_are_refused() -> None:
+    """Review 5 MINOR: runs and files[].path of an LT-FWD-02 document must be LT-FWD-02 paths (its recorder's
+    Roots). LT-FWD-01's check is unchanged: any path of the right form."""
+    lt1_paths = ["processed/lt_fwd_01-trial/records/2026-12-30/run_20261230T011012123456Z.json",
+                 "processed/lt_fwd_01/records/2026-12-30/run_20261230T011012123456Z.json",
+                 "raw/upbit/lt_fwd_01_orderbook/2026-12-30/x.json", "raw/upbit/candles_v06/x.json",
+                 "processed/lt_fwd_02-fixture/records/x.json", "raw/upbit/lt_fwd_02_orderbook-fixture/x.json"]
+    good = ["processed/lt_fwd_02-trial/records/2026-12-30/run_20261230T011012123456Z.json",
+            "processed/lt_fwd_02/records/2026-12-30/end_state_20261230T011012123456Z.json",
+            "raw/upbit/lt_fwd_02_orderbook/2026-12-30/x.json", "raw/upbit/lt_fwd_02_candles/day_x/pages/0001.json",
+            "raw/upbit/lt_fwd_02_requests/2026-12-30/x.json"]
+    for p in good:
+        assert hb._runs_ok([[p, p]], hb.LT2)
+    for p in lt1_paths:
+        assert not hb._runs_ok([[good[0], p]], hb.LT2), p
+        assert hb._runs_ok([[good[0], p]]) and hb._runs_ok([[good[0], p]], hb.LT1), p  # LT-FWD-01 as before
+    hdoc = {"schema": "moneylab.lt_fwd_02.recorder/1", "study": "LT-FWD-02", "mode": "trial",
+            "date": "2026-12-30T00:00:00Z", "created_utc": "2026-12-30T01:10:12Z",
+            "files": [{"path": p, "sha256": SHA_A} for p in good]}
+    assert hb.check_hash_file(hdoc, "lt_fwd_02-trial", hb.LT2) is None
+    for p in lt1_paths:
+        bad = {**hdoc, "files": [*hdoc["files"], {"path": p, "sha256": SHA_A}]}
+        assert hb.check_hash_file(bad, "lt_fwd_02-trial", hb.LT2) == "files is not a list of {path, sha256}"
+
+
+def test_an_lt2_hash_file_naming_lt1_raw_data_is_skipped(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.day("moneylab.lt_fwd_02.recorder/1", "LT-FWD-02", "lt_fwd_02-trial", "trial", "2026-12-30",
+          raw="lt_fwd_01_orderbook")
+    capsys.readouterr()
+    assert e.cycle() == 3
+    assert "files is not a list of {path, sha256}; marker " in capsys.readouterr().out
+    assert not any("/hashes/" in f for f in e.remote_files())  # neither the hash file nor its marker
+
+
 def _clone_bytes(clone: Path) -> dict[str, bytes]:
     """Every file of the clone, its git folder included (state files, locks, index, refs, objects)."""
     return {p.relative_to(clone).as_posix(): p.read_bytes() for p in sorted(clone.rglob("*")) if p.is_file()}
@@ -471,6 +507,67 @@ def test_init_root_on_an_existing_clone_stops_even_while_a_run_holds_the_lock(tm
     assert e.main("init-root", "--clone", str(e.clone)) == 0
     with hb.ToolLock(e.clone):
         assert e.main("init-root", "--clone", str(e.clone)) == 2
+
+
+@pytest.mark.parametrize("where", ["worktree", "git-folder", "bare"])
+def test_a_clone_nested_in_another_repository_is_refused_and_nothing_changes(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str) -> None:
+    """Review 5 MAJOR: an empty, ordinary clone on main placed inside LT-FWD-01's worktree, its .git folder or its
+    bare repository. init-root, prepare and confirm of LT-FWD-02 stop before any write; the enclosing repository
+    keeps every byte."""
+    e1, _ = _two_clones(tmp_path)
+    outer = {"worktree": e1.clone, "git-folder": e1.clone / ".git", "bare": e1.bare}[where]
+    empty = tmp_path / "empty.git"
+    _git(None, "init", "-q", "--bare", str(empty))
+    _git(None, "-C", str(empty), "symbolic-ref", "HEAD", "refs/heads/main")
+    nested = outer / "nested"
+    _git(None, "clone", "-q", str(empty), str(nested))
+    _git(nested, "symbolic-ref", "HEAD", "refs/heads/main")
+    before = _clone_bytes(outer)
+    e2 = Env(tmp_path / "s3", study="LT-FWD-02")
+    e2.lt2("lt_fwd_02-trial", "2026-12-30")
+    e2.remote_file.write_bytes(b"")
+    run = tmp_path / "s3" / "run-nested"
+    run.mkdir()
+    calls = [("init-root", "--clone", str(nested)),
+             ("prepare", "--data-dir", str(e2.data), "--mirror", str(e2.mirror), "--clone", str(nested),
+              "--remote", str(e2.remote_file), "--run-dir", str(run)),
+             ("confirm", "--clone", str(nested), "--remote", str(e2.remote_file), "--sha", "a" * 40)]
+    for args in calls:
+        capsys.readouterr()
+        assert e2.main(*args) == 2, args[0]
+        assert "inside another git repository" in capsys.readouterr().out, args[0]
+        assert _clone_bytes(outer) == before, args[0]
+
+
+def test_state_files_are_never_written_through_a_link(tmp_path: Path) -> None:
+    """Review 5 MAJOR: hard links at the state files' old fixed temporary names (and at the state files) to a
+    file of the other study's clone. A full cycle (pending, then verified) leaves that file as it was."""
+    e1, e2 = _two_clones(tmp_path)
+    target = e1.clone / "README.md"
+    keep = target.read_bytes()
+    dot = e2.clone / ".git"
+    for name in ("lt_fwd_backup_pending.tmp", "lt_fwd_backup_verified.tmp"):
+        os.link(target, dot / name)
+    (dot / "lt_fwd_backup_verified").unlink()
+    os.link(target, dot / "lt_fwd_backup_verified")  # not a commit id: read_state would stop, so test write only
+    hb.write_state(e2.clone, "verified", "c" * 40)
+    assert target.read_bytes() == keep
+    assert (dot / "lt_fwd_backup_verified").read_bytes() == b"c" * 40 + b"\n"
+    hb.write_state(e2.clone, "pending", "d" * 40)
+    assert target.read_bytes() == keep
+    assert not [p.name for p in dot.iterdir() if p.name.startswith("lt_fwd_backup_") and p.name.endswith(".tmp")
+                and p.name not in ("lt_fwd_backup_pending.tmp", "lt_fwd_backup_verified.tmp")]
+
+
+def test_a_full_cycle_with_links_at_the_old_state_names_keeps_the_other_clone(tmp_path: Path) -> None:
+    e1, e2 = _two_clones(tmp_path)
+    for name in ("lt_fwd_backup_pending.tmp", "lt_fwd_backup_verified.tmp"):
+        os.link(e1.clone / "README.md", e2.clone / ".git" / name)
+    before = _clone_bytes(e1.clone)
+    e2.lt2("lt_fwd_02-trial", "2026-12-31")
+    assert e2.cycle() == 0
+    assert _clone_bytes(e1.clone) == before
 
 
 def test_unknown_study_is_refused(tmp_path: Path) -> None:

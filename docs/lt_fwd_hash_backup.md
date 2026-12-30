@@ -249,6 +249,14 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   - 무엇이든 든 clone에 `init-root`(commit, 작업 폴더 파일, ref, `pending`/`verified` 상태 중 하나라도 있음. main
     ref를 잃은 clone 포함, 리뷰 3): 전에는 잠금을 잡고(다른 실행이 쥐었으면 종료 4) 오래된 git 잠금을 지운 뒤(로그 한
     줄) 멈췄다. 이제는 잠금과 정리 전에 종료 2로 멈춘다. 처음 설정(빈 저장소의 새 clone)은 그대로 된다.
+  - clone이 다른 git 저장소 안에 있다(위 폴더에 `.git`이 있거나 위 폴더가 저장소 폴더. 다른 스터디 clone의 작업
+    폴더·`.git`·bare 저장소 안에 둔 clone 포함, 리뷰 5): 세 명령 모두 잠금과 쓰기 전에 종료 2로 멈춘다. §8.2의
+    clone 위치(`C:\MoneyLab-evidence`, `C:\MoneyLab-evidence-02`)는 해당하지 않는다.
+  - 상태 파일(`.git\lt_fwd_backup_pending`·`verified`)도 새 이름의 새 임시 파일(생성 전용)에 써서 이름을 바꾼다.
+    전에는 고정 이름 `…​.tmp`를 열어 덮어썼다(리뷰 5). 상태 파일의 내용은 같다.
+  - LT-FWD-02 문서(표시·hash 파일·intent)의 `runs`와 `files[].path`는 LT-FWD-02 기록기가 쓰는 경로
+    (`processed/lt_fwd_02-trial/`·`processed/lt_fwd_02/`·`raw/upbit/lt_fwd_02_{orderbook,candles,requests}/`)만
+    받는다. 다른 경로가 있으면 그 문서를 건너뛴다(종료 3). LT-FWD-01의 경로 검사는 그대로다(리뷰 5).
   - 명령줄: `prepare --out <파일>`이 `prepare --run-dir <폴더>`로 바뀐다(위). 계획 파일의 이름(`<폴더>\plan.txt`)과
     내용은 같다. 새 도구로 옮기는 LT-FWD-01 `.cmd`는 한 줄을 바꾼다(§8.3).
 - LT-FWD-02 실행은 로그에 `study LT-FWD-02` 줄을 더 쓴다(LT-FWD-01 출력은 그대로).
