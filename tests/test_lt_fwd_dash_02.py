@@ -1,0 +1,189 @@
+"""DASH-01, LT-FWD-02 panel: the same read-only checks on the LT-FWD-02 recorder's outputs (offline, synthetic).
+
+The synthetic folders follow lt_fwd_02_recorder at 35477ca: data-relative paths in hash files, commit markers that
+match their name, place and schema, end states naming their run, runs naming the start record, and the request
+journal (req_/res_ files per UTC date)."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from moneylab.backtest import lt_fwd as lf
+from moneylab.backtest import lt_fwd_ddc as ddc
+from moneylab.dash import lt_fwd_dash as dash
+from moneylab.providers.upbit import lt_fwd_02_recorder as rec
+
+CODE2 = "b" * 40  # the commit the LT-FWD-02 start record names
+SECRET = "98765432.1"  # a price / equity value that must never reach the page
+TRIAL2 = "processed/lt_fwd_02-trial"
+
+
+def _w(path: Path, data: bytes | str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _cell(key: str) -> dict:
+    return {"status": {"progress": "ACTIVE", "risk": "NONE"},
+            "decision": {"result": "TARGET", "decision_price": SECRET, "target": "0.3"},
+            ("e0_fill" if key.endswith("/E0") else "fill"): {"status": "FILLED"}, "fills_booked": [],
+            "measure": {"equity": SECRET}}
+
+
+def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema) -> dict[str, str]:
+    """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC)."""
+    ymd = d.replace("-", "")
+    run_utc = f"{d}T02:20:04.000000Z"
+    pub = datetime.fromisoformat(f"{d}T02:20:05.000000+00:00")
+    listed: list[tuple[str, str]] = []
+    snap = f"raw/upbit/lt_fwd_02_orderbook/{d}/{ymd}T005913000000Z.json"
+    listed.append((snap, _w(data / snap, json.dumps({"valid": True, "parsed": {"best_ask": SECRET}}))))
+    inputs = []
+    for i, interval in enumerate(("day", "hour")):
+        rel = f"raw/upbit/lt_fwd_02_candles/{interval}_KRW-BTC_{ymd}T02200{i}000000Z/pull.json"
+        sha = _w(data / rel, json.dumps({"status": "complete", "interval": interval, "market": "KRW-BTC"}))
+        listed.append((rel, sha))
+        inputs.append({"dir": rel.split("/")[3], "interval": interval, "candles": 8, "pull_json_sha256": sha})
+    run: dict[str, Any] = {
+        "study": "LT-FWD-02", "record_date": f"{d}T00:00:00Z", "run_utc": run_utc, "code_commit": code,
+        "recovered": False, "inputs": inputs, "start_record_sha256": dash._sha256(data / TRIAL2 / "start.json"),
+        "orderbook_snapshot": {"file": snap, "status": "VALID", "best_ask": SECRET},
+        "g1": {"DDC": {"recorded": True, "problems": []}}, "cells": {c: _cell(c) for c in dash.LT2.cells}}
+    stamp = f"{ymd}T022004000000Z"
+    run_rel = f"{TRIAL2}/records/{d}/run_{stamp}.json"
+    end_rel = f"{TRIAL2}/records/{d}/end_state_{stamp}.json"
+    run_sha = _w(data / run_rel, json.dumps(run))
+    end_sha = _w(data / end_rel, json.dumps({"study": "LT-FWD-02", "run_file": run_rel, "run_sha256": run_sha,
+                                             "record_date": run["record_date"], "run_utc": run["run_utc"]}))
+    listed += [(run_rel, run_sha), (end_rel, end_sha)]
+    man_rel = f"{TRIAL2}/hashes/{d}/daily_hashes_{stamp}.json"
+    man_sha = _w(data / man_rel, json.dumps({"files": [{"path": p, "sha256": s} for p, s in listed]}))
+    mk_rel = f"{TRIAL2}/hashes/{d}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
+    _w(data / mk_rel, json.dumps({"schema": schema, "study": "LT-FWD-02", "manifest": man_rel,
+                                  "manifest_sha256": man_sha, "runs": [[end_rel, run_rel]],
+                                  "published_utc": pub.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}))
+    return {"run": run_rel, "manifest": man_rel, "marker": mk_rel}
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> Path:
+    d = tmp_path / "data"
+    _w(d / TRIAL2 / "start.json", json.dumps({"label": "DRY_RUN", "r_day": "2026-12-29T00:00:00Z",
+                                              "j0": "2026-12-30T00:00:00Z", "code_commit": CODE2,
+                                              "mode": "trial", "study": "LT-FWD-02"}))
+    return d
+
+
+def _collect(data: Path, mode: str = "trial") -> dict[str, Any]:
+    return dash.collect(data, mode, None, None, dash.LT2)
+
+
+def test_the_lt2_spec_matches_the_recorder():
+    assert dash.LT2.study_id == ddc.STUDY_ID and dash.LT2.schema == rec.SCHEMA
+    assert dash.LT2_DAY_BUDGET == rec.DAY_BUDGET
+    assert dash.LT2.candidates == (ddc.CANDIDATE,)
+    assert set(dash.LT2.cells) == {f"{s}/{e}" for s in ddc.STRATEGIES for e in lf.SCENARIOS_DAILY}
+    ro = {m: rec.Roots(Path("raw"), Path("processed"), m) for m in ("trial", "study")}
+    for m, r in ro.items():
+        assert r.study.name == dash.LT2.study_dirs[m]
+        assert r.orderbook.name == dash.LT2.orderbook and r.candles.name == dash.LT2.candles
+        assert r.requests.name == "lt_fwd_02_requests"
+
+
+def test_a_clean_lt2_day_passes_the_checks_and_shows_ddc_statuses_only(data):
+    make_day2(data, "2026-12-30")
+    s = _collect(data)
+    (day,) = s["days"]
+    assert day.why_not == [] and not day.counts  # checks only: no readiness count on this page
+    assert day.snapshot == "VALID" and day.hash_files == 1 and day.listed == 5 and not day.mismatches
+    assert day.mirror == "no mirror" and s["code_commit"] == CODE2
+    assert day.candidates == {"DDC": {"progress": "ACTIVE", "risk": "NONE", "decision": "TARGET", "fill": "FILLED"}}
+    assert s["start"]["label"] == "DRY_RUN" and s["start"]["j0"] == "2026-12-30"
+
+
+def test_an_lt2_run_by_another_commit_than_its_start_record_is_flagged(data):
+    make_day2(data, "2026-12-30", code="c" * 40)
+    (day,) = _collect(data)["days"]
+    assert day.why_not == ["not made by the cited commit"]
+
+
+def test_an_lt2_marker_with_the_lt1_schema_commits_nothing(data):
+    make_day2(data, "2026-12-30", schema=dash.SCHEMA)
+    s = _collect(data)
+    assert any("does not match its name, place or schema" in p for p in s["commit_problems"])
+    assert s["days"][0].why_not[0] == "no committed daily run"
+
+
+def test_the_studies_do_not_read_each_others_files(data):
+    make_day2(data, "2026-12-30")
+    assert dash.collect(data, "trial", None, dash.DEFAULT_CODE)["start"] is None  # LT-FWD-01 sees nothing
+    _w(data / "raw/upbit/lt_fwd_01_orderbook/2026-12-30/x.json", json.dumps({"valid": False}))
+    (day,) = _collect(data)["days"]
+    assert day.snapshot == "VALID"  # the LT-FWD-01 snapshot folder is not LT-FWD-02's
+
+
+def test_no_lt2_study_start_record_is_shown_as_not_started(data):
+    s = _collect(data, "study")
+    assert s["start"] is None and s["days"] == []
+
+
+def _req(data: Path, d: str, stamp: str, kind: str, res: dict[str, Any] | None) -> None:
+    base = data / "raw/upbit/lt_fwd_02_requests" / d
+    _w(base / f"req_{stamp}_{kind}.json", json.dumps({"kind": kind, "url": "https://api.upbit.com/x"}))
+    if res is not None:
+        _w(base / f"res_{stamp}_{kind}.json", json.dumps({"kind": kind, **res}))
+
+
+def test_the_request_journal_is_counted_per_utc_date(data):
+    ok = {"status_code": 200, "rate_limited": None, "transport_error": None}
+    _req(data, "2026-12-29", "20261229T001559000000Z", "other", ok)
+    _req(data, "2026-12-29", "20261229T022109000000Z", "daily", ok)
+    _req(data, "2026-12-30", "20261230T005912000000Z", "snapshot", ok)
+    _req(data, "2026-12-30", "20261230T022003000000Z", "daily", {**ok, "status_code": 429, "rate_limited": "429"})
+    _req(data, "2026-12-30", "20261230T022004000000Z", "daily", None)  # sent, no response record
+    _req(data, "2026-12-30", "20261230T030000000000Z", "weird", ok)  # not one of the recorder's kinds
+    _w(data / "raw/upbit/lt_fwd_02_requests/2026-12-30/daily_trial_regular.json", "{}")  # a slot claim, not a request
+    reqs = dash.lt2_requests(data)
+    assert [r["date"] for r in reqs] == ["2026-12-29", "2026-12-30"]
+    assert reqs[0] == {"date": "2026-12-29", "kinds": {"other": 1, "daily": 1}, "total": 2, "not_ok": 0,
+                       "unanswered": 0}
+    assert reqs[1]["kinds"] == {"snapshot": 1, "daily": 2, "?": 1} and reqs[1]["total"] == 4
+    assert reqs[1]["not_ok"] == 1 and reqs[1]["unanswered"] == 1
+
+
+def test_the_page_shows_the_lt2_panel_with_statuses_only(data):
+    make_day2(data, "2026-12-30")
+    _req(data, "2026-12-30", "20261230T005912000000Z", "snapshot",
+         {"status_code": 200, "rate_limited": None, "transport_error": None})
+    lt1 = [dash.collect(data, m, None, dash.DEFAULT_CODE) for m in ("trial", "study")]
+    lt2 = [_collect(data, m) for m in ("trial", "study")]
+    page = dash.render(lt1, now=datetime(2026, 12, 30, 3, 0, tzinfo=UTC), code_commit=dash.DEFAULT_CODE, lt2=lt2,
+                       lt2_reqs=dash.lt2_requests(data))
+    assert "LT-FWD-02 operations" in page and "<h2>LT-FWD-02 trial</h2>" in page
+    assert "Hash mirror: not set" in page and ">not set</td>" in page
+    assert "<th>DDC progress</th>" in page and "<th>checks</th>" in page and "Readiness days" not in page
+    assert "1 of 40" in page and "snapshot 1" in page
+    assert SECRET not in page and "equity" not in page and "best_ask" not in page
+    without = dash.render(lt1, now=datetime(2026, 12, 30, 3, 0, tzinfo=UTC), code_commit=dash.DEFAULT_CODE)
+    assert "LT-FWD-02" not in without  # the LT-FWD-01 page is unchanged without the panel
+    assert page.startswith(without.removesuffix("</body></html>"))
+
+
+def test_main_writes_both_studies_and_refuses_a_page_in_the_lt2_mirror(data, tmp_path, monkeypatch):
+    make_day2(data, "2026-12-30")
+    monkeypatch.setattr(dash, "OUT_ROOT", dash._norm(tmp_path))
+    out = tmp_path / "page" / "index.html"
+    assert dash.main(["--data-dir", str(data), "--mirror", str(tmp_path / "none"), "--out", str(out)]) == 0
+    page = out.read_text(encoding="utf-8")
+    assert "<h2>LT-FWD-02 trial</h2>" in page and SECRET not in page
+    lt2_mirror = tmp_path / "lt2mirror"
+    lt2_mirror.mkdir()
+    assert dash.main(["--data-dir", str(data), "--mirror", str(tmp_path / "none"), "--lt2-mirror", str(lt2_mirror),
+                      "--out", str(lt2_mirror / "index.html")]) == 1
