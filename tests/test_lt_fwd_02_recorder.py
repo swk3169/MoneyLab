@@ -1037,6 +1037,46 @@ def test_cli_registers_the_lt_fwd2_commands(tmp_path, capsys):
     assert not (tmp_path / "raw").exists()  # a dry run writes nothing
 
 
+def test_status_says_when_the_next_record_date_is_due(tmp_path):
+    ro = roots(tmp_path)
+    rec.create_start(ro, R_DAY, now=R_DAY, code_commit=COMMIT)
+    j0 = lf.Calendar(R_DAY).j0
+    before = rec.status_report(ro, now=j0 + timedelta(hours=2, minutes=36))  # the run is done, its limit is not
+    assert before["expected_record_date"] == R_DAY.strftime("%Y-%m-%d")  # the threshold itself is unchanged
+    assert before["next_record_due_utc"] == rec.utc_iso(j0 + timedelta(hours=3, minutes=20))
+    assert not [a for a in before["alerts"] if a["kind"] == "RECORD_MISSING"]
+    after = rec.status_report(ro, now=j0 + timedelta(hours=3, minutes=21))
+    assert after["expected_record_date"] == j0.strftime("%Y-%m-%d")
+    assert after["next_record_due_utc"] == rec.utc_iso(j0 + DAY + timedelta(hours=3, minutes=20))
+    assert [a for a in after["alerts"] if a["kind"] == "RECORD_MISSING"]  # same alert rule as before
+    at = rec.status_report(ro, now=j0 + timedelta(hours=3, minutes=20))  # due from 03:20 exactly
+    assert at["expected_record_date"] == j0.strftime("%Y-%m-%d")
+    r_day = rec.status_report(ro, now=R_DAY + timedelta(hours=2, minutes=36))  # R day: the next date is J0, not R
+    assert r_day["expected_record_date"] == (R_DAY - DAY).strftime("%Y-%m-%d")
+    assert r_day["next_record_due_utc"] == rec.utc_iso(j0 + timedelta(hours=3, minutes=20))
+    last = lf.Calendar(R_DAY).final + DAY
+    near = rec.status_report(ro, now=last + timedelta(hours=3, minutes=19))
+    assert near["next_record_due_utc"] == rec.utc_iso(last + timedelta(hours=3, minutes=20))
+    end = rec.status_report(ro, now=last + timedelta(hours=3, minutes=20))
+    assert end["expected_record_date"] == last.strftime("%Y-%m-%d")
+    assert end["next_record_due_utc"] is None  # nothing after the last record date
+    assert rec.status_report(ro, now=last + 3 * DAY)["next_record_due_utc"] is None
+
+
+def test_status_line_reads_records_due_through(tmp_path, capsys, monkeypatch):
+    rep = {"label": "NOT_EVIDENCE", "mode": "fixture", "now_utc": "2026-12-30T02:36:24Z",
+           "expected_record_date": "2026-12-29", "next_record_due_utc": "2026-12-30T03:20:00Z",
+           "candidates": {}, "weekly_quality": [], "alerts": []}
+    monkeypatch.setattr(rec, "status_report", lambda ro, now, hash_mirror=None: rep)
+    args = build_parser().parse_args(["lt-fwd2-status", "--mode", "fixture", "--raw-root", str(tmp_path / "raw"),
+                                      "--processed-root", str(tmp_path / "p")])
+    assert args.func(args, None) == 0
+    out = capsys.readouterr().out
+    assert "records due through 2026-12-29; 2026-12-30 is due after 2026-12-30T03:20:00Z (KST 2026-12-30 12:20)" \
+        in out
+    assert "expected record date" not in out
+
+
 def test_the_lt_fwd_01_recorder_is_not_imported_for_state():
     src = Path(rec.__file__).read_text(encoding="utf-8")
     assert "import lt_fwd_recorder" not in src and "lt_fwd_01" not in src

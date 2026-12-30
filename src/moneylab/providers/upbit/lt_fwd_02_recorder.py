@@ -3133,6 +3133,9 @@ def status_report(roots: Roots, *, now: datetime, hash_mirror: Path | None = Non
         cps = {}
     want = today if now >= today + DAILY_SLOT + RUN_LIMIT else today - lf.DAY  # after the 02:20 run's limit
     want = min(want, cal.final + lf.DAY)
+    # display only: the next date becomes due after its own 02:20 run's limit (want itself is unchanged)
+    # (the first record date is J0 = R + 1: before 03:20 on R day want is R - 1, but the next date is J0)
+    next_due = None if want >= cal.final + lf.DAY else max(want + lf.DAY, cal.j0) + DAILY_SLOT + RUN_LIMIT
     cells: dict[str, Any] = {}
     for c in CANDIDATES:
         key = f"{c}/{lf.SCENARIO_JUDGED}"
@@ -3193,7 +3196,8 @@ def status_report(roots: Roots, *, now: datetime, hash_mirror: Path | None = Non
         if mirror:
             alerts.append({"kind": "HASH_MIRROR", "problems": mirror})
     return {"study": ddc.STUDY_ID, "mode": roots.mode, "label": start["label"], "now_utc": utc_iso(now),
-            "j0": utc_iso(cal.j0), "expected_record_date": want.strftime("%Y-%m-%d"), "candidates": cells,
+            "j0": utc_iso(cal.j0), "expected_record_date": want.strftime("%Y-%m-%d"),
+            "next_record_due_utc": None if next_due is None else utc_iso(next_due), "candidates": cells,
             "weekly_quality": quality, "hash_mirror_problems": mirror, "alerts": alerts}
 
 
