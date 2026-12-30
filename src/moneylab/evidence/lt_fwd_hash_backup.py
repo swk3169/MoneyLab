@@ -1,6 +1,11 @@
-"""LT-FWD-01 hash-only external backup: the offline half (design C:/mltmp/lt-fwd-hash-backup/design.md v3).
+"""LT-FWD-01 / LT-FWD-02 hash-only external backup: the offline half (design C:/mltmp/lt-fwd-hash-backup/design.md
+v3).
 
-The hash mirror (C:/MoneyLab-mirror) is on the study's own disk (readiness record, D22 deviation). This tool
+`--study` picks the study profile (schema, study id, study folders, the evidence repository's README); the default
+is LT-FWD-01, whose behavior and output are unchanged. Each study has its own hash mirror, evidence repository and
+clone: a clone made for one study (its README) stops a run of the other before anything is written.
+
+The hash mirror (LT-FWD-01: C:/MoneyLab-mirror) is on the study's own disk (readiness record, D22 deviation). This tool
 copies only what proves the committed record without carrying it: the commit markers the recorder accepts, the
 hash files they name, and the publication intents, into a local git clone of a private evidence repository. The
 user's scheduled .cmd does the network half with the git CLI (`ls-remote`, `push`); this module makes no network
@@ -13,6 +18,7 @@ Commands (see docs/lt_fwd_hash_backup.md for the .cmd):
         --clone C:/MoneyLab-evidence --remote <ls-remote output file> --out <push plan file>
     python -m moneylab.evidence.lt_fwd_hash_backup confirm --clone C:/MoneyLab-evidence
         --remote <ls-remote output file after the push> --sha <the planned commit>
+    python -m moneylab.evidence.lt_fwd_hash_backup --study LT-FWD-02 <command> ...   (LT-FWD-02's clone and mirror)
 
 What it sends: nothing but fixed identifiers, paths, SHA-256 values and UTC times (the recorder writes no other
 value into these three kinds; every key, JSON type and fixed value is checked, §3.2). The files a hash file lists
@@ -52,16 +58,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "moneylab.lt_fwd_01.recorder/1"
-STUDY_ID = "LT-FWD-01"
-FOLDERS = {"lt_fwd_01-trial": "trial", "lt_fwd_01": "study"}  # study folder name -> hash file `mode`
 IDENTITY = ("MoneyLab evidence", "evidence@localhost.invalid")  # no personal name or e-mail leaves the PC
 BRANCH = "refs/heads/main"
 ROOT_MESSAGE = "lt-fwd-hash-backup: root\n"
-README = (b"# moneylab-lt-fwd-evidence\n\n"
-          b"LT-FWD-01 commit markers, the hash files they name, and publication intents, copied unchanged by\n"
-          b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
-ROOT_FILES = {".gitattributes": b"* -text\n", "README.md": README}
 LOCK_NAME = "lt_fwd_backup.lock"
 # code review 4 M14: the lock files the git writes of this tool (add, commit on branch main) can leave behind when
 # git is killed mid-write. Git never removes them itself, so one crash would stop every later run. Only these
@@ -86,7 +85,6 @@ LOCAL_CONFIG: dict[str, frozenset[str] | None] = {
 
 _TIME = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
 _STAMP = r"\d{8}T\d{12}Z"  # the recorder's %Y%m%dT%H%M%S%fZ
-_FOLDER = "|".join(re.escape(f) for f in FOLDERS)
 TIME_RE = re.compile(_TIME)
 MIDNIGHT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T00:00:00Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -94,10 +92,39 @@ SHA1_RE = re.compile(r"[0-9a-f]{40}")
 DATE_DIR_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 MARKER_NAME_RE = re.compile(rf"published_({_STAMP})\.json")
 INTENT_NAME_RE = re.compile(rf"intent_({_STAMP})\.json")
-MANIFEST_RE = re.compile(rf"processed/({_FOLDER})/hashes/(\d{{4}}-\d{{2}}-\d{{2}})/(daily_hashes_{_STAMP}\.json)")
-# the only paths the evidence repository may hold besides ROOT_FILES
-LAYOUT_RE = re.compile(rf"({_FOLDER})/(?:hashes/(\d{{4}}-\d{{2}}-\d{{2}})/((?:published|daily_hashes)_{_STAMP}\.json)"
-                       rf"|intents/(intent_{_STAMP}\.json))")
+
+
+class Profile:
+    """One study's fixed values: what its recorder writes (schema, study id), its study folders (name -> hash file
+    `mode`), and the fixed root files of its evidence repository. The regular expressions follow from the folders.
+    Both recorders write the three evidence kinds with the same keys, types and stamps (lt_fwd_recorder and
+    lt_fwd_02_recorder: commit_run, write_publication_intent, write_hash_file)."""
+
+    def __init__(self, study_id: str, schema: str, folders: Mapping[str, str], repo: str) -> None:
+        self.study_id, self.schema, self.folders = study_id, schema, dict(folders)
+        self.readme = (f"# {repo}\n\n".encode("ascii")
+                       + study_id.encode("ascii")
+                       + b" commit markers, the hash files they name, and publication intents, copied unchanged by\n"
+                         b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
+        self.root_files = {".gitattributes": b"* -text\n", "README.md": self.readme}
+        folder = "|".join(re.escape(f) for f in self.folders)
+        self.manifest_re = re.compile(
+            rf"processed/({folder})/hashes/(\d{{4}}-\d{{2}}-\d{{2}})/(daily_hashes_{_STAMP}\.json)")
+        # the only paths the evidence repository may hold besides root_files
+        self.layout_re = re.compile(
+            rf"({folder})/(?:hashes/(\d{{4}}-\d{{2}}-\d{{2}})/((?:published|daily_hashes)_{_STAMP}\.json)"
+            rf"|intents/(intent_{_STAMP}\.json))")
+
+
+LT1 = Profile("LT-FWD-01", "moneylab.lt_fwd_01.recorder/1", {"lt_fwd_01-trial": "trial", "lt_fwd_01": "study"},
+              "moneylab-lt-fwd-evidence")
+LT2 = Profile("LT-FWD-02", "moneylab.lt_fwd_02.recorder/1", {"lt_fwd_02-trial": "trial", "lt_fwd_02": "study"},
+              "moneylab-lt-fwd2-evidence")
+PROFILES = {p.study_id: p for p in (LT1, LT2)}
+# LT-FWD-01's values under their earlier names (the default profile)
+SCHEMA, STUDY_ID, FOLDERS = LT1.schema, LT1.study_id, LT1.folders
+README, ROOT_FILES = LT1.readme, LT1.root_files
+MANIFEST_RE, LAYOUT_RE = LT1.manifest_re, LT1.layout_re
 COMMIT_MESSAGE_RE = re.compile(
     r"lt-fwd-hash-backup: (?:root|[1-9]\d* files?(?:, [1-9]\d* intents? without a marker yet)?)\n")
 PERSON_RE = re.compile(rf"{re.escape(IDENTITY[0])} <{re.escape(IDENTITY[1])}> \d+ [+-]\d{{4}}")
@@ -166,17 +193,17 @@ def _runs_ok(runs: Any) -> bool:
         isinstance(r, list) and len(r) == 2 and all(path_value_ok(p) for p in r) for r in runs)
 
 
-def _fixed(doc: dict[str, Any]) -> str | None:
-    if doc.get("schema") != SCHEMA:
+def _fixed(doc: dict[str, Any], prof: Profile = LT1) -> str | None:
+    if doc.get("schema") != prof.schema:
         return "schema is not the recorder's"
-    if doc.get("study") != STUDY_ID:
-        return "study is not LT-FWD-01"
+    if doc.get("study") != prof.study_id:
+        return f"study is not {prof.study_id}"
     return None
 
 
-def _manifest_ok(doc: dict[str, Any], folder: str) -> str | None:
+def _manifest_ok(doc: dict[str, Any], folder: str, prof: Profile = LT1) -> str | None:
     m = doc.get("manifest")
-    match = MANIFEST_RE.fullmatch(m) if isinstance(m, str) else None
+    match = prof.manifest_re.fullmatch(m) if isinstance(m, str) else None
     if match is None or match.group(1) != folder:
         return "manifest is not a hash file of this study folder"
     if not date_ok(match.group(2)) or not stamp_ok(match.group(3)[len("daily_hashes_"):-len(".json")]):
@@ -186,7 +213,7 @@ def _manifest_ok(doc: dict[str, Any], folder: str) -> str | None:
     return None
 
 
-def check_marker(doc: Any, name: str, date_dir: str, folder: str) -> str | None:
+def check_marker(doc: Any, name: str, date_dir: str, folder: str, prof: Profile = LT1) -> str | None:
     """A commit marker the recorder accepts (lt_fwd_recorder._commits at 44a765e, per marker: schema, study, the
     published_utc against the name and the folder, runs, quality_only) plus §3.2's exact keys and types. The
     hash file it names may be in another date folder (published after UTC midnight)."""
@@ -196,7 +223,7 @@ def check_marker(doc: Any, name: str, date_dir: str, folder: str) -> str | None:
     keys = set(doc)
     if keys != MARKER_KEYS and keys != MARKER_KEYS | {"quality_only"}:
         return "keys are not a marker's"
-    if (problem := _fixed(doc)) or (problem := _manifest_ok(doc, folder)):
+    if (problem := _fixed(doc, prof)) or (problem := _manifest_ok(doc, folder, prof)):
         return problem
     t = doc.get("published_utc")
     match = MARKER_NAME_RE.fullmatch(name)
@@ -214,12 +241,12 @@ def check_marker(doc: Any, name: str, date_dir: str, folder: str) -> str | None:
     return None
 
 
-def check_hash_file(doc: Any, folder: str) -> str | None:
+def check_hash_file(doc: Any, folder: str, prof: Profile = LT1) -> str | None:
     if not isinstance(doc, dict) or set(doc) != HASH_KEYS:
         return "keys are not a hash file's"
-    if problem := _fixed(doc):
+    if problem := _fixed(doc, prof):
         return problem
-    if doc.get("mode") != FOLDERS[folder]:
+    if doc.get("mode") != prof.folders.get(folder):
         return "mode does not match the study folder"
     if not time_ok(doc.get("date")) or not MIDNIGHT_RE.fullmatch(doc["date"]):
         return "date is not a UTC midnight"
@@ -233,10 +260,10 @@ def check_hash_file(doc: Any, folder: str) -> str | None:
     return None
 
 
-def check_intent(doc: Any, name: str, folder: str) -> str | None:
+def check_intent(doc: Any, name: str, folder: str, prof: Profile = LT1) -> str | None:
     if not isinstance(doc, dict) or set(doc) != INTENT_KEYS:
         return "keys are not an intent's"
-    if (problem := _fixed(doc)) or (problem := _manifest_ok(doc, folder)):
+    if (problem := _fixed(doc, prof)) or (problem := _manifest_ok(doc, folder, prof)):
         return problem
     if doc.get("kind") != "publication_intent":
         return "kind is not publication_intent"
@@ -252,11 +279,11 @@ def check_intent(doc: Any, name: str, folder: str) -> str | None:
     return None
 
 
-def check_layout_bytes(rel: str, data: bytes) -> str | None:
+def check_layout_bytes(rel: str, data: bytes, prof: Profile = LT1) -> str | None:
     """The content check of a file at an evidence-repository path (used again on every blob before a push)."""
-    if rel in ROOT_FILES:
-        return None if data == ROOT_FILES[rel] else "a root file differs from its fixed content"
-    match = LAYOUT_RE.fullmatch(rel)
+    if rel in prof.root_files:
+        return None if data == prof.root_files[rel] else "a root file differs from its fixed content"
+    match = prof.layout_re.fullmatch(rel)
     if match is None:
         return "not an evidence path"
     try:
@@ -265,10 +292,10 @@ def check_layout_bytes(rel: str, data: bytes) -> str | None:
         return f"not valid JSON ({exc})"
     folder, date_dir, hname, iname = match.groups()
     if iname is not None:
-        return check_intent(doc, iname, folder)
+        return check_intent(doc, iname, folder, prof)
     if hname.startswith("published_"):
-        return check_marker(doc, hname, date_dir, folder)
-    return check_hash_file(doc, folder)
+        return check_marker(doc, hname, date_dir, folder, prof)
+    return check_hash_file(doc, folder, prof)
 
 
 # ---------------------------------------------------------------- source side (read only, design §4.3)
@@ -330,8 +357,8 @@ class Selection:
     unpaired: set[str] = field(default_factory=set)        # intents whose hash file no marker names yet
 
 
-def source_of(rel: str, data_dir: Path, mirror: Path) -> Path:
-    match = LAYOUT_RE.fullmatch(rel)
+def source_of(rel: str, data_dir: Path, mirror: Path, prof: Profile = LT1) -> Path:
+    match = prof.layout_re.fullmatch(rel)
     if match is None:
         raise Stop(f"{rel} is not an evidence path")
     folder, date_dir, hname, iname = match.groups()
@@ -340,14 +367,14 @@ def source_of(rel: str, data_dir: Path, mirror: Path) -> Path:
     return data_dir / "processed" / folder / "hashes" / date_dir / hname
 
 
-def select(data_dir: Path, mirror: Path) -> Selection:
+def select(data_dir: Path, mirror: Path, prof: Profile = LT1) -> Selection:
     """What to send (design §3.1): the markers the recorder accepts, the hash file each names, and the intents
     whose hash file is in the study folder with the same bytes."""
     sel = Selection()
     for root in (data_dir / "processed", mirror):
         if os.path.lexists(root):
             check_chain(root)
-    for folder in FOLDERS:
+    for folder in prof.folders:
         study = data_dir / "processed" / folder
         hashes = study / "hashes"
         named: set[str] = set()
@@ -369,14 +396,14 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                     except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                         sel.problems.append(f"{rel}: {exc}; skipped")
                         continue
-                    if problem := check_marker(doc, e.name, day.name, folder):
+                    if problem := check_marker(doc, e.name, day.name, folder, prof):
                         sel.problems.append(f"{rel}: {problem}; skipped")
                         continue
-                    m = MANIFEST_RE.fullmatch(doc["manifest"])
+                    m = prof.manifest_re.fullmatch(doc["manifest"])
                     assert m is not None
                     mrel = f"{folder}/hashes/{m.group(2)}/{m.group(3)}"
                     try:
-                        mdata = read_source(source_of(mrel, data_dir, mirror))
+                        mdata = read_source(source_of(mrel, data_dir, mirror, prof))
                         mdoc = parse_json(mdata)
                     except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                         sel.problems.append(f"{rel}: its hash file cannot be read ({exc}); skipped")
@@ -384,11 +411,11 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                     if hashlib.sha256(mdata).hexdigest() != doc["manifest_sha256"]:
                         sel.problems.append(f"{rel}: its hash file differs from manifest_sha256; skipped")
                         continue
-                    if problem := check_hash_file(mdoc, folder):
+                    if problem := check_hash_file(mdoc, folder, prof):
                         sel.problems.append(f"{mrel}: {problem}; marker {rel} skipped")
                         continue
                     sel.files[rel], sel.sources[rel] = data, Path(e.path)
-                    sel.files[mrel], sel.sources[mrel] = mdata, source_of(mrel, data_dir, mirror)
+                    sel.files[mrel], sel.sources[mrel] = mdata, source_of(mrel, data_dir, mirror, prof)
                     named.add(mrel)
         intents = mirror / folder / "intents"
         if os.path.lexists(intents):
@@ -404,14 +431,14 @@ def select(data_dir: Path, mirror: Path) -> Selection:
                 except (OSError, Stop, UnicodeDecodeError, ValueError) as exc:
                     sel.problems.append(f"{rel}: {exc}; skipped")
                     continue
-                if problem := check_intent(doc, e.name, folder):
+                if problem := check_intent(doc, e.name, folder, prof):
                     sel.problems.append(f"{rel}: {problem}; skipped")
                     continue
-                m = MANIFEST_RE.fullmatch(doc["manifest"])
+                m = prof.manifest_re.fullmatch(doc["manifest"])
                 assert m is not None
                 mrel = f"{folder}/hashes/{m.group(2)}/{m.group(3)}"
                 try:
-                    msha = hashlib.sha256(read_source(source_of(mrel, data_dir, mirror))).hexdigest()
+                    msha = hashlib.sha256(read_source(source_of(mrel, data_dir, mirror, prof))).hexdigest()
                 except (OSError, Stop):
                     msha = None
                 if msha != doc["manifest_sha256"]:
@@ -676,7 +703,7 @@ def _on_pending_chain(git: Git, verified: str | None, remote: str, pending: str)
         verified is None or _is_ancestor(git, verified, remote))
 
 
-def worktree_state(git: Git) -> tuple[set[str], set[str]]:
+def worktree_state(git: Git, prof: Profile = LT1) -> tuple[set[str], set[str]]:
     """Untracked and staged-added evidence paths. Anything else (a change, a removal, a rename, another file)
     stops the run (design §4.2-3, review 5 M3)."""
     untracked, staged = set(), set()
@@ -685,7 +712,7 @@ def worktree_state(git: Git) -> tuple[set[str], set[str]]:
         if not rec:
             continue
         xy, path = rec[:2].decode(), rec[3:].decode("utf-8")
-        if not LAYOUT_RE.fullmatch(path):
+        if not prof.layout_re.fullmatch(path):
             raise Stop(f"the clone has an unexpected change: {xy} {path}")
         if xy == "??":
             untracked.add(path)
@@ -804,7 +831,7 @@ def _raw_diff(git: Git, *args: str) -> list[tuple[str, str, str, str]]:
 
 
 def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirror: Path,
-           selected: Mapping[str, bytes]) -> None:
+           selected: Mapping[str, bytes], prof: Profile = LT1) -> None:
     """Design §4.2-3: everything a push of `candidate` would send, checked before it is sent."""
     if verified is not None and not _is_ancestor(git, verified, candidate):
         raise Stop("the confirmed commit is not an ancestor of the commit to push")
@@ -817,14 +844,14 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
             if verified is not None or i != 0 or message != ROOT_MESSAGE:
                 raise Stop(f"commit {sha[:12]} is a second root")
             entries = _raw_diff(git, "--root", sha)
-            if sorted(p for *_, p in entries) != sorted(ROOT_FILES):
+            if sorted(p for *_, p in entries) != sorted(prof.root_files):
                 raise Stop("the root commit does not hold exactly the two fixed files")
         elif len(parents) == 1:
             if message == ROOT_MESSAGE:
                 raise Stop(f"commit {sha[:12]} has the root message")
             entries = _raw_diff(git, parents[0], sha)
             for _, _, _, path in entries:
-                if not LAYOUT_RE.fullmatch(path):
+                if not prof.layout_re.fullmatch(path):
                     raise Stop(f"commit {sha[:12]} adds {path}, not an evidence path")
             if not entries:
                 raise Stop(f"commit {sha[:12]} adds nothing")
@@ -841,19 +868,19 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
     contents = git.blobs(obj for _, _, obj in tree.values())
     for path, (_, _, obj) in tree.items():
         data = contents[obj]
-        if problem := check_layout_bytes(path, data):
+        if problem := check_layout_bytes(path, data, prof):
             raise Stop(f"{path} in the commit to push: {problem}")
-        if path not in ROOT_FILES:
+        if path not in prof.root_files:
             try:
-                src = read_source(source_of(path, data_dir, mirror))
+                src = read_source(source_of(path, data_dir, mirror, prof))
             except (OSError, Stop) as exc:
                 raise Stop(f"{path}: the original cannot be read ({exc})") from exc
             if src != data:
                 raise Stop(f"{path}: the backup and the original differ")
-    for rel in ROOT_FILES:
+    for rel in prof.root_files:
         if rel not in tree:
             raise Stop(f"{rel} is missing from the commit to push")
-    for rel in sorted(added - set(ROOT_FILES)):  # review M7: nothing new goes out that this run did not select
+    for rel in sorted(added - set(prof.root_files)):  # review M7: nothing new goes out that this run did not select
         if rel not in selected or contents[tree[rel][2]] != selected[rel]:
             raise Stop(f"{rel} is in a commit to push but not among the files selected now")
     for rel in selected:
@@ -861,19 +888,30 @@ def verify(git: Git, verified: str | None, candidate: str, data_dir: Path, mirro
             raise Stop(f"{rel} was selected but is not in the commit to push")
 
 
+def check_root(git: Git, prof: Profile) -> None:
+    """The clone's root files are this study's (its README names the study). Checked before anything is written,
+    so a run with the other study's profile, or on the other study's clone, changes nothing."""
+    tree = git.tree("HEAD")
+    held = git.blobs(tree[rel][2] for rel in prof.root_files if rel in tree)
+    for rel, data in prof.root_files.items():
+        if rel not in tree or held[tree[rel][2]] != data:
+            raise Stop(f"the clone's {rel} is not {prof.study_id}'s (another study's evidence clone?)")
+
+
 def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: Path,
-            log: list[str]) -> int:
+            log: list[str], prof: Profile = LT1) -> int:
     check_dot(clone)
     with ToolLock(clone):
         git = check_clone(clone)
         clear_stale_git_locks(clone, log)
         if git.head() is None:
             raise Stop("the clone has no root commit; run init-root first")
+        check_root(git, prof)
         remote = parse_remote(remote_file)
         verified = continuity(git, clone, remote, log)
         clean_tmp(clone)
-        untracked, staged = worktree_state(git)
-        sel = select(data_dir, mirror)
+        untracked, staged = worktree_state(git, prof)
+        sel = select(data_dir, mirror, prof)
         head_tree = git.tree("HEAD")
         held = git.blobs(head_tree[rel][2] for rel in sel.files if rel in head_tree)
         to_add: list[str] = []
@@ -905,7 +943,7 @@ def prepare(data_dir: Path, mirror: Path, clone: Path, remote_file: Path, out: P
             git.run("commit", "-q", "--no-gpg-sign", "-m", message)
         candidate = git.head()
         assert candidate is not None
-        verify(git, verified, candidate, data_dir, mirror, sel.files)
+        verify(git, verified, candidate, data_dir, mirror, sel.files, prof)
         if remote == candidate:
             plan = "none"
             if read_state(clone, "pending") is not None:
@@ -963,7 +1001,7 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str]) -> int:
         return 0
 
 
-def init_root(clone: Path, log: list[str]) -> int:
+def init_root(clone: Path, log: list[str], prof: Profile = LT1) -> int:
     check_dot(clone)
     with ToolLock(clone):
         git = check_clone(clone)
@@ -973,9 +1011,9 @@ def init_root(clone: Path, log: list[str]) -> int:
         names = {e.name for e in _entries(clone)} - {".git"}
         if names:
             raise Stop(f"the clone is not empty: {sorted(names)}")
-        for rel, data in ROOT_FILES.items():
+        for rel, data in prof.root_files.items():
             place(clone, rel, data)
-        git.run("add", "--", *ROOT_FILES)
+        git.run("add", "--", *prof.root_files)
         git.run("commit", "-q", "--no-gpg-sign", "-m", ROOT_MESSAGE.strip())
         log.append(f"root commit {git.head()}")
         return 0
@@ -985,6 +1023,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m moneylab.evidence.lt_fwd_hash_backup")
     ap.add_argument("--expect-module-root", type=Path,
                     help="stop unless this module is loaded from under this folder (the pinned tool checkout)")
+    ap.add_argument("--study", choices=sorted(PROFILES), default=LT1.study_id,
+                    help="the study whose evidence this clone holds (default LT-FWD-01)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_init = sub.add_parser("init-root")
     p_init.add_argument("--clone", type=Path, required=True)
@@ -996,7 +1036,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_conf.add_argument("--remote", type=Path, required=True)
     p_conf.add_argument("--sha", required=True)
     args = ap.parse_args(argv)
+    prof = PROFILES[args.study]
     log: list[str] = [f"module {Path(__file__).resolve()}"]
+    if prof is not LT1:  # LT-FWD-01's output stays as it was
+        log.append(f"study {prof.study_id}")
     code = 2
     try:
         if args.expect_module_root is not None:
@@ -1004,10 +1047,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not Path(__file__).resolve().is_relative_to(root.resolve()):
                 raise Stop(f"this module is not loaded from {root}")
         if args.cmd == "init-root":
-            code = init_root(args.clone, log)
+            code = init_root(args.clone, log, prof)
         elif args.cmd == "prepare":
             write_plan(args.out, "stop\n")  # replaced only by a finished prepare: a stopped run plans no push
-            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log)
+            code = prepare(args.data_dir, args.mirror, args.clone, args.remote, args.out, log, prof)
         else:
             code = confirm(args.clone, args.remote, args.sha, log)
     except Busy:

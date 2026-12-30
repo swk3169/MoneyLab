@@ -1,6 +1,7 @@
 # LT-FWD-01 해시 전용 외부 백업 (운영 문서)
 
 상태: 도구와 오프라인 테스트만 있다. 저장소, 배포 키, 예약 작업은 아직 없다(사용자 단계, 아래 §5).
+LT-FWD-02: 같은 도구를 `--study LT-FWD-02`로 쓴다(§8). 기본값은 LT-FWD-01이고 그 동작·출력은 바뀌지 않는다.
 설계: `C:/mltmp/lt-fwd-hash-backup/design.md` 3판 수정본(sha256 `688bca4a…`, Codex 리뷰 5의 MAJOR 5개는 이 구현에서 처리, §6).
 사용자 결정(2026-12-27): 비공개 저장소 `moneylab-lt-fwd-evidence`, SSH 배포 키, 제3자 시각 증명은 나중, 10:40·20:00 KST, git 네트워크 명령은 사용자 `.cmd`에서, 불일치는 알림만, 시범 폴더 포함.
 
@@ -208,3 +209,73 @@ exit /b
 리뷰 3 MINOR: N8 도구 잠금은 "다른 핸들이 쥠"만 4, 그 밖의 실패는 2(`test_lock_failure_other_than_contention_stops`). `.cmd`의 `run.lock`은 구분하지 못해 한계로 적었다(§4). N9 `continuity` 설명을 새 규칙으로.
 
 MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), N2 `git add` 경로를 stdin으로, N3 첫 접속 `BatchMode=no`, N4 종료 코드 설명(§2)과 `Stop` 설명, N5 표식 없는 의도 수를 commit 메시지에(`test_intent_without_a_marker_is_named_in_the_commit_message`), N6 잠금 전에 clone·`.git` 링크 검사, N7 로그 폴더 생성과 실패 처리.
+
+## 8. LT-FWD-02 (`--study LT-FWD-02`)
+
+준비 문서 `docs/lt_fwd_02_study_start_prep.md` 3.2의 도구 변경이다. 저장소·키·clone·`.cmd`·예약 작업은 아직 없다
+(아래 사용자 단계). 해시 백업은 사전등록 조건이 아니며 판정 입력이 아니다.
+
+### 8.1 도구
+
+- `--study`(맨 앞 옵션, 하위 명령 앞)가 스터디 프로필을 고른다: 스키마, 스터디 ID, 스터디 폴더(이름 → 해시 파일
+  `mode`), 증거 저장소의 README. 값은 `LT1`(`moneylab.lt_fwd_01.recorder/1`, `lt_fwd_01-trial`·`lt_fwd_01`,
+  README `# moneylab-lt-fwd-evidence`)과 `LT2`(`moneylab.lt_fwd_02.recorder/1`, `lt_fwd_02-trial`·`lt_fwd_02`, README
+  `# moneylab-lt-fwd2-evidence`). 두 기록기는 표식·해시 파일·의도를 같은 키·형식으로 쓴다(검사 규칙은 같다).
+- 기본값은 LT-FWD-01이다. LT-FWD-01의 상수·정규식·README 바이트는 그대로이고, 같은 입력에서 같은 증거 트리
+  (git tree id)와 같은 출력 줄을 낸다(`tests/test_lt_fwd_hash_backup_02.py`, main `bdaf29c`의 코드로 계산한 값과
+  비교). 지금 쓰는 LT-FWD-01 `.cmd`와 도구 폴더 `C:\MoneyLab-hash-backup-tool`은 바꿀 필요가 없다.
+- `prepare`는 아무것도 쓰기 전에 clone의 루트 파일이 그 스터디의 것인지 본다(`check_root`). 다른 스터디의 clone이면
+  멈춘다(종료 2, 계획 `stop`, clone 변화 없음). 그래서 한 clone에는 한 스터디의 증거만 들어간다.
+- LT-FWD-02 실행은 로그에 `study LT-FWD-02` 줄을 더 쓴다(LT-FWD-01 출력은 그대로).
+
+### 8.2 사용자 단계 (순서대로, 각 단계 별도 결정. 에이전트는 하지 않는다)
+
+LT-FWD-02 미러 `C:\MoneyLab-mirror-02`가 있어야 study 의도를 보낸다(시범은 미러가 없어 표식·해시 파일만 간다).
+
+1. GitHub에 빈 비공개 저장소 `moneylab-lt-fwd2-evidence`를 만든다(README·라이선스 없이).
+2. 예약 작업을 돌릴 같은 Windows 계정으로 새 배포 키를 만든다(배포 키는 저장소 하나에만 붙어 LT-FWD-01 키를 다시 쓸
+   수 없다): `ssh-keygen -t ed25519 -N "" -f %USERPROFILE%\.ssh\moneylab_evidence2_ed25519`. 개인 키는 그 계정
+   프로필에만 두고 대화·저장소·로그에 넣지 않는다.
+3. 저장소 Settings → Deploy keys에 `moneylab_evidence2_ed25519.pub`를 "Allow write access"로 등록한다.
+4. `%USERPROFILE%\.ssh\config`에 추가한다(LT-FWD-01의 `github-evidence` 항목은 그대로):
+   ```
+   Host github-evidence2
+     HostName github.com
+     User git
+     IdentityFile ~/.ssh/moneylab_evidence2_ed25519
+     IdentitiesOnly yes
+     BatchMode yes
+     StrictHostKeyChecking yes
+     ConnectTimeout 30
+   ```
+   처음 한 번은 `ssh -o BatchMode=no -o StrictHostKeyChecking=ask -T github-evidence2`로 접속해 호스트 키 지문을
+   GitHub 문서의 값과 대조한다(LT-FWD-01 때 이미 받아들였으면 묻지 않는다). 쓸 수 있으면 `main`에 force push·삭제
+   금지 규칙을 건다(§5-5와 같음, 요금제에 따라 다름).
+5. 이 PR merge 뒤, 도구 폴더(LT-FWD-01 도구 폴더와 따로):
+   `git -C C:\MoneyLab worktree add --detach C:\MoneyLab-hash-backup-tool-02 <merge commit 전체 SHA>`
+6. clone과 루트 commit(LT-FWD-01 §5와 같은 순서):
+   ```
+   git clone git@github-evidence2:<계정>/moneylab-lt-fwd2-evidence.git C:\MoneyLab-evidence-02
+   git -C C:\MoneyLab-evidence-02 symbolic-ref HEAD refs/heads/main
+   git -C C:\MoneyLab-evidence-02 config core.autocrlf false
+   set PYTHONPATH=C:\MoneyLab-hash-backup-tool-02\src
+   C:\MoneyLab\.venv\Scripts\python.exe -B -s -P -m moneylab.evidence.lt_fwd_hash_backup --study LT-FWD-02 init-root --clone C:\MoneyLab-evidence-02
+   ```
+7. `.cmd`: §3의 본문을 `C:\MoneyLab-state\lt_fwd_02\lt_fwd2_hash_backup.cmd`로 복사하고 아래 줄만 바꾼다.
+   ```
+   set "TOOL=C:\MoneyLab-hash-backup-tool-02"
+   set "CLONE=C:\MoneyLab-evidence-02"
+   set "URL=git@github-evidence2:<계정>/moneylab-lt-fwd2-evidence.git"
+   set "WORK=C:\MoneyLab-state\lt_fwd_02\hash_backup"
+   set "LOGDIR=C:\MoneyLab-state\lt_fwd_02\logs"
+   ```
+   그리고 두 파이썬 줄의 `--expect-module-root "%TOOL%\src"` 바로 뒤에 `--study LT-FWD-02`를 넣고, prepare 줄의
+   `--mirror C:\MoneyLab-mirror`를 `--mirror C:\MoneyLab-mirror-02`로 바꾼다. 그 밖의 줄은 그대로다.
+8. 손으로 한 번 실행해 `C:\MoneyLab-state\lt_fwd_02\logs\hash_backup.log`에 `study LT-FWD-02`,
+   `selected … plan: push …`, `push exit 0`, `confirmed …`이 있는지, GitHub의 파일 목록이 맞는지 본다.
+9. 예약 작업 하나, 트리거 둘(13:10, 00:40 KST = 04:10, 15:40 UTC, 구현 결정 Y12). 설정은 지금의 LT-FWD-01 백업
+   작업과 같게 한다(같은 계정, 이미 실행 중이면 새 인스턴스를 시작하지 않음, 실행 시간 제한 1시간, 깨우기 없음).
+   예: `schtasks /create /tn "MoneyLab LT-FWD-02 hash backup" /tr "C:\MoneyLab-state\lt_fwd_02\lt_fwd2_hash_backup.cmd" /sc daily /st 13:10 /it`
+   뒤 작업 스케줄러 화면에서 00:40 트리거와 위 설정을 더한다. 등록 뒤 한 번 실행해 결과 코드와 로그를 본다.
+10. LT-FWD-02 최종 보고와 마지막 백업 확인이 끝나면 GitHub에서 배포 키를 지우고 PC의 키 파일을 지운다(그때 따로
+    확인).

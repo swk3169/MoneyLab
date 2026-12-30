@@ -1,0 +1,251 @@
+"""Offline tests of the study profiles of the hash-only backup (moneylab.evidence.lt_fwd_hash_backup --study).
+
+LT-FWD-01 (the default) must behave and print exactly as before; LT-FWD-02 uses the same checks on its own study
+folders, schema and README. The remote is a local bare repository in tmp_path (no network). The evidence files are
+synthetic, in the recorders' format (lt_fwd_recorder / lt_fwd_02_recorder: json sort_keys, indent=1; stamps
+%Y%m%dT%H%M%S%fZ; the same keys for markers, hash files and intents).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from moneylab.evidence import lt_fwd_hash_backup as hb
+from moneylab.providers.upbit import lt_fwd_02_recorder as rec2
+from moneylab.providers.upbit import lt_fwd_recorder as rec1
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git CLI not available")
+
+SHA_A = "a" * 64
+
+# The values of the tool before profiles existed (main bdaf29c), written out so a change to LT-FWD-01 shows here.
+OLD_README = (b"# moneylab-lt-fwd-evidence\n\n"
+              b"LT-FWD-01 commit markers, the hash files they name, and publication intents, copied unchanged by\n"
+              b"moneylab.evidence.lt_fwd_hash_backup. Add-only: no file is ever changed or removed.\n")
+OLD_LAYOUT = (r"(lt_fwd_01\-trial|lt_fwd_01)/(?:hashes/(\d{4}-\d{2}-\d{2})/((?:published|daily_hashes)_\d{8}T\d{12}Z"
+              r"\.json)|intents/(intent_\d{8}T\d{12}Z\.json))")
+OLD_MANIFEST = r"processed/(lt_fwd_01\-trial|lt_fwd_01)/hashes/(\d{4}-\d{2}-\d{2})/(daily_hashes_\d{8}T\d{12}Z\.json)"
+# _lt1_run below, run with the module at main bdaf29c (before this change): the evidence tree pushed and what the
+# three runs print (the module path line left out)
+GOLDEN_TREE = "93da837d885244d3ea1968ab8fc213ba1a6b7cd2"
+GOLDEN_OUT = [["root commit <sha>"],
+              ["selected 9 files, 9 new, 0 intents without a marker yet; plan: push <sha>", "confirmed <sha>"],
+              ["selected 9 files, 0 new, 0 intents without a marker yet; plan: none"]]
+
+
+def _bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _put(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _git(cwd: Path | None, *args: str) -> subprocess.CompletedProcess[bytes]:
+    cmd = ["git", *(["-C", str(cwd)] if cwd else []), *args]
+    return subprocess.run(cmd, capture_output=True, env=hb.git_env(), check=True)
+
+
+class Env:
+    """A data folder, a mirror, a bare "remote" and its clone, for one study."""
+
+    def __init__(self, tmp: Path, mod: ModuleType = hb, study: str | None = None) -> None:
+        self.mod, self.study = mod, study
+        self.data, self.mirror = tmp / "data", tmp / "mirror"
+        self.bare, self.clone = tmp / "remote.git", tmp / "clone"
+        self.remote_file, self.plan = tmp / "remote.txt", tmp / "plan.txt"
+        self.data.mkdir()
+        self.mirror.mkdir()
+        _git(None, "init", "-q", "--bare", str(self.bare))
+        _git(None, "-C", str(self.bare), "symbolic-ref", "HEAD", "refs/heads/main")
+        _git(None, "clone", "-q", str(self.bare), str(self.clone))
+        _git(self.clone, "symbolic-ref", "HEAD", "refs/heads/main")
+
+    def main(self, *args: str, study: str | None = None) -> int:
+        s = study if study is not None else self.study
+        return self.mod.main([*(["--study", s] if s else []), *args])
+
+    def day(self, schema: str, study_id: str, folder: str, mode: str, day: str, hhmmss: str = "011012",
+            raw: str = "lt_fwd_01_orderbook") -> None:
+        compact = day.replace("-", "")
+        stamp = f"{compact}T{hhmmss}123456Z"
+        runs = [[f"processed/{folder}/records/{day}/end_state_{stamp}.json",
+                 f"processed/{folder}/records/{day}/run_{stamp}.json"]]
+        hdoc = {"schema": schema, "study": study_id, "mode": mode, "date": f"{day}T00:00:00Z",
+                "created_utc": f"{day}T{hhmmss[:2]}:{hhmmss[2:4]}:{hhmmss[4:]}Z",
+                "files": [{"path": f"raw/upbit/{raw}/{day}/{stamp}.json", "sha256": SHA_A},
+                          {"path": f"processed/{folder}/records/{day}/run_{stamp}.json", "sha256": SHA_A}]}
+        hbytes = _bytes(hdoc)
+        hrel = f"processed/{folder}/hashes/{day}/daily_hashes_{stamp}.json"
+        _put(self.data / hrel, hbytes)
+        mtime = f"{hhmmss[:2]}:{hhmmss[2:4]}:{int(hhmmss[4:]) + 1:02d}"
+        mstamp = f"{compact}T{mtime.replace(':', '')}654321Z"
+        digest = hashlib.sha256(hbytes).hexdigest()
+        _put(self.mirror / folder / "intents" / f"intent_{mstamp}.json", _bytes(
+            {"schema": schema, "study": study_id, "kind": "publication_intent", "manifest": hrel,
+             "manifest_sha256": digest, "runs": runs, "intent_utc": f"{day}T{mtime}Z"}))
+        _put(self.data / "processed" / folder / "hashes" / day / f"published_{mstamp}.json", _bytes(
+            {"schema": schema, "study": study_id, "manifest": hrel, "manifest_sha256": digest, "runs": runs,
+             "published_utc": f"{day}T{mtime}Z"}))
+
+    def lt1(self, folder: str, day: str) -> None:
+        self.day("moneylab.lt_fwd_01.recorder/1", "LT-FWD-01", folder, {"lt_fwd_01-trial": "trial",
+                                                                         "lt_fwd_01": "study"}[folder], day)
+
+    def lt2(self, folder: str, day: str) -> None:
+        self.day("moneylab.lt_fwd_02.recorder/1", "LT-FWD-02", folder, {"lt_fwd_02-trial": "trial",
+                                                                         "lt_fwd_02": "study"}[folder], day,
+                 raw="lt_fwd_02_orderbook")
+
+    def ls_remote(self) -> None:
+        self.remote_file.write_bytes(_git(None, "ls-remote", str(self.bare), "refs/heads/main").stdout)
+
+    def prepare(self, study: str | None = None) -> int:
+        self.ls_remote()
+        return self.main("prepare", "--data-dir", str(self.data), "--mirror", str(self.mirror), "--clone",
+                         str(self.clone), "--remote", str(self.remote_file), "--out", str(self.plan), study=study)
+
+    def planned(self) -> str | None:
+        text = self.plan.read_text().strip()
+        return text.split(" ")[1] if text.startswith("push ") else None
+
+    def cycle(self) -> int:
+        code = self.prepare()
+        sha = self.planned()
+        if sha is not None:
+            _git(self.clone, "push", "-q", "origin", f"{sha}:refs/heads/main")
+            self.ls_remote()
+            assert self.main("confirm", "--clone", str(self.clone), "--remote", str(self.remote_file),
+                             "--sha", sha) == 0
+        return code
+
+    def remote_files(self) -> set[str]:
+        res = _git(None, "--git-dir", str(self.bare), "ls-tree", "-r", "--name-only", "main")
+        return set(res.stdout.decode().split())
+
+    def remote_tree(self) -> str:
+        return _git(None, "--git-dir", str(self.bare), "rev-parse", "main^{tree}").stdout.decode().strip()
+
+
+def _printed(capsys: pytest.CaptureFixture[str]) -> list[str]:
+    """What a run printed, without the module path line and with commit ids (they hold the commit time) as <sha>."""
+    lines = capsys.readouterr().out.splitlines()
+    return [re.sub(r"\b[0-9a-f]{40}\b", "<sha>", ln) for ln in lines if not ln.startswith("module ")]
+
+
+def _lt1_run(tmp: Path, capsys: pytest.CaptureFixture[str], mod: ModuleType, study: str | None) -> tuple[str, list]:
+    """init-root, two days of trial and study evidence, a push, then a run with nothing new."""
+    e = Env(tmp, mod, study)
+    out = []
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    out.append(_printed(capsys))
+    e.lt1("lt_fwd_01-trial", "2026-12-26")
+    e.lt1("lt_fwd_01-trial", "2026-12-27")
+    e.lt1("lt_fwd_01", "2026-12-27")
+    assert e.cycle() == 0
+    out.append(_printed(capsys))
+    assert e.cycle() == 0
+    out.append(_printed(capsys))
+    return e.remote_tree(), out
+
+
+# ------------------------------------------------------------------ LT-FWD-01 is unchanged
+
+def test_lt1_values_are_the_old_ones() -> None:
+    assert (hb.SCHEMA, hb.STUDY_ID, hb.FOLDERS) == (
+        "moneylab.lt_fwd_01.recorder/1", "LT-FWD-01", {"lt_fwd_01-trial": "trial", "lt_fwd_01": "study"})
+    assert hb.README == OLD_README and hb.ROOT_FILES == {".gitattributes": b"* -text\n", "README.md": OLD_README}
+    assert hb.LAYOUT_RE.pattern == OLD_LAYOUT and hb.MANIFEST_RE.pattern == OLD_MANIFEST
+    assert hb.PROFILES["LT-FWD-01"] is hb.LT1 and hb.LT1.layout_re is hb.LAYOUT_RE
+
+
+@pytest.mark.parametrize("study", [None, "LT-FWD-01"])
+def test_lt1_run_matches_the_code_before_profiles(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                  study: str | None) -> None:
+    """Same evidence tree (git tree id: paths and bytes) and the same printed lines as main bdaf29c, with no
+    --study and with --study LT-FWD-01."""
+    tree, out = _lt1_run(tmp_path, capsys, hb, study)
+    assert tree == GOLDEN_TREE
+    assert out == GOLDEN_OUT
+
+
+# ------------------------------------------------------------------ LT-FWD-02
+
+def test_lt2_profile_matches_its_recorder() -> None:
+    assert hb.LT2.schema == rec2.SCHEMA and hb.LT1.schema == rec1.SCHEMA
+    assert hb.LT2.study_id == "LT-FWD-02" and set(hb.LT2.folders) == {"lt_fwd_02-trial", "lt_fwd_02"}
+    for mode in ("trial", "study"):
+        assert hb.LT2.folders[rec2.Roots(Path("r"), Path("p"), mode).study.name] == mode
+        assert hb.LT1.folders[rec1.Roots(Path("r"), Path("p"), mode).study.name] == mode
+
+
+def test_lt2_cycle_backs_up_its_own_folders_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    e.lt2("lt_fwd_02", "2027-01-02")
+    e.lt1("lt_fwd_01", "2026-12-30")  # LT-FWD-01 files in the same data folder are not this study's
+    before = {p: p.read_bytes() for p in sorted(tmp_path.rglob("*")) if p.is_file() and "clone" not in p.parts
+              and "remote.git" not in p.parts and p.name not in ("remote.txt", "plan.txt")}
+    assert e.cycle() == 0
+    files = e.remote_files()
+    assert files == {".gitattributes", "README.md",
+                     "lt_fwd_02-trial/hashes/2026-12-30/daily_hashes_20261230T011012123456Z.json",
+                     "lt_fwd_02-trial/hashes/2026-12-30/published_20261230T011013654321Z.json",
+                     "lt_fwd_02-trial/intents/intent_20261230T011013654321Z.json",
+                     "lt_fwd_02/hashes/2027-01-02/daily_hashes_20270102T011012123456Z.json",
+                     "lt_fwd_02/hashes/2027-01-02/published_20270102T011013654321Z.json",
+                     "lt_fwd_02/intents/intent_20270102T011013654321Z.json"}
+    readme = _git(None, "--git-dir", str(e.bare), "show", "main:README.md").stdout
+    assert readme == hb.LT2.readme and b"LT-FWD-02 commit markers" in readme
+    assert "study LT-FWD-02" in capsys.readouterr().out
+    after = {p: p.read_bytes() for p in before}
+    assert after == before  # nothing in the study folders or the mirror changed
+    assert e.cycle() == 0 and e.planned() is None
+
+
+def test_lt2_refuses_lt1_content() -> None:
+    hrel = "processed/lt_fwd_02-trial/hashes/2026-12-30/daily_hashes_20261230T011012123456Z.json"
+    doc = {"schema": "moneylab.lt_fwd_01.recorder/1", "study": "LT-FWD-02", "manifest": hrel,
+           "manifest_sha256": SHA_A, "runs": [], "quality_only": True, "published_utc": "2026-12-30T01:10:13Z"}
+    name = "published_20261230T011013654321Z.json"
+    assert hb.check_marker(doc, name, "2026-12-30", "lt_fwd_02-trial", hb.LT2) == "schema is not the recorder's"
+    doc["schema"] = "moneylab.lt_fwd_02.recorder/1"
+    assert hb.check_marker(doc, name, "2026-12-30", "lt_fwd_02-trial", hb.LT2) is None
+    assert hb.check_marker({**doc, "study": "LT-FWD-01"}, name, "2026-12-30", "lt_fwd_02-trial",
+                           hb.LT2) == "study is not LT-FWD-02"
+    # the default (LT-FWD-01) profile refuses it, with its old message
+    assert hb.check_marker(doc, name, "2026-12-30", "lt_fwd_02-trial") is not None
+    assert hb.check_layout_bytes("lt_fwd_02-trial/intents/intent_20261230T011013654321Z.json", b"{}") \
+        == "not an evidence path"
+
+
+@pytest.mark.parametrize(("made_for", "run_as"), [(None, "LT-FWD-02"), ("LT-FWD-02", None),
+                                                    ("LT-FWD-02", "LT-FWD-01")])
+def test_a_clone_of_the_other_study_stops_before_anything_is_written(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], made_for: str | None, run_as: str | None) -> None:
+    e = Env(tmp_path, study=made_for)
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt1("lt_fwd_01-trial", "2026-12-30")
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    head = _git(e.clone, "rev-parse", "HEAD").stdout
+    capsys.readouterr()
+    assert e.prepare(study=run_as or "LT-FWD-01") == 2
+    assert e.plan.read_text() == "stop\n"
+    assert "is not LT-FWD-0" in capsys.readouterr().out
+    assert _git(e.clone, "rev-parse", "HEAD").stdout == head
+    assert _git(e.clone, "status", "--porcelain=v1", "--untracked-files=all").stdout == b""
+
+
+def test_unknown_study_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        hb.main(["--study", "LT-FWD-03", "init-root", "--clone", str(tmp_path)])
