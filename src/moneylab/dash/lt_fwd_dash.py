@@ -24,8 +24,13 @@ with G1 recorded, and (d) that hash file; with no other hash problem for the dat
 no hash file only the mirror holds. Readiness days count when they are consecutive calendar days ending at the
 latest record date.
 
+LT-FWD-02 (DDC-20) is shown below LT-FWD-01 with the same checks (its recorder keeps the same layout, marker
+predicate and status codes): per record date the snapshot, pulls, runs, hash check and mirror ("not set" until
+its own mirror exists), the DDC statuses, and per UTC date the request journal counts against the 40-request
+budget. Its runs must be made by the commit its start record names; its readiness is not counted here.
+
     python -m moneylab.dash.lt_fwd_dash [--data-dir C:/MoneyLab/data] [--mirror C:/MoneyLab-mirror]
-                                        [--code-commit <sha>] [--out C:/mltmp/dash-01/index.html]
+                                        [--code-commit <sha>] [--lt2-mirror DIR] [--out C:/mltmp/dash-01/index.html]
 """
 from __future__ import annotations
 
@@ -68,9 +73,37 @@ _REPORT = re.compile(r"(interim_\d{3}|final)_\d{8}T\d{6,12}Z\.json")  # the reco
 _PULL_DIR = re.compile(r"(day|hour)_KRW-BTC_\d{8}T\d{12}Z")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _KINDS_BY_PREFIX = (("raw/upbit/lt_fwd_01_orderbook/", "snapshot file"), ("raw/upbit/lt_fwd_01_candles/", "candle file"),
+                    ("raw/upbit/lt_fwd_02_orderbook/", "snapshot file"), ("raw/upbit/lt_fwd_02_candles/", "candle file"),
                     ("/records/", "record file"), ("/hashes/", "hash file"), ("/quality/", "quality file"),
                     ("/reports/", "report file"), ("/intents/", "publication intent"))
 TMP_SUFFIX = ".tmp"  # storage.atomic.TMP_SUFFIX: an unpublished temp file of the atomic writer
+
+
+@dataclass(frozen=True)
+class Spec:
+    """What differs between the studies the page shows. The checks are the same: LT-FWD-02's recorder keeps
+    LT-FWD-01's file layout, marker predicate and status codes (lt_fwd_02_recorder._commits)."""
+    study_id: str
+    schema: str
+    study_dirs: dict[str, str]
+    candidates: tuple[str, ...]
+    cells: tuple[str, ...]
+    orderbook: str  # raw/upbit/<orderbook>/<date>/
+    candles: str  # raw/upbit/<candles>/<pull dir>/
+    readiness: bool  # whether trial days are counted toward a readiness record on this page
+    check_every_run: bool  # every committed run of a date (risk confirmations too) must be by the cited commit
+
+
+LT1 = Spec(STUDY_ID, SCHEMA, STUDY_DIRS, CANDIDATES, CELLS, "lt_fwd_01_orderbook", "lt_fwd_01_candles", True,
+           False)
+# LT-FWD-02 (prereg docs/research_lowturn_ddc20_preregistration.md): one candidate, DDC, and the baselines B2 and B3. Its
+# readiness is not counted here (its own rule; the page only shows the checks).
+LT2 = Spec("LT-FWD-02", "moneylab.lt_fwd_02.recorder/1", {"trial": "lt_fwd_02-trial", "study": "lt_fwd_02"},
+           ("DDC",), tuple(f"{c}/{e}" for c in ("DDC", "B2", "B3") for e in ("E0", "E1", "E2")),
+           "lt_fwd_02_orderbook", "lt_fwd_02_candles", False, True)
+LT2_DAY_BUDGET = 40  # lt_fwd_02_recorder.DAY_BUDGET (prereg 9.1; a test keeps them equal)
+LT2_REQUEST_KINDS = frozenset({"snapshot", "daily", "risk_refill", "other"})
+_REQ = re.compile(r"req_(\d{8}T\d{12}Z)_([a-z_]+)\.json")
 
 
 def _read_json(path: Path) -> Any:
@@ -190,7 +223,27 @@ def _verify_listed(data: Path, files: dict[str, str]) -> list[str]:
     return out
 
 
-def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
+def _confirmation_ok(data: Path, run: dict[str, Any], study_rel: str, spec: Spec) -> bool:
+    """As lt_fwd_02_recorder._committed_runs for a risk confirmation: its check record (under quality/) still has
+    the recorded SHA-256, and every input pull of that record still has its pull.json SHA-256 (check_hashes)."""
+    chk = _sub(run, "check_file")
+    rel, want = chk.get("file"), chk.get("sha256")
+    if not (isinstance(rel, str) and rel.startswith(f"{study_rel}/quality/") and ".." not in rel.split("/")
+            and isinstance(want, str) and _sha256(data / rel) == want):
+        return False
+    inputs = (_doc(data / rel) or {}).get("inputs")
+    if not isinstance(inputs, list):
+        return False
+    for inp in inputs:
+        name = inp.get("dir") if isinstance(inp, dict) else None
+        sha = inp.get("pull_json_sha256") if isinstance(inp, dict) else None
+        if not (isinstance(name, str) and _PULL_DIR.fullmatch(name) and isinstance(sha, str)
+                and _sha256(data / "raw" / "upbit" / spec.candles / name / "pull.json") == sha):
+            return False
+    return True
+
+
+def commits(data: Path, study: Path, start_sha: str | None, spec: Spec = LT1) -> list[Commit]:
     """Every commit marker of the study, checked as the recorder checks it (lt_fwd_recorder._commits and
     _committed_runs): the marker matches its name, place and schema; it names a hash file with that SHA-256; every
     file that hash file lists still has its SHA-256; each (end state, run) pair is listed there with its current
@@ -207,7 +260,7 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
         valid = True
         # lt_fwd_recorder._commits: an empty run list only for a quality-only marker, and no quality_only key
         # beside runs; a marker that fails commits nothing
-        if doc.get("schema") != SCHEMA or doc.get("study") != STUDY_ID or published is None \
+        if doc.get("schema") != spec.schema or doc.get("study") != spec.study_id or published is None \
                 or mk.name[len("published_"):][:15] != published.strftime("%Y%m%dT%H%M%S") \
                 or mk.parent.name != published.strftime("%Y-%m-%d") or not isinstance(runs, list) \
                 or (not runs and doc.get("quality_only") is not True) or (runs and "quality_only" in doc) \
@@ -233,11 +286,14 @@ def commits(data: Path, study: Path, start_sha: str | None) -> list[Commit]:
             end, run = _doc(data / end_rel) or {}, _doc(data / run_rel) or {}
             if end.get("run_file") != run_rel or end.get("run_sha256") != files[run_rel] \
                     or run.get("record_date") != end.get("record_date") or run.get("run_utc") != end.get("run_utc") \
-                    or run.get("study") != STUDY_ID or end.get("study") != STUDY_ID \
+                    or run.get("study") != spec.study_id or end.get("study") != spec.study_id \
                     or not all(_parse_utc(run.get(k)) for k in ("record_date", "run_utc")):  # real times only
                 problems.append(f"{_ref(rel)}: an end state and run of it do not belong to the same run")
             elif start_sha is None or run.get("start_record_sha256") != start_sha:
                 problems.append(f"{_ref(rel)}: a run of it was made under another start record")
+            elif spec.check_every_run and run.get("kind") == "risk_confirmation" \
+                    and not _confirmation_ok(data, run, study_rel, spec):
+                problems.append(f"{_ref(rel)}: a risk confirmation of it has a missing or changed check record")
             else:
                 pairs.append((end_rel, run_rel))
         out.append(Commit(rel, published.strftime("%Y-%m-%d") if published else "", man_rel if valid else "",
@@ -324,21 +380,22 @@ def _cell_ok(key: str, cell: dict[str, Any]) -> bool:
         and _one(_sub(cell, "status").get("progress"), PROGRESS) != UNSHOWN
 
 
-def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit: str) -> list[str]:
+def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit: str, spec: Spec = LT1
+           ) -> list[str]:
     """Why a committed daily run does not meet condition 2 (empty = it does)."""
     why = []
     if commit.problems:
         why.append("its commit has problems")
     if commit.published != d:
         why.append("published after the record date")
-    if run.get("code_commit") != code_commit:
+    if not code_commit or run.get("code_commit") != code_commit:  # an unknown cited commit matches nothing
         why.append("not made by the cited commit")
     if run.get("recovered") is not False:
         why.append("recovered")
     snap = _sub(run, "orderbook_snapshot")
     snap_rel = str(snap.get("file", ""))
     meta = _doc(data / snap_rel) if snap_rel else None
-    if not (snap.get("status") == "VALID" and snap_rel.startswith(f"raw/upbit/lt_fwd_01_orderbook/{d}/")
+    if not (snap.get("status") == "VALID" and snap_rel.startswith(f"raw/upbit/{spec.orderbook}/{d}/")
             and meta is not None and meta.get("valid") is True and snap_rel in commit.files):
         why.append("no valid 00:59 snapshot of the date in its commit")
     stamp = f"_{d.replace('-', '')}T"
@@ -347,7 +404,7 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
         name = inp.get("dir") if isinstance(inp, dict) else None
         if not (isinstance(name, str) and _PULL_DIR.fullmatch(name) and stamp in name):
             continue
-        rel = f"raw/upbit/lt_fwd_01_candles/{name}/pull.json"
+        rel = f"raw/upbit/{spec.candles}/{name}/pull.json"
         pull = _doc(data / rel) or {}
         interval = name.split("_", 1)[0]
         # the interval agrees in the input, the stored pull and its folder name (lt_fwd_recorder.pull_data)
@@ -358,15 +415,17 @@ def _ready(data: Path, d: str, run: dict[str, Any], commit: Commit, code_commit:
             have.add(interval)
     why += [f"no complete {i} pull of the date among its inputs" for i in ("day", "hour") if i not in have]
     cells = _sub(run, "cells")
-    if bad := [c for c in CELLS if not _cell_ok(c, _sub(cells, c))]:
+    if bad := [c for c in spec.cells if not _cell_ok(c, _sub(cells, c))]:
         why.append(f"cells missing or without decision / fill records: {', '.join(bad)}")
-    if not all(_sub(_sub(run, "g1"), c).get("recorded") is True for c in CANDIDATES):
-        why.append("G1 not recorded for both candidates")
+    if not all(_sub(_sub(run, "g1"), c).get("recorded") is True for c in spec.candidates):
+        why.append("G1 not recorded for both candidates" if len(spec.candidates) == 2 else "G1 not recorded")
     return why
 
 
-def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dict[str, Any]:
-    raw, study = data / "raw", data / "processed" / STUDY_DIRS[mode]
+def collect(data: Path, mode: str, mirror: Path | None, code_commit: str | None, spec: Spec = LT1
+            ) -> dict[str, Any]:
+    """code_commit: the implementation commit runs must be made by; None (LT-FWD-02) = the start record's."""
+    raw, study = data / "raw", data / "processed" / spec.study_dirs[mode]
     out: dict[str, Any] = {"mode": mode, "study_dir": str(study), "start": None, "days": [], "reports": [],
                            "journal": None, "intents": None, "commit_problems": [], "start_problem": None,
                            "mirror_problems": []}
@@ -387,7 +446,11 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
                         "j0": _fmt(start.get("j0"), _UTC, 10),
                         "code_commit": _fmt(start.get("code_commit"), _HEX, 12)}
         start_sha = _sha256(study / "start.json")
-    cs = commits(data, study, start_sha)
+    if code_commit is None:  # a full commit id from the start record, else nothing matches
+        sc = (start or {}).get("code_commit")
+        code_commit = sc if isinstance(sc, str) and re.fullmatch(r"[0-9a-f]{40}", sc) else ""
+    out["code_commit"] = code_commit
+    cs = commits(data, study, start_sha, spec)
     out["commit_problems"] = [p for c in cs for p in c.problems]
     out["mirror_problems"] = mirror_evidence(data, study, mirror)
     committed = {run_rel: c for c in cs for _end, run_rel in c.runs}
@@ -397,18 +460,21 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
                                | mirror_dates) if _is_date(n))
     for d in dates:
         day = Day(d)
-        metas = _files(raw / "upbit" / "lt_fwd_01_orderbook" / d, "*.json")
+        metas = _files(raw / "upbit" / spec.orderbook / d, "*.json")
         day.snapshot = "VALID" if any((_doc(m) or {}).get("valid") is True for m in metas) else \
             ("INVALID" if metas else "missing")
-        for p in _dirs(raw / "upbit" / "lt_fwd_01_candles"):
+        for p in _dirs(raw / "upbit" / spec.candles):
             if f"_{d.replace('-', '')}T" in p.name:
                 status = (_doc(p / "pull.json") or {}).get("status")
                 day.pulls.append(f"{_one(p.name.split('_', 1)[0], INTERVALS)}:{_one(status, PULL_STATUS)}")
         daily: list[tuple[dict[str, Any], Commit]] = []
+        other_code = False  # a committed run of any kind not made by the cited commit (spec.check_every_run)
         for rf in _files(study / "records" / d, "run_*.json"):
             rel = rf.relative_to(data).as_posix()
             run = _doc(rf) or {}
             c = committed.get(rel)
+            if c is not None and (not code_commit or run.get("code_commit") != code_commit):
+                other_code = True
             kind = run.get("kind", "daily")
             day.runs.append(f"{_one(kind, KINDS)} {_fmt(run.get('code_commit'), _HEX, 8)}"
                             f"{' recovered' if run.get('recovered') else ''}"
@@ -427,15 +493,17 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
         _mirror_check(data, study, d, day, mirror)
         if len(daily) == 1:
             run, c = daily[0]
-            for cand in CANDIDATES:
+            for cand in spec.candidates:
                 cell = _sub(_sub(run, "cells"), f"{cand}/{JUDGED}")
                 day.candidates[cand] = {"progress": _one(_sub(cell, "status").get("progress"), PROGRESS),
                                         "risk": _one(_sub(cell, "status").get("risk"), RISK),
                                         "decision": _one(_sub(cell, "decision").get("result"), RESULT),
                                         "fill": _one(_sub(cell, "e0_fill").get("status"), FILL)}
-            day.why_not = _ready(data, d, run, c, code_commit)
+            day.why_not = _ready(data, d, run, c, code_commit, spec)
         else:
             day.why_not = ["no committed daily run" if not daily else "more than one committed daily run"]
+        if spec.check_every_run and other_code and "not made by the cited commit" not in day.why_not:
+            day.why_not.append("a committed run not made by the cited commit")
         if day.mismatches:
             day.why_not.append("hash problems")
         if day.hash_files == 0:
@@ -449,7 +517,7 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
             day.why_not.append("mirror journal or publication intent problems")
         if out["start_problem"]:
             day.why_not.append("no start record")
-        day.counts = mode == "trial" and not day.why_not
+        day.counts = spec.readiness and mode == "trial" and not day.why_not
         out["days"].append(day)
     out["reports"] = [p.name if _REPORT.fullmatch(p.name) else "(unexpected file name)"
                       for p in _files(study / "reports", "*")]
@@ -457,6 +525,44 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str) -> dic
         base = mirror / study.name
         out["journal"] = len(_journal_files(base / "journal"))
         out["intents"] = len(_files(base / "intents", "*.json"))
+    return out
+
+
+_RES = re.compile(r"res_(\d{8}T\d{12}Z)_([a-z_]+)\.json")
+
+
+LT2_REQUEST_DAYS = 14  # the request table's window (the page says so)
+
+
+def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any]]:
+    """The LT-FWD-02 request journal per UTC date (trial and study share it, prereg 9.1): the requests recorded
+    before they were sent, by kind; responses that were not HTTP 200, were rate limited, failed or cannot be read;
+    and requests with no response record. Counts only: no response body or value is read."""
+    out = []
+    for p in [p for p in _dirs(data / "raw" / "upbit" / "lt_fwd_02_requests") if _is_date(p.name)][-last:]:
+        kinds: dict[str, int] = {}
+        sent = set()
+        malformed = 0  # req_ / res_ files whose name is not the recorder's (the recorder stops on them)
+        for f in _files(p, "req_*.json"):
+            m = _REQ.fullmatch(f.name)
+            kind = m.group(2) if m and m.group(2) in LT2_REQUEST_KINDS else UNSHOWN
+            kinds[kind] = kinds.get(kind, 0) + 1
+            if m:
+                sent.add(m.groups())
+            else:
+                malformed += 1
+        answered, not_ok, odd_res = set(), 0, 0
+        for f in _files(p, "res_*.json"):
+            if m := _RES.fullmatch(f.name):
+                answered.add(m.groups())
+            else:
+                odd_res += 1
+            doc = _doc(f) or {}
+            if doc.get("status_code") != 200 or doc.get("rate_limited") or doc.get("transport_error"):
+                not_ok += 1
+        # a request whose name cannot be matched to a response counts as unanswered (conservative)
+        out.append({"date": p.name, "kinds": kinds, "total": sum(kinds.values()), "not_ok": not_ok,
+                    "unanswered": len(sent - answered) + malformed, "malformed": malformed + odd_res})
     return out
 
 
@@ -488,7 +594,8 @@ def _day_verdict(mode: str, d: Day) -> str:
     return "ok" if not d.why_not else "problems" + reasons
 
 
-def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) -> str:
+def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str,
+           lt2: list[dict[str, Any]] | None = None, lt2_reqs: list[dict[str, Any]] | None = None) -> str:
     parts = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>LT-FWD-01 ops (private)</title>",
              "<style>body{font-family:system-ui,sans-serif;margin:24px;color:#1f2328}table{border-collapse:collapse;"
              "margin:8px 0 20px}td,th{border:1px solid #d0d7de;padding:4px 8px;font-size:13px;text-align:left}"
@@ -500,59 +607,94 @@ def render(summaries: list[dict[str, Any]], *, now: datetime, code_commit: str) 
              "interim and final reports only). An operations view: the readiness record cites the files and "
              "hashes themselves.</p>"]
     for s in summaries:
-        parts.append(f"<h2>{_e(s['mode'])}</h2>")
-        if s.get("start_problem"):
-            parts.append(f"<p class='bad'>{_e(s['start_problem'])} ({_e(s['study_dir'])}). The checks below still "
-                         "ran; no day counts.</p>")
-        elif s["start"] is None:
-            parts.append(f"<p class='muted'>No start record in {_e(s['study_dir'])}.</p>")
-            continue
-        else:
-            st = s["start"]
-            parts.append(f"<p>{_e(st['label'])}: R {_e(st['r_day'])}, J0 {_e(st['j0'])}, start code "
-                         f"{_e(st['code_commit'])}</p>")
-        if s["mode"] == "trial":
-            streak = readiness_streak(s["days"])
-            parts.append(f"<p class='{'ok' if streak >= 3 else 'muted'}'>Readiness days on {_e(code_commit[:12])} "
-                         f"in a row: <b>{streak} of 3</b></p>")
-        if s["journal"] is not None:
-            intents = _count(s["intents"], "publication intent", "publication intents")
-            parts.append(f"<p class='muted'>Mirror: {intents}, {_count(s['journal'], 'journal copy', 'journal copies')}"
-                         "</p>")
-        if s.get("mirror_problems"):
-            parts.append("<p class='bad'>Mirror journal / intent problems: "
-                         + "<br>".join(_e(p) for p in s["mirror_problems"][:10]) + "</p>")
-        if s["commit_problems"]:
-            parts.append("<p class='bad'>Commit problems: " + "<br>".join(_e(p) for p in s["commit_problems"][:10])
-                         + "</p>")
-        parts.append("<table><tr><th>date</th><th>snapshot</th><th>pulls</th><th>runs</th><th>hash files</th>"
-                     "<th>files checked</th><th>problems</th><th>mirror</th>"
-                     f"<th>{'counts' if s['mode'] == 'trial' else 'checks'}</th></tr>")
-        for d in s["days"]:
-            runs = "<br>".join(_e(r) for r in d.runs) or "—"
-            bad = "<br>".join(_e(m) for m in d.mismatches[:10]) or "0"
-            counts = _day_verdict(s["mode"], d)
-            mcls = "ok" if d.mirror == "ok" else "muted" if d.mirror in ("no mirror", "missing copy") else "bad"
-            parts.append(
-                f"<tr><td>{_e(d.date)}</td><td class='{'ok' if d.snapshot == 'VALID' else 'bad'}'>{_e(d.snapshot)}</td>"
-                f"<td>{_e(', '.join(d.pulls) or '—')}</td><td>{runs}</td><td>{d.hash_files}</td><td>{d.listed}</td>"
-                f"<td class='{'bad' if d.mismatches else 'ok'}'>{bad}</td><td class='{mcls}'>{_e(d.mirror)}</td>"
-                f"<td>{counts}</td></tr>")
-        parts.append("</table><h3>Candidates (committed daily run, judged scenario E0, statuses only)</h3><table>"
-                     "<tr><th>date</th>" + "".join(f"<th>{c} progress</th><th>{c} risk</th><th>{c} decision</th>"
-                                                   f"<th>{c} fill</th>" for c in CANDIDATES) + "</tr>")
-        for d in s["days"]:
-            row = f"<tr><td>{_e(d.date)}</td>"
-            for c in CANDIDATES:
-                v = d.candidates.get(c, {})
-                row += "".join(f"<td>{_e(v.get(k, '—'))}</td>" for k in ("progress", "risk", "decision", "fill"))
-            parts.append(row + "</tr>")
-        parts.append("</table>")
-        parts.append("<h3>Reports</h3><p>" + (", ".join(_e(r) for r in s["reports"]) or
-                                              "<span class='muted'>none yet (first interim report at J0 + 90)"
-                                              "</span>") + "</p>")
+        parts += _study_html(s, code_commit, LT1)
+    if lt2 is not None:
+        parts.append("<h1>LT-FWD-02 operations (private, local, read-only)</h1>"
+                     "<p class='muted'>The same checks as above; runs must be made by the commit their start record "
+                     "names. Readiness is not counted on this page. No performance values are shown.</p>")
+        for s in lt2:
+            parts += _study_html(s, s.get("code_commit") or "", LT2)
+        parts += _requests_html(lt2_reqs or [])
     parts.append("</body></html>")
     return "\n".join(parts)
+
+
+def _study_html(s: dict[str, Any], code_commit: str, spec: Spec) -> list[str]:
+    title = s["mode"] if spec is LT1 else f"{spec.study_id} {s['mode']}"
+    parts = [f"<h2>{_e(title)}</h2>"]
+    if s.get("start_problem"):
+        parts.append(f"<p class='bad'>{_e(s['start_problem'])} ({_e(s['study_dir'])}). The checks below still "
+                     "ran; no day counts.</p>")
+    elif s["start"] is None:
+        parts.append(f"<p class='muted'>No start record in {_e(s['study_dir'])}.</p>")
+        return parts
+    else:
+        st = s["start"]
+        parts.append(f"<p>{_e(st['label'])}: R {_e(st['r_day'])}, J0 {_e(st['j0'])}, start code "
+                     f"{_e(st['code_commit'])}</p>")
+    trial_counts = s["mode"] == "trial" and spec.readiness
+    if trial_counts:
+        streak = readiness_streak(s["days"])
+        parts.append(f"<p class='{'ok' if streak >= 3 else 'muted'}'>Readiness days on {_e(code_commit[:12])} "
+                     f"in a row: <b>{streak} of 3</b></p>")
+    if s["journal"] is not None:
+        intents = _count(s["intents"], "publication intent", "publication intents")
+        parts.append(f"<p class='muted'>Mirror: {intents}, {_count(s['journal'], 'journal copy', 'journal copies')}"
+                     "</p>")
+    elif spec is not LT1:
+        parts.append("<p class='muted'>Hash mirror: not set (required before the study starts).</p>")
+    if s.get("mirror_problems"):
+        parts.append("<p class='bad'>Mirror journal / intent problems: "
+                     + "<br>".join(_e(p) for p in s["mirror_problems"][:10]) + "</p>")
+    if s["commit_problems"]:
+        parts.append("<p class='bad'>Commit problems: " + "<br>".join(_e(p) for p in s["commit_problems"][:10])
+                     + "</p>")
+    parts.append("<table><tr><th>date</th><th>snapshot</th><th>pulls</th><th>runs</th><th>hash files</th>"
+                 "<th>files checked</th><th>problems</th><th>mirror</th>"
+                 f"<th>{'counts' if trial_counts else 'checks'}</th></tr>")
+    for d in s["days"]:
+        runs = "<br>".join(_e(r) for r in d.runs) or "—"
+        bad = "<br>".join(_e(m) for m in d.mismatches[:10]) or "0"
+        counts = _day_verdict(s["mode"] if spec.readiness else "study", d)
+        mirror = "not set" if spec is not LT1 and d.mirror == "no mirror" else d.mirror
+        mcls = "ok" if d.mirror == "ok" else "muted" if d.mirror in ("no mirror", "missing copy") else "bad"
+        parts.append(
+            f"<tr><td>{_e(d.date)}</td><td class='{'ok' if d.snapshot == 'VALID' else 'bad'}'>{_e(d.snapshot)}</td>"
+            f"<td>{_e(', '.join(d.pulls) or '—')}</td><td>{runs}</td><td>{d.hash_files}</td><td>{d.listed}</td>"
+            f"<td class='{'bad' if d.mismatches else 'ok'}'>{bad}</td><td class='{mcls}'>{_e(mirror)}</td>"
+            f"<td>{counts}</td></tr>")
+    parts.append("</table><h3>Candidates (committed daily run, judged scenario E0, statuses only)</h3><table>"
+                 "<tr><th>date</th>" + "".join(f"<th>{c} progress</th><th>{c} risk</th><th>{c} decision</th>"
+                                               f"<th>{c} fill</th>" for c in spec.candidates) + "</tr>")
+    for d in s["days"]:
+        row = f"<tr><td>{_e(d.date)}</td>"
+        for c in spec.candidates:
+            v = d.candidates.get(c, {})
+            row += "".join(f"<td>{_e(v.get(k, '—'))}</td>" for k in ("progress", "risk", "decision", "fill"))
+        parts.append(row + "</tr>")
+    parts.append("</table>")
+    parts.append("<h3>Reports</h3><p>" + (", ".join(_e(r) for r in s["reports"]) or
+                                          "<span class='muted'>none yet (first interim report at J0 + 90)"
+                                          "</span>") + "</p>")
+    return parts
+
+
+def _requests_html(reqs: list[dict[str, Any]]) -> list[str]:
+    parts = [f"<h2>LT-FWD-02 requests (UTC day, budget {LT2_DAY_BUDGET}; trial and study share it)</h2>",
+             f"<p class='muted'>The latest {LT2_REQUEST_DAYS} UTC dates with request records; older dates are not "
+             "shown.</p>"]
+    if not reqs:
+        return parts + ["<p class='muted'>No request records.</p>"]
+    parts.append("<table><tr><th>UTC date</th><th>requests</th><th>by kind</th><th>not ok responses</th>"
+                 "<th>no response record</th><th>unexpected file names</th></tr>")
+    for r in reqs:
+        kinds = ", ".join(f"{_e(k)} {_e(n)}" for k, n in sorted(r["kinds"].items())) or "—"
+        over = r["total"] > LT2_DAY_BUDGET
+        parts.append(f"<tr><td>{_e(r['date'])}</td><td class='{'bad' if over else 'ok'}'>{_e(r['total'])} of "
+                     f"{LT2_DAY_BUDGET}</td><td>{kinds}</td><td class='{'bad' if r['not_ok'] else 'ok'}'>"
+                     f"{_e(r['not_ok'])}</td><td class='{'bad' if r['unanswered'] else 'ok'}'>{_e(r['unanswered'])}"
+                     f"</td><td class='{'bad' if r['malformed'] else 'ok'}'>{_e(r['malformed'])}</td></tr>")
+    return parts + ["</table>"]
 
 
 def _norm(p: str | Path) -> str:
@@ -561,8 +703,11 @@ def _norm(p: str | Path) -> str:
 
 def _out_ok(out: Path, data: Path, mirror: Path | None) -> bool:
     """The page goes under C:/mltmp, never into the data folder or the mirror, and never through a link at its
-    own path."""
+    own path or in any folder above it."""
     if os.path.islink(out) or (os.path.lexists(out) and not os.path.isfile(out)):
+        return False
+    # nor through a linked folder on the way (a symlink or a Windows junction in any parent, PR #93 review 2)
+    if any(os.path.islink(a) or os.path.isjunction(a) for a in (out.parent, *out.parent.parents)):
         return False
     o = _norm(out.parent)
     return o.startswith(OUT_ROOT) and not o.startswith(_norm(data)) \
@@ -590,16 +735,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--mirror", type=Path, default=Path(os.environ.get("MONEYLAB_LT_FWD_HASH_MIRROR",
                                                                       "C:/MoneyLab-mirror")))
     p.add_argument("--code-commit", default=DEFAULT_CODE)
+    lt2_env = os.environ.get("MONEYLAB_LT_FWD2_HASH_MIRROR")
+    p.add_argument("--lt2-mirror", type=Path, default=Path(lt2_env) if lt2_env else None,
+                   help="the LT-FWD-02 hash mirror (default: $MONEYLAB_LT_FWD2_HASH_MIRROR; none = not set)")
     p.add_argument("--out", type=Path, default=Path("C:/mltmp/dash-01/index.html"))
     args = p.parse_args(argv)
-    if not _out_ok(args.out, args.data_dir, args.mirror):
+    if not _out_ok(args.out, args.data_dir, args.mirror) or (
+            args.lt2_mirror is not None and not _out_ok(args.out, args.data_dir, args.lt2_mirror)):
         print(f"refused: the page is written only under {OUT_ROOT}, never into the data folder or the mirror, "
               "and never through a link")
         return 1
     mirror = args.mirror if args.mirror.is_dir() else None
     summaries = [collect(args.data_dir, m, mirror, args.code_commit) for m in ("trial", "study")]
+    lt2_mirror = args.lt2_mirror if args.lt2_mirror is not None and args.lt2_mirror.is_dir() else None
+    lt2 = [collect(args.data_dir, m, lt2_mirror, None, LT2) for m in ("trial", "study")]
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    write_page(args.out, render(summaries, now=datetime.now(UTC), code_commit=args.code_commit))
+    write_page(args.out, render(summaries, now=datetime.now(UTC), code_commit=args.code_commit, lt2=lt2,
+                                lt2_reqs=lt2_requests(args.data_dir)))
     print(f"wrote {args.out}; trial readiness days in a row: {readiness_streak(summaries[0]['days'])} of 3")
     return 0
 
