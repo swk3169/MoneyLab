@@ -223,6 +223,26 @@ def _verify_listed(data: Path, files: dict[str, str]) -> list[str]:
     return out
 
 
+def _confirmation_ok(data: Path, run: dict[str, Any], study_rel: str, spec: Spec) -> bool:
+    """As lt_fwd_02_recorder._committed_runs for a risk confirmation: its check record (under quality/) still has
+    the recorded SHA-256, and every input pull of that record still has its pull.json SHA-256 (check_hashes)."""
+    chk = _sub(run, "check_file")
+    rel, want = chk.get("file"), chk.get("sha256")
+    if not (isinstance(rel, str) and rel.startswith(f"{study_rel}/quality/") and ".." not in rel.split("/")
+            and isinstance(want, str) and _sha256(data / rel) == want):
+        return False
+    inputs = (_doc(data / rel) or {}).get("inputs")
+    if not isinstance(inputs, list):
+        return False
+    for inp in inputs:
+        name = inp.get("dir") if isinstance(inp, dict) else None
+        sha = inp.get("pull_json_sha256") if isinstance(inp, dict) else None
+        if not (isinstance(name, str) and _PULL_DIR.fullmatch(name) and isinstance(sha, str)
+                and _sha256(data / "raw" / "upbit" / spec.candles / name / "pull.json") == sha):
+            return False
+    return True
+
+
 def commits(data: Path, study: Path, start_sha: str | None, spec: Spec = LT1) -> list[Commit]:
     """Every commit marker of the study, checked as the recorder checks it (lt_fwd_recorder._commits and
     _committed_runs): the marker matches its name, place and schema; it names a hash file with that SHA-256; every
@@ -271,6 +291,9 @@ def commits(data: Path, study: Path, start_sha: str | None, spec: Spec = LT1) ->
                 problems.append(f"{_ref(rel)}: an end state and run of it do not belong to the same run")
             elif start_sha is None or run.get("start_record_sha256") != start_sha:
                 problems.append(f"{_ref(rel)}: a run of it was made under another start record")
+            elif spec.check_every_run and run.get("kind") == "risk_confirmation" \
+                    and not _confirmation_ok(data, run, study_rel, spec):
+                problems.append(f"{_ref(rel)}: a risk confirmation of it has a missing or changed check record")
             else:
                 pairs.append((end_rel, run_rel))
         out.append(Commit(rel, published.strftime("%Y-%m-%d") if published else "", man_rel if valid else "",
@@ -508,7 +531,10 @@ def collect(data: Path, mode: str, mirror: Path | None, code_commit: str | None,
 _RES = re.compile(r"res_(\d{8}T\d{12}Z)_([a-z_]+)\.json")
 
 
-def lt2_requests(data: Path, last: int = 14) -> list[dict[str, Any]]:
+LT2_REQUEST_DAYS = 14  # the request table's window (the page says so)
+
+
+def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any]]:
     """The LT-FWD-02 request journal per UTC date (trial and study share it, prereg 9.1): the requests recorded
     before they were sent, by kind; responses that were not HTTP 200, were rate limited, failed or cannot be read;
     and requests with no response record. Counts only: no response body or value is read."""
@@ -654,7 +680,9 @@ def _study_html(s: dict[str, Any], code_commit: str, spec: Spec) -> list[str]:
 
 
 def _requests_html(reqs: list[dict[str, Any]]) -> list[str]:
-    parts = [f"<h2>LT-FWD-02 requests (UTC day, budget {LT2_DAY_BUDGET}; trial and study share it)</h2>"]
+    parts = [f"<h2>LT-FWD-02 requests (UTC day, budget {LT2_DAY_BUDGET}; trial and study share it)</h2>",
+             f"<p class='muted'>The latest {LT2_REQUEST_DAYS} UTC dates with request records; older dates are not "
+             "shown.</p>"]
     if not reqs:
         return parts + ["<p class='muted'>No request records.</p>"]
     parts.append("<table><tr><th>UTC date</th><th>requests</th><th>by kind</th><th>not ok responses</th>"
@@ -675,8 +703,11 @@ def _norm(p: str | Path) -> str:
 
 def _out_ok(out: Path, data: Path, mirror: Path | None) -> bool:
     """The page goes under C:/mltmp, never into the data folder or the mirror, and never through a link at its
-    own path."""
+    own path or in any folder above it."""
     if os.path.islink(out) or (os.path.lexists(out) and not os.path.isfile(out)):
+        return False
+    # nor through a linked folder on the way (a symlink or a Windows junction in any parent, PR #93 review 2)
+    if any(os.path.islink(a) or os.path.isjunction(a) for a in (out.parent, *out.parent.parents)):
         return False
     o = _norm(out.parent)
     return o.startswith(OUT_ROOT) and not o.startswith(_norm(data)) \

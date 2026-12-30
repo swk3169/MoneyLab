@@ -38,7 +38,7 @@ def _cell(key: str) -> dict:
 
 
 def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema,
-              confirmation_code: str | None = None) -> dict[str, str]:
+              confirmation_code: str | None = None, break_check: bool = False) -> dict[str, str]:
     """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC)."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T02:20:04.000000Z"
@@ -67,7 +67,12 @@ def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.s
     runs = [[end_rel, run_rel]]
     if confirmation_code is not None:  # a committed risk confirmation run beside the daily run
         cstamp = f"{ymd}T022004500000Z"
-        crun = {**run, "kind": "risk_confirmation", "code_commit": confirmation_code, "run_utc": f"{d}T02:20:04.500000Z"}
+        qrel = f"{TRIAL2}/quality/{d}/recheck_{cstamp}.json"  # its check record, with the record's inputs
+        qsha = _w(data / qrel, json.dumps({"inputs": inputs}))
+        if break_check:
+            _w(data / qrel, json.dumps({"inputs": []}) + " ")  # changed after the run named it
+        crun = {**run, "kind": "risk_confirmation", "code_commit": confirmation_code,
+                "run_utc": f"{d}T02:20:04.500000Z", "check_file": {"file": qrel, "sha256": qsha}}
         crel, cend = f"{TRIAL2}/records/{d}/run_{cstamp}.json", f"{TRIAL2}/records/{d}/end_state_{cstamp}.json"
         csha = _w(data / crel, json.dumps(crun))
         cesha = _w(data / cend, json.dumps({"study": "LT-FWD-02", "run_file": crel, "run_sha256": csha,
@@ -132,6 +137,30 @@ def test_a_committed_risk_confirmation_by_another_commit_is_flagged(data):
     assert len(day.runs) == 2 and any(r.startswith("risk_confirmation cccccccc") for r in day.runs)
     make_day2(data, "2026-12-31", confirmation_code=CODE2)
     assert _collect(data)["days"][1].why_not == []  # the same commit: fine
+
+
+def test_a_risk_confirmation_with_a_changed_check_record_commits_nothing(data):
+    make_day2(data, "2026-12-30", confirmation_code=CODE2, break_check=True)  # review 2 MINOR 1
+    s = _collect(data)
+    assert any("missing or changed check record" in p for p in s["commit_problems"])
+    assert "hash problems" not in s["days"][0].why_not and s["days"][0].why_not  # the marker has a problem
+
+
+def test_a_risk_confirmation_whose_input_pull_changed_commits_nothing(data):
+    make_day2(data, "2026-12-30", confirmation_code=CODE2)
+    pull = data / "raw/upbit/lt_fwd_02_candles/day_KRW-BTC_20261230T022000000000Z/pull.json"
+    pull.write_bytes(pull.read_bytes() + b" ")
+    assert any("missing or changed check record" in p for p in _collect(data)["commit_problems"])
+
+
+def test_a_page_is_refused_under_a_linked_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(dash, "OUT_ROOT", dash._norm(tmp_path))
+    linked = tmp_path / "linked"
+    (linked / "sub").mkdir(parents=True)
+    real_isjunction = dash.os.path.isjunction
+    monkeypatch.setattr(dash.os.path, "isjunction", lambda p: Path(p) == linked or real_isjunction(p))
+    assert not dash._out_ok(linked / "sub" / "index.html", tmp_path / "data", None)  # review 2 MAJOR
+    assert dash._out_ok(tmp_path / "plain" / "index.html", tmp_path / "data", None)
 
 
 def test_the_lt1_page_keeps_checking_only_its_daily_runs_commit():
@@ -212,7 +241,7 @@ def test_the_page_shows_the_lt2_panel_with_statuses_only(data):
     assert "LT-FWD-02 operations" in page and "<h2>LT-FWD-02 trial</h2>" in page
     assert "Hash mirror: not set" in page and ">not set</td>" in page
     assert "<th>DDC progress</th>" in page and "<th>checks</th>" in page and "Readiness days" not in page
-    assert "1 of 40" in page and "snapshot 1" in page
+    assert "1 of 40" in page and "snapshot 1" in page and "The latest 14 UTC dates" in page
     assert SECRET not in page and "equity" not in page and "best_ask" not in page
     without = dash.render(lt1, now=datetime(2026, 12, 30, 3, 0, tzinfo=UTC), code_commit=dash.DEFAULT_CODE)
     assert "LT-FWD-02" not in without  # the LT-FWD-01 page is unchanged without the panel
