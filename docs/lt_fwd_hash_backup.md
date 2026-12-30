@@ -252,6 +252,13 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   - clone이 다른 git 저장소 안에 있다(위 폴더에 `.git`이 있거나 위 폴더가 저장소 폴더. 다른 스터디 clone의 작업
     폴더·`.git`·bare 저장소 안에 둔 clone 포함, 리뷰 5): 세 명령 모두 잠금과 쓰기 전에 종료 2로 멈춘다. §8.2의
     clone 위치(`C:\MoneyLab-evidence`, `C:\MoneyLab-evidence-02`)는 해당하지 않는다.
+  - `.git` 안 어디에든 링크·junction이 있거나, `objects\`·`lt_fwd_backup_tmp\` 밖의 파일에 이름이 둘 이상(hard
+    link)이면 멈춘다(종료 2, git이 쓰기 전. 리뷰 6: git의 reflog 덧붙이기가 다른 clone에 닿지 않게). 실제
+    `C:\MoneyLab-evidence\.git`은 이 검사를 통과한다(읽기 전용으로 확인, 2026-12-30).
+  - `.git\lt_fwd_backup_tmp`의 정리는 이 도구가 만드는 꼴의 이름(`<숫자>_<영소문자·숫자>`의 일반 파일)만 지우고, 다른 것이
+    하나라도 있으면 아무것도 지우지 않고 멈춘다(리뷰 6).
+  - `--remote` 파일도 경로에 링크가 없고 어떤 git 저장소 안에도 없어야 하며, 아니면 열기 전에 멈춘다(리뷰 6).
+    §3의 `.cmd`는 `%WORK%`(저장소 밖)에 쓰므로 해당하지 않는다.
   - 상태 파일(`.git\lt_fwd_backup_pending`·`verified`)도 새 이름의 새 임시 파일(생성 전용)에 써서 이름을 바꾼다.
     전에는 고정 이름 `…​.tmp`를 열어 덮어썼다(리뷰 5). 상태 파일의 내용은 같다.
   - LT-FWD-02 문서(표시·hash 파일·intent)의 `runs`와 `files[].path`는 LT-FWD-02 기록기가 쓰는 경로

@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import ModuleType
@@ -566,8 +567,93 @@ def test_a_full_cycle_with_links_at_the_old_state_names_keeps_the_other_clone(tm
         os.link(e1.clone / "README.md", e2.clone / ".git" / name)
     before = _clone_bytes(e1.clone)
     e2.lt2("lt_fwd_02-trial", "2026-12-31")
-    assert e2.cycle() == 0
+    # since review 6 a second name of any .git file outside objects/ stops the run before any write (and the
+    # unit test above shows the state writer itself never writes through such a link)
+    assert e2.prepare() == 2
+    assert e2.plan.read_text() == "stop\n"
     assert _clone_bytes(e1.clone) == before
+
+
+def _dir_link(target: Path, link: Path) -> None:
+    """A junction on Windows (no privilege needed), a symbolic link elsewhere."""
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+@pytest.mark.parametrize("what", ["bare-repo", "foreign-file"])
+def test_the_temporary_folder_is_cleaned_only_of_the_tool_s_own_copies(tmp_path: Path, what: str) -> None:
+    """Review 6 MAJOR: .git/lt_fwd_backup_tmp holding a bare repository, or a file this tool did not make
+    (another clone's README). prepare stops (2) and removes nothing."""
+    e1, e2 = _two_clones(tmp_path)
+    tmpdir = e2.clone / ".git" / "lt_fwd_backup_tmp"
+    tmpdir.mkdir(exist_ok=True)
+    if what == "bare-repo":
+        _git(None, "init", "-q", "--bare", str(tmpdir))
+    else:
+        (tmpdir / "README.md").write_bytes(e1.clone.joinpath("README.md").read_bytes())
+    leftover = tmpdir / f"123_{'0' * 16}"
+    leftover.write_bytes(b"tool copy\n")
+    before = _clone_bytes(tmpdir)
+    e2.lt2("lt_fwd_02-trial", "2026-12-31")
+    assert e2.prepare() == 2
+    assert e2.plan.read_text() == "stop\n"
+    assert _clone_bytes(tmpdir) == before
+
+
+def test_the_tool_s_own_leftover_copies_are_still_cleaned(tmp_path: Path) -> None:
+    e = Env(tmp_path, study="LT-FWD-02")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    tmpdir = e.clone / ".git" / "lt_fwd_backup_tmp"
+    tmpdir.mkdir(exist_ok=True)
+    (tmpdir / f"4242_{'a' * 16}").write_bytes(b"left by a killed run\n")
+    e.lt2("lt_fwd_02-trial", "2026-12-30")
+    assert e.cycle() == 0
+    assert list(tmpdir.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["junction-logs", "hardlink-reflog"])
+def test_git_metadata_reaching_the_other_clone_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], how: str) -> None:
+    """Review 6 MAJOR: LT-FWD-02's .git/logs is a junction to LT-FWD-01's, or its reflog a hard link to
+    LT-FWD-01's. git commit would append there; the tool stops before any git write and LT-FWD-01 keeps every
+    byte."""
+    e1, e2 = _two_clones(tmp_path)
+    logs2, logs1 = e2.clone / ".git" / "logs", e1.clone / ".git" / "logs"
+    if how == "junction-logs":
+        shutil.rmtree(logs2)
+        _dir_link(logs1, logs2)
+    else:
+        (logs2 / "HEAD").unlink()
+        os.link(logs1 / "HEAD", logs2 / "HEAD")
+    before = _clone_bytes(e1.clone)
+    e2.lt2("lt_fwd_02-trial", "2026-12-31")
+    capsys.readouterr()
+    assert e2.prepare() == 2
+    assert "refused" in capsys.readouterr().out
+    assert e2.confirm("a" * 40) == 2
+    assert _clone_bytes(e1.clone) == before
+
+
+@pytest.mark.parametrize("cmd", ["prepare", "confirm"])
+def test_a_remote_file_inside_a_repository_is_never_opened(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, cmd: str) -> None:
+    """Review 6 MINOR: --remote naming a file of the other clone (.git/HEAD) or of a bare repository (config) is
+    refused before it is read."""
+    e1, e2 = _two_clones(tmp_path)
+    opened: list[str] = []
+    real = hb.read_regular
+    monkeypatch.setattr(hb, "read_regular", lambda p: opened.append(str(p)) or real(p))
+    for remote in (e1.clone / ".git" / "HEAD", e1.bare / "config", e1.clone / "README.md"):
+        capsys.readouterr()
+        args = (["prepare", "--data-dir", str(e2.data), "--mirror", str(e2.mirror), "--clone", str(e2.clone),
+                 "--remote", str(remote), *e2.run_args()] if cmd == "prepare" else
+                ["confirm", "--clone", str(e2.clone), "--remote", str(remote), "--sha", "a" * 40])
+        assert e2.main(*args) == 2, remote
+        assert "--remote is inside a git repository" in capsys.readouterr().out, remote
+    assert not [p for p in opened if "s1" in Path(p).parts]
 
 
 def test_unknown_study_is_refused(tmp_path: Path) -> None:

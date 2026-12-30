@@ -563,12 +563,33 @@ def check_config(git: Git) -> None:
             raise Stop(f"the clone's config sets {key} to an unexpected value; refused")
 
 
+def check_git_tree(dot: Path) -> None:
+    """Review 6: git's own writes (reflog appends, refs, index, objects) stay inside this clone. No entry anywhere
+    under .git is a link or junction, and no file outside objects/ (objects are never rewritten; a local clone
+    shares them by hard link) and the tool's temporary folder has a second name (a hard link to a file elsewhere
+    would receive git's appends)."""
+    stack = [dot]
+    while stack:
+        d = stack.pop()
+        for e in _entries(d):
+            p = Path(e.path)
+            st = os.lstat(p)
+            rel = p.relative_to(dot).as_posix()
+            if _is_link(st):
+                raise Stop(f".git/{rel} is a link or reparse point; refused")
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(p)
+            elif st.st_nlink > 1 and rel.split("/")[0] not in ("objects", "lt_fwd_backup_tmp"):
+                raise Stop(f".git/{rel} has another name (a hard link); refused")
+
+
 def check_clone(clone: Path) -> Git:
     """The clone is a plain repository on branch main with nothing that could make git show one thing and send
     another (replacement refs, grafts, a shallow or borrowed object store), run code (hooks, filters) or reach a
     network (lazy fetch of a partial clone)."""
     check_dot(clone)
     dot = clone / ".git"
+    check_git_tree(dot)
     for name in ("info/grafts", "shallow", "objects/info/alternates", "objects/info/http-alternates",
                  "info/attributes", "config.worktree", "commondir", "lt_fwd_no_hooks"):
         if os.path.lexists(dot / name):
@@ -588,8 +609,13 @@ def check_clone(clone: Path) -> Git:
 
 
 def parse_remote(path: Path) -> str | None:
-    """`git ls-remote origin refs/heads/main` output: empty (no branch yet) or exactly one line for main."""
-    text = read_regular(path).decode("ascii", errors="strict").replace("\r\n", "\n")
+    """`git ls-remote origin refs/heads/main` output: empty (no branch yet) or exactly one line for main. The file
+    lies outside every git repository, with no link on its path (review 6: no file of a clone or a bare repository
+    is ever opened, even to read)."""
+    p = Path(os.path.abspath(path))
+    check_chain(p)
+    _outside_repos(p.parent, "--remote")
+    text = read_regular(p).decode("ascii", errors="strict").replace("\r\n", "\n")
     if text.strip() == "":
         return None
     lines = text.strip("\n").split("\n")
@@ -768,15 +794,27 @@ def place(clone: Path, rel: str, data: bytes) -> None:
         os.remove(tmp)
 
 
+# place() names its copies <pid>_<16 hex>; the form is kept loose (digits, underscore, lower-case letters or digits)
+# so that copies of earlier tool versions are still cleaned, while no file a repository holds (HEAD, config,
+# description, packed-refs, README.md, ...) matches
+TMP_NAME_RE = re.compile(r"\d+_[0-9a-z]+")
+
+
 def clean_tmp(clone: Path) -> None:
     tmpdir = clone / ".git" / "lt_fwd_backup_tmp"
     if os.path.lexists(tmpdir):
         st = os.lstat(tmpdir)
         if _is_link(st) or not stat.S_ISDIR(st.st_mode):
             raise Stop(".git/lt_fwd_backup_tmp is not a plain folder")
-        for e in _entries(tmpdir):
-            if e.is_file(follow_symlinks=False):
-                os.remove(e.path)  # this tool's own unfinished temporary copies
+        # review 6: only this tool's own unfinished temporary copies (place: <pid>_<16 hex>, regular files), and
+        # nothing at all if anything else is there (a repository or another clone placed in the folder)
+        entries = _entries(tmpdir)
+        for e in entries:
+            est = os.lstat(e.path)
+            if not TMP_NAME_RE.fullmatch(e.name) or _is_link(est) or not stat.S_ISREG(est.st_mode):
+                raise Stop(f".git/lt_fwd_backup_tmp holds {e.name!r}, which this tool did not make; refused")
+        for e in entries:
+            os.remove(e.path)
 
 
 def clear_stale_git_locks(clone: Path, log: list[str], now: float | None = None) -> None:
@@ -932,6 +970,13 @@ def _git_dir_like(d: Path) -> bool:
     return os.path.isfile(d / "HEAD") and os.path.isdir(d / "objects") and os.path.isdir(d / "refs")
 
 
+def _outside_repos(d: Path, what: str) -> None:
+    """d and every folder above it hold no `.git` and are no repository folder."""
+    for anc in (d, *d.parents):
+        if os.path.lexists(anc / ".git") or _git_dir_like(anc):
+            raise Stop(f"{what} is inside a git repository ({anc}); use a new folder outside every clone")
+
+
 def run_plan_path(run_dir: Path) -> Path:
     """The plan file of this run (PR #97 redesign after review 4): the tool takes a run folder, not a file path, and
     creates <run folder>/plan.txt itself as a new file. The folder must exist, hold no link or junction on its path
@@ -942,9 +987,7 @@ def run_plan_path(run_dir: Path) -> Path:
     check_chain(d)
     if not stat.S_ISDIR(os.lstat(d).st_mode):
         raise Stop("--run-dir is not a folder")
-    for anc in (d, *d.parents):
-        if os.path.lexists(anc / ".git") or _git_dir_like(anc):
-            raise Stop(f"--run-dir is inside a git repository ({anc}); use a new folder outside every clone")
+    _outside_repos(d, "--run-dir")
     plan = d / PLAN_NAME
     if os.path.lexists(plan):
         raise Stop(f"--run-dir already holds {PLAN_NAME}; use a new folder for each run")
