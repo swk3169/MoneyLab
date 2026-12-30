@@ -34,18 +34,19 @@ OLD_README = (b"# moneylab-lt-fwd-evidence\n\n"
 OLD_LAYOUT = (r"(lt_fwd_01\-trial|lt_fwd_01)/(?:hashes/(\d{4}-\d{2}-\d{2})/((?:published|daily_hashes)_\d{8}T\d{12}Z"
               r"\.json)|intents/(intent_\d{8}T\d{12}Z\.json))")
 OLD_MANIFEST = r"processed/(lt_fwd_01\-trial|lt_fwd_01)/hashes/(\d{4}-\d{2}-\d{2})/(daily_hashes_\d{8}T\d{12}Z\.json)"
-# _lt1_run below, run with the module at main bdaf29c (before this change): the evidence tree pushed and what the
-# three runs print (the module path line left out)
+# _lt1_run below, run with the module at main bdaf29c (before this change): the evidence tree pushed, what each run
+# prints (module path as <module>, commit ids as <sha>), the exit codes and the commit messages
 GOLDEN_TREE = "43b5c2eb959d509b619e7b1c2549dcd1521c582a"
-GOLDEN_OUT = [["root commit <sha>"],
-              ["selected 9 files, 9 new, 0 intents without a marker yet; plan: push <sha>", "confirmed <sha>"],
-              ["selected 9 files, 0 new, 0 intents without a marker yet; plan: none"],
-              ["selected 12 files, 3 new, 0 intents without a marker yet; plan: push <sha>",
+M = "module <module>"
+GOLDEN_OUT = [[M, "root commit <sha>"],
+              [M, "selected 9 files, 9 new, 0 intents without a marker yet; plan: push <sha>", M, "confirmed <sha>"],
+              [M, "selected 9 files, 0 new, 0 intents without a marker yet; plan: none"],
+              [M, "selected 12 files, 3 new, 0 intents without a marker yet; plan: push <sha>",
                "lt_fwd_01-trial/hashes/2026-12-28/published_20261228T011013654321Z.json: Expecting property name "
                "enclosed in double quotes: line 1 column 2 (char 1); skipped",
-               "confirmed <sha>"],
-              ["another backup run holds the lock; skipped"],
-              ["STOP: ls-remote output is not one line for refs/heads/main"]]
+               M, "confirmed <sha>"],
+              [M, "another backup run holds the lock; skipped"],
+              [M, "STOP: ls-remote output is not one line for refs/heads/main"]]
 GOLDEN_CODES = [0, 0, 0, 3, 4, 2]
 GOLDEN_MESSAGES = ["lt-fwd-hash-backup: 3 files", "lt-fwd-hash-backup: 9 files", "lt-fwd-hash-backup: root"]
 
@@ -153,9 +154,11 @@ class Env:
 
 
 def _printed(capsys: pytest.CaptureFixture[str]) -> list[str]:
-    """What a run printed, without the module path line and with commit ids (they hold the commit time) as <sha>."""
+    """What a run printed, with the module path (it differs between checkouts) as <module> and commit ids (they
+    hold the commit time) as <sha>."""
     lines = capsys.readouterr().out.splitlines()
-    return [re.sub(r"\b[0-9a-f]{40}\b", "<sha>", ln) for ln in lines if not ln.startswith("module ")]
+    lines = ["module <module>" if ln.startswith("module ") else ln for ln in lines]
+    return [re.sub(r"\b[0-9a-f]{40}\b", "<sha>", ln) for ln in lines]
 
 
 def _lt1_run(tmp: Path, capsys: pytest.CaptureFixture[str], mod: ModuleType,
@@ -364,6 +367,58 @@ def test_plan_file_inside_the_clone_is_refused_before_any_write(tmp_path: Path, 
         assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
                       "--remote", str(e.remote_file), "--out", str(out), study=study) == 2
         assert _clone_bytes(e.clone) == before
+
+
+@pytest.mark.parametrize("run_as", ["", "LT-FWD-02"])
+def test_a_link_at_the_old_temporary_plan_path_is_never_written_through(tmp_path: Path, run_as: str) -> None:
+    """Review 3: a hard link left next to --out (at the earlier fixed name plan.txt.tmp) to a file of the other
+    study's clone. The plan goes through a new file under a fresh name, so the linked file keeps its bytes."""
+    e = Env(tmp_path, study="LT-FWD-01")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt1("lt_fwd_01-trial", "2026-12-30")
+    assert e.cycle() == 0
+    os.link(e.clone / "README.md", e.plan.with_name(e.plan.name + ".tmp"))
+    before = _clone_bytes(e.clone)
+    e.ls_remote()
+    assert e.main("prepare", "--data-dir", str(e.data), "--mirror", str(e.mirror), "--clone", str(e.clone),
+                  "--remote", str(e.remote_file), "--out", str(e.plan), study=run_as) in (0, 2)
+    assert _clone_bytes(e.clone) == before
+    assert not [p for p in e.plan.parent.iterdir() if p.name.startswith("plan.txt.") and p.name != "plan.txt.tmp"]
+
+
+def test_write_plan_never_opens_an_existing_file(tmp_path: Path) -> None:
+    out = tmp_path / "plan.txt"
+    target = tmp_path / "other.txt"
+    target.write_bytes(b"keep\n")
+    out.with_name("plan.txt.tmp").hardlink_to(target)
+    out.hardlink_to(target)
+    hb.write_plan(out, "stop\n")
+    assert out.read_bytes() == b"stop\n" and target.read_bytes() == b"keep\n"
+
+
+@pytest.mark.parametrize("run_as", ["", "LT-FWD-02"])
+def test_init_root_on_a_clone_that_lost_its_main_ref_changes_nothing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], run_as: str) -> None:
+    """Review 3: no commit on main, but files, refs and backup state remain. init-root of either study stops
+    before the tool lock and the git-lock cleanup."""
+    e = Env(tmp_path, study="")
+    assert e.main("init-root", "--clone", str(e.clone)) == 0
+    e.lt1("lt_fwd_01-trial", "2026-12-30")
+    assert e.cycle() == 0
+    _git(e.clone, "update-ref", "-d", "refs/heads/main")
+    _stale_git_lock(e.clone)
+    before = _clone_bytes(e.clone)
+    capsys.readouterr()
+    assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
+    assert "the clone is not empty" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
+    for p in sorted(e.clone.iterdir()):  # worktree files gone too: the refs and the state still stop it
+        if p.name != ".git":
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+    before = _clone_bytes(e.clone)
+    assert e.main("init-root", "--clone", str(e.clone), study=run_as) == 2
+    assert "refs but no commit on main" in capsys.readouterr().out
+    assert _clone_bytes(e.clone) == before
 
 
 def test_init_root_on_an_existing_clone_stops_even_while_a_run_holds_the_lock(tmp_path: Path) -> None:

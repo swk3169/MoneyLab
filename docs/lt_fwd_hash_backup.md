@@ -237,8 +237,12 @@ MINOR: N1 실제 달력 날짜·시각만(`test_impossible_times_are_refused`), 
   - clone에 main의 commit이 없다(루트 commit 전이거나 main ref를 잃음): `prepare`는 전에도 같은 문구로 멈췄지만
     잠금과 git 잠금 정리 뒤였다. 이제는 그 전에 멈춘다. `confirm`은 전에는 main 없이도 대기 commit을 확인할 수
     있었다. 이제는 멈춘다(어느 스터디의 clone인지 알 수 없다, 리뷰 2).
-  - commit이 있는 clone에 `init-root`: 전에는 잠금을 잡고(다른 실행이 쥐었으면 종료 4) 오래된 git 잠금을 지운 뒤
-    (로그 한 줄) 멈췄다. 이제는 잠금과 정리 전에 종료 2로 멈춘다.
+  - 무엇이든 든 clone에 `init-root`(commit, 작업 폴더 파일, ref, `pending`/`verified` 상태 중 하나라도 있음. main
+    ref를 잃은 clone 포함, 리뷰 3): 전에는 잠금을 잡고(다른 실행이 쥐었으면 종료 4) 오래된 git 잠금을 지운 뒤(로그 한
+    줄) 멈췄다. 이제는 잠금과 정리 전에 종료 2로 멈춘다. 처음 설정(빈 저장소의 새 clone)은 그대로 된다.
+  - 계획 파일은 늘 새 이름의 새 임시 파일(`plan.txt.<16진 16자>.tmp`, 생성 전용)로 쓴 뒤 `--out`으로 이름을 바꾼다.
+    전에는 고정 이름 `plan.txt.tmp`를 열어 덮어썼으므로, 그 자리에 다른 파일로 이어진 링크가 있으면 그 파일이
+    바뀔 수 있었다(리뷰 3). 계획 파일의 내용은 같다.
   - `prepare --out`이 clone 안이다: 이제 거부한다(종료 2, 계획 파일을 쓰지 않는다). §3의 `.cmd`는 clone 밖의
     `%WORK%`에 쓰므로 해당하지 않는다.
 - LT-FWD-02 실행은 로그에 `study LT-FWD-02` 줄을 더 쓴다(LT-FWD-01 출력은 그대로).

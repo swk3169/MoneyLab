@@ -993,10 +993,26 @@ def _raw_diff_cached(git: Git) -> list[str]:
 
 
 def write_plan(out: Path, text: str) -> None:
-    tmp = out.with_name(out.name + ".tmp")
-    with open(tmp, "w", encoding="ascii", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, out)
+    """Through a new file (review 3: create-new under a fresh name, so an existing file or a link left at the
+    temporary path is never opened or truncated), then renamed over `out` (a rename replaces the directory entry,
+    never the bytes of a file a link at `out` named)."""
+    data = text.encode("ascii")
+    for _ in range(8):
+        tmp = out.with_name(f"{out.name}.{os.urandom(8).hex()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, out)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
+        return
+    raise Stop(f"cannot create a new temporary plan file next to {out}")
 
 
 def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Profile = LT1) -> int:
@@ -1025,8 +1041,19 @@ def confirm(clone: Path, remote_file: Path, sha: str, log: list[str], prof: Prof
 
 def init_root(clone: Path, log: list[str], prof: Profile = LT1) -> int:
     check_dot(clone)
-    if check_clone(clone).head() is not None:  # before the lock and the git-lock cleanup: an existing clone of
-        raise Stop("the clone already has commits")  # either study is left as it was
+    # before the tool lock and the git-lock cleanup (reviews 2, 3): a clone that holds anything already, of either
+    # study and even one that lost its main ref, is left exactly as it was
+    git = check_clone(clone)
+    if git.head() is not None:
+        raise Stop("the clone already has commits")
+    names = {e.name for e in _entries(clone)} - {".git"}
+    if names:
+        raise Stop(f"the clone is not empty: {sorted(names)}")
+    if git.out("for-each-ref", "--format=%(refname)").strip():
+        raise Stop("the clone has refs but no commit on main (a clone that lost its main ref?); refused")
+    held = [n for n in ("pending", "verified") if os.path.lexists(_state(clone, n))]
+    if held:
+        raise Stop(f"the clone holds backup state {held}; refused")
     with ToolLock(clone):
         git = check_clone(clone)
         clear_stale_git_locks(clone, log)
