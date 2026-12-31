@@ -13,8 +13,8 @@ SOURCE_REFERENCE: 공개 X 게시물(KKOMABOT, 2026-12-31 00:01 UTC 게시, 2027
 ## 1. 검토 결론
 
 - 게시물은 매매 전략이 아니라 AI 코딩 에이전트용 skill·hook 묶음 4개(gstack, superpowers, ECC, awesome-copilot)를 "출시 전 점검 조합"으로 소개한 목록이다. 수익률·위험·비용 추정과는 관계가 없다.
-- 이 주제는 저장소에 이미 있다. `ML-CTX-008`과 `SRC-008`이 ECC를 포함한 AI 개발 도구 11개를 검토해 일괄 도입을 기각하고 "도구 1개 추가 A/B, 읽기 전용 검토 먼저" 절차를 정했고, `SRC-010`은 GitHub 인기 순위를 도입 근거로 쓰지 않는다고 정했다(4절).
-- 새로 기록할 가치는 두 가지다. (1) gstack과 ECC의 hook 설치는 사용자 전역 Claude Code 설정(`~/.claude/settings.json`)을 바꾸는데, MoneyLab guard는 그 경로 수정을 막는다. 즉 도입은 도구 선택이 아니라 보호된 규칙·설정 변경이다(5.1절). (2) gstack이 공개한 "과거 명령 재생으로 위험 명령 차단기의 놓침·오탐을 세는" 측정 방식은 MoneyLab guard 점검에도 참고가 된다(5.2절).
+- 이 주제는 저장소에 이미 있다. `ML-CTX-008`이 ECC를 포함한 AI 개발 도구 11개를 미검증 후보로 기록했고(승인된 변경 없음), `SRC-008`이 일괄 도입을 기각하고 "도구 1개 추가 A/B, 읽기 전용 검토 먼저" 절차를 정했으며, `SRC-010`은 GitHub 인기 순위를 도입 근거로 쓰지 않는다고 정했다(4절).
+- 새로 기록할 가치는 두 가지다. (1) gstack과 ECC의 hook 설치는 사용자 전역 Claude Code 설정(`~/.claude/settings.json`)을 바꾸는데, MoneyLab 설정과 guard는 그 경로의 직접 편집을 막는다(설치 스크립트 안의 쓰기까지 막힌다는 보장은 없다). 즉 도입은 도구 선택이 아니라 보호된 설정 변경이다(5.1절). (2) gstack이 공개한 "과거 명령 재생으로 위험 명령 차단기의 놓침·오탐을 세는" 측정 방식은 MoneyLab guard 점검에도 참고가 된다(5.2절).
 - 게시물의 "코드만 주면 리뷰부터 QA까지 한 흐름으로 점검됨"은 근거가 없다. 네 저장소는 서로 독립 프로젝트이며 함께 쓰도록 연결된 흐름은 확인되지 않았다(3절).
 - 판단: `REFERENCE_ONLY`, 측정 방식 후보 1개만 `DEFER`(6절). 운영 규칙 v3, guard, 설정을 바꿀 근거가 없다.
 
@@ -52,7 +52,7 @@ SOURCE_REFERENCE: 공개 X 게시물(KKOMABOT, 2026-12-31 00:01 UTC 게시, 2027
 
 | 게시물 항목 | 저장소에 있는 것 | 근거 문서 | 차이 |
 |---|---|---|---|
-| 도구 묶음 도입 | AI 개발 도구 11개 검토, 일괄 설치 기각, 도구 1개 추가 A/B, 기본 권한 read-only | `docs/context/ML-CTX-008.md`, `docs/research-intake/2026-11-06/reports/SRC-008_AI_DEVELOPER_TOOLS_EVALUATION.md` | ECC는 이미 후보였고 `DEFER`. gstack·superpowers·awesome-copilot은 새 이름이지만 같은 절차가 적용됨 |
+| 도구 묶음 도입 | `ML-CTX-008`: 11개 미검증 후보 기록(승인된 변경 없음). `SRC-008`: 일괄 설치 기각, 도구 1개 추가 A/B, 기본 권한 read-only | `docs/context/ML-CTX-008.md`, `docs/research-intake/2026-11-06/reports/SRC-008_AI_DEVELOPER_TOOLS_EVALUATION.md` | ECC는 이미 후보였고 `DEFER`. gstack·superpowers·awesome-copilot은 새 이름이지만 같은 절차가 적용됨 |
 | 인기·추천 목록 | 인기 순위는 근거가 아님, 보안·라이선스·데이터 경계 필수 통과 | `SRC-010_AI_TOOL_TRENDS_AND_SELECTION.md` | 같은 결론 |
 | 위험 명령 차단 | fail-closed PreToolUse guard(Bash/PowerShell/Write/Edit/Read/Grep), 알려진 공백은 strict xfail 시험으로 관리 | `.claude/hooks/guard.py`, `.claude/settings.json`, `tests/test_agent_guard.py` | MoneyLab guard가 더 넓다(파일 도구·사전등록 동결·merge 경로까지). gstack guard는 무인 실행에서 대부분 경고로 바뀜 |
 | 리뷰·QA | 실행 세션 구현, Codex가 정확한 head를 새로 검토, `agent_merge` G1–G5와 Windows CI `pytest` | `CLAUDE.md`(운영 규칙 v3), `docs/agent_workflow.md`, `src/moneylab/ops/agent_merge.py` | 독립 검토가 이미 merge 조건. 추가 검토 묶음은 비용만 늘림 |
@@ -66,15 +66,15 @@ SOURCE_REFERENCE: 공개 X 게시물(KKOMABOT, 2026-12-31 00:01 UTC 게시, 2027
 ### 5.1 설치가 곧 보호된 설정 변경이다
 
 - gstack의 `./setup`과 ECC의 hook 설치는 사용자 전역 `~/.claude/settings.json`에 hook을 추가한다.
-- MoneyLab에서는 이 경로가 두 겹으로 막혀 있다. `.claude/settings.json`의 deny 목록이 `~/.claude/settings.json` 편집을 막고, `guard.py`의 `claude-settings` 규칙이 프로젝트 밖 `~/.claude/settings*.json`·`hooks/` 쓰기를 DENY한다.
+- MoneyLab에서는 이 경로가 두 겹으로 막혀 있다. `.claude/settings.json`의 deny 목록이 `~/.claude/settings.json` 편집을 막고, `guard.py`의 `claude-settings` 규칙이 프로젝트 밖 `~/.claude/settings*.json`·`hooks/` 쓰기를 DENY한다. 다만 `docs/agent_workflow.md`가 적듯 스크립트가 고르는 경로는 문자열 검사가 알 수 없으므로, 설치 스크립트의 부수 쓰기까지 막힌다는 보장은 없다.
 - 전역 hook을 하나 더 얹으면 MoneyLab guard와 같은 시점(PreToolUse)에 두 hook이 함께 돈다. 어느 쪽이 먼저 막는지, 두 규칙이 충돌할 때 어떻게 되는지는 시험되지 않았다.
-- 따라서 이런 묶음의 도입은 에이전트가 정할 일이 아니다. 설정·guard 변경은 사용자 결정이며, `SRC-008` 절차(도구 1개, 읽기 전용 검토 먼저)를 거친다.
+- 따라서 이런 묶음의 도입은 에이전트가 정할 일이 아니다. 사용자 전역 설정 변경과 guard 활성화(세션 루트로의 복사)는 사용자가 하고, 추적되는 guard·설정 파일 변경은 규칙 파일 PR로 같은 merge 게이트를 거치며, `SRC-008` 절차(도구 1개, 읽기 전용 검토 먼저)를 거친다.
 
 ### 5.2 차단기 측정 방식: 과거 명령 재생
 
 gstack은 과거 Bash 명령 254,322개를 차단기에 다시 넣어, 위험 명령을 몇 개 놓쳤는지와 무해 명령을 몇 개 잘못 멈췄는지를 셌다.
 
-MoneyLab guard는 규칙별 시험, 알려진 공백(strict xfail), 실제 오탐 사례를 계기로 한 개별 정정 작업(예: `docs/tasks/GUARD-PATHTOKEN-01`, 실제 호출 60건이 DENY된 것이 계기)이 있다. 그러나 명령 묶음 전체로 오탐·놓침 비율을 센 기록은 이번 검토에서 찾지 못했다. 같은 방식은 다음처럼 적용할 수 있다.
+MoneyLab guard는 규칙별 시험, 알려진 공백(strict xfail), 실제 오탐 사례를 계기로 한 개별 정정 작업(예: `docs/tasks/GUARD-PATHTOKEN-01`, DIAG 회차의 호출 60이 DENY된 것이 계기)이 있다. 그러나 명령 묶음 전체로 오탐·놓침 비율을 센 기록은 이번 검토에서 찾지 못했다. 같은 방식은 다음처럼 적용할 수 있다.
 
 - 입력: 이미 있는 세션 기록이나 시험 고정 자료의 명령 문자열. 새 데이터 수집은 하지 않는다.
 - 실행: guard 판정 함수만 오프라인으로 호출한다. 명령 자체는 실행하지 않는다.
@@ -82,7 +82,7 @@ MoneyLab guard는 규칙별 시험, 알려진 공백(strict xfail), 실제 오�
 
 제한:
 
-- 측정 결과로 guard를 약화하지 않는다. 오탐이 많다는 결과는 정책 변경 제안일 뿐이며, guard 변경은 G5 규칙 파일 변경이라 사용자 결정이다.
+- 측정 결과로 guard를 약화하지 않는다. 오탐이 많다는 결과는 정책 변경 제안일 뿐이며, guard 변경은 규칙 파일 PR로 merge 게이트를 거치고, 활성화는 사용자가 한다.
 - 세션 기록에 비밀값이 섞일 수 있으므로 입력 자료는 공개 저장소에 올리지 않는다.
 - gstack의 수치(놓침 18개, 오탐 0.39%)를 MoneyLab guard의 기준치로 쓰지 않는다. 명령 분포가 다르다.
 
