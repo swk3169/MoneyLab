@@ -169,7 +169,7 @@ Research status:
 | MC-V06 | Complete. **MIXED / DESIGN-INFORMATIVE.** The futility procedure was anti-conservative at the boundary (rejected more often than nominal) in the synthetic settings; the cause is unresolved, so its validity remains open. |
 | BT4 | **Design only** (BT4-DESIGN-01). Its readiness label READY_WITH_CAUTION refers to proceeding with that design work, not to live-trading readiness. No BT4 freeze or implementation has been performed. A post-hoc futility diagnostic record exists; it publishes no result values and is not a completed formal validation. |
 | v0.6 preregistration | Draft, not frozen. |
-| VT-M60 (volatility-targeted daily KRW-BTC) | Frozen 2026-12-19, judged once on its validation period: **NOT_MET**. Verdict recorded in `docs/research_lowturn_preregistration.md`. |
+| VT-M60 (volatility-targeted daily KRW-BTC) | Frozen 2026-12-19, judged once on its validation period: **NOT_MET**. Result record: `docs/research_vt_m60_result.md` (values as reported in `docs/research_lowturn_preregistration.md`). |
 | LT-FWD-01 (forward paper study) | Frozen preregistration; running since R 2026-12-27 (`docs/lt_fwd_01_readiness_record.md`). Interim reports at days 90/180/270 are report-only; final judgment at day 365. No results yet. |
 | LT-FWD-02 DDC-20 (forward paper study) | Frozen preregistration; trial run since 2026-12-29; study start not yet recorded (`docs/lt_fwd_02_study_start_prep.md`). |
 | Research reference snapshots (`docs/context/`, e.g. ML-CTX-016 to 019) | Reference only; their new candidates are not adopted, approved or implemented. |
