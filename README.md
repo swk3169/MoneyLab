@@ -118,7 +118,7 @@ flowchart TD
     RC --> EX["research_export"]
     EX --> V4["v0.4 pipeline<br/>one real session, reported REJECT"]
   end
-  subgraph BT["Backtest: PARTIAL / SYNTHETIC-ONLY"]
+  subgraph BT["Backtest engine BT-1 to BT-3e: PARTIAL / SYNTHETIC-ONLY"]
     REST["Public REST candles<br/>IMPLEMENTED"] --> CP["candles-pull and candles-verify<br/>IMPLEMENTED"]
     FX["Fixture candles"] --> BE["bars-export"]
     CP -. "real pulls refused before BT-5" .-> BE
@@ -189,14 +189,15 @@ Data collection may begin only after 2027-12-06. There are no study results and 
 ([idea note](docs/research-intake/2026-11-06/WALLET_INTELLIGENCE_IDEA.md)). It is not a verified signal or an
 implementation plan. Research reference snapshots in [docs/context](docs/context/README.md) (for example ML-CTX-016
 to ML-CTX-019: dashboard cases, exchange net-flow as a risk-control candidate, flow data sources, a backtest
-checklist review) are reference material only; nothing in them has been adopted, approved or implemented.
+checklist review) are reference material only. The new candidates and recommendations they propose have not been
+adopted, approved or implemented.
 
 ## Roadmap
 
 ```mermaid
 flowchart LR
-  P1["1. Research Foundation<br/>CURRENT"] --> P2["2. Strategy Discovery & Validation<br/>NOT STARTED ON REAL DATA"]
-  P2 --> P3["3. Replay & Paper Trading<br/>OFFLINE PARTS ONLY"]
+  P1["1. Research Foundation<br/>MOSTLY BUILT"] --> P2["2. Strategy Discovery & Validation<br/>CURRENT: VT-M60 NOT_MET, FORWARD STUDIES RUNNING"]
+  P2 --> P3["3. Replay & Paper Trading<br/>DAILY FORWARD PAPER RECORDING ONLY"]
   P3 --> P4["4. Restricted Live Trading<br/>NOT_IMPLEMENTED"]
   P4 --> P5["5. 24/7 Agentic Trading Operations<br/>NOT_IMPLEMENTED"]
 ```
@@ -266,7 +267,7 @@ Task → agent/ branch → Tests → PR → Windows CI + independent Codex revie
 
 Since operating rules v3 (PR #76, 2026-12-22), new work runs without Work Orders: the coding agent implements, tests and
 opens PRs, an independent reviewer checks each exact PR head, and only the merge gate merges. Some steps stay with the
-user (for example deleting data, opening a test split, changing a frozen preregistration, switching to paper or live
+user (for example deleting data, opening a test split outside `research-final`, changing a frozen preregistration, switching to paper or live
 trading), and some are never done under any approval (real orders, wallet connections, API keys, automated trading).
 Earlier work used immutable Work Orders and per-gate human authorization; those contracts remain in
 [docs/tasks](docs/tasks/README.md) as history.
