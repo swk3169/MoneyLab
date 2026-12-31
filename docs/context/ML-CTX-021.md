@@ -6,7 +6,7 @@ STATUS: REFERENCE_SNAPSHOT
 CLAIM_LABEL: EXTERNAL_CLAIM / DESIGN_PROPOSAL
 SOURCE_REFERENCE: 공개 X 게시물(0xCodez, 2026-12-30 게시, 2026-12-31 열람), 원 작성자 @poteto의 공개 X 게시물(2026-12-28~30, 제3자 공개 보관본으로 대조), pstack 소개 기사·발표 요약 기사(2026-09~11), 저장소 내부 문서(main ab63fc6)
 
-# ML-CTX-021 — 외부 글 검토: 에이전트 "소프트웨어 팩토리" 7단계(개발 공정)
+# ML-CTX-021 — 외부 글 검토: 에이전트 "소프트웨어 팩토리" 5단계(개발 공정)
 
 > 연구 참고 자료다. 사용자가 2026-12-31에 공유한 공개 X 게시물을 읽고, 그 글이 인용한 원 작성자의 게시물과 대조한 뒤 저장소의 기존 운영 규칙과 비교한 메모다. Work Order, 승인, 사전등록, knowledge record, 운영 규칙 변경, 거래 허가를 만들거나 대체하지 않는다. 글에 나온 도구를 clone·설치·실행하지 않았고, 가격·수익률 데이터를 받거나 분석하지 않았다. 게시물은 로그인 없이 읽기만 했다.
 
@@ -59,7 +59,7 @@ SOURCE_REFERENCE: 공개 X 게시물(0xCodez, 2026-12-30 게시, 2026-12-31 열�
 |---|---|---|---|
 | 1 DECIDE | 절대 규칙, 사전등록 계약(사전등록 전 가격 분석 금지 등), 목적·산출물·검증 기준 우선 | `CLAUDE.md`, `docs/agent_workflow.md`, `docs/context/ML-CTX-015.md` | 저장소는 판단 기준이 여러 문서에 흩어져 있다. 합치는 것은 이 메모의 범위 밖 |
 | 2 ENFORCE | guard hook 규칙과 strict xfail 공백 관리, 저장소 위생 시험, 사전등록 freeze check, G5 규칙 파일 | `.claude/hooks/guard.py`, `tests/test_agent_guard.py`, `tests/test_repo_hygiene.py`, `src/moneylab/ops/policy.py`, `src/moneylab/ops/freeze_check.py` | **변이 시험 없음**(5절) |
-| 3 SPLIT | 실행 세션 구현, Codex가 정확한 head를 새로 검토하고 `APPROVE`일 때만 merge, 같은 쟁점 3회 초과 시 사용자에게 멈춤 | `docs/agent_workflow.md`(운영 규칙 v3), `CLAUDE.md` | 구현은 1개. 블라인드 검토는 구현이 2개 이상일 때만 의미가 있다 |
+| 3 SPLIT | 실행 세션 구현, Codex가 정확한 head를 새로 검토하고 `APPROVE`일 때만 merge, 같은 실패가 2번 반복되면 멈춤(`CLAUDE.md`) | `docs/agent_workflow.md`(운영 규칙 v3), `CLAUDE.md` | 구현은 1개. 블라인드 검토는 구현이 2개 이상일 때만 의미가 있다 |
 | 4 LAND | merge는 `agent_merge` 하나로만, G1 깨끗한 checkout·G2 head 일치·G3 Windows CI `pytest`+freeze check·G4 Codex 판정·G5 금지 경로, `--match-head-commit` | `src/moneylab/ops/agent_merge.py`, `.github/workflows/ci-tests.yml` | 실행 환경이 Windows PC 하나이므로 3-OS 불필요. PR이 하루 몇 건이라 묶음·이분 탐색 불필요 |
 | 5 IMPROVE | 실패 기록 → 원인 가설 → 최소 변경 → 회귀 검증 → 독립 검토 → 새 버전, guard 약화 불채택 | `docs/context/ML-CTX-015.md` | 블라인드 A/B 비교는 없음(5절) |
 | 도구 도입 | 도구 1개 추가 A/B, 인기 순위는 근거 아님, 일괄 설치 기각 | `docs/research-intake/2026-11-06/reports/SRC-008_AI_DEVELOPER_TOOLS_EVALUATION.md`, `SRC-010_AI_TOOL_TRENDS_AND_SELECTION.md` | 같은 결론 |
@@ -98,7 +98,7 @@ MoneyLab에 그대로 적용하면 안 되는 이유:
 - 1인 프로젝트의 PR 수로는 과제 표본이 작아 A/B 차이를 구분할 수 없다.
 - 평가 실행마다 모델 호출 비용이 든다(`ML-CTX-006`의 순시스템 손익 관점).
 
-적용할 수 있는 범위는 작업 효율만 다루는 문서(예: 보고 형식, 요약 방식)로 한정된다. 안전·연구 무결성 규칙은 ML-CTX-015의 실패 기반 승격 절차와 사용자 결정으로만 바꾼다.
+적용할 수 있는 범위는 작업 효율만 다루는 문서(예: 보고 형식, 요약 방식)로 한정된다. 안전·연구 무결성 규칙은 이 방식으로 바꾸지 않기를 권한다. 그런 규칙의 실제 변경 절차는 `CLAUDE.md`와 `docs/agent_workflow.md`(운영 규칙 v3)가 정하며, ML-CTX-015의 실패 기반 승격 절차는 참고용이다.
 
 ## 6. 후보 상태
 
