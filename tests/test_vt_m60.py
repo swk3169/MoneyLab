@@ -1,6 +1,9 @@
 """VT-M60-01 development-sample implementation (backtest.vt_m60): synthetic bars only, offline."""
 
+import json
 import math
+import os
+import sys
 import statistics
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -696,3 +699,494 @@ def test_missing_bar_f_star_computes_no_crossing_diagnostics():
     assert len(f["grid"]) == 41 and len(f["unliquidated_reruns"]) == 41
     assert not any(r["determines_crossing"] for r in f["unliquidated_reruns"])
     assert "EXIT_BAR_MISSING" in f["liquidation_rule"] and f["liquidation_rule"] == vt.FSTAR_LIQUIDATION_RULE
+
+
+# --- judgment run (preregistration step 6) -----------------------------------------------------------------------
+
+def _judgment_checks():
+    out = {}
+    for iv, name, sha in vt.JUDGMENT_PULLS:
+        out[iv] = {"pull_dir_name": name, "pull_id": f"jid-{iv}", "verify_ok": True, "pull_json_sha256": sha,
+                   "interval": iv, "provenance": "real", "market": "KRW-BTC",
+                   "requested_start": vt.JUDGMENT_RANGE[0], "requested_end": vt.JUDGMENT_RANGE[1],
+                   "at_or_after_requested_end": 0, "excluded_out_of_range": 85}
+    return out
+
+
+def test_judgment_window_constants_follow_the_preregistration():
+    assert vt.JUDGMENT_FIRST_DAY + vt.DAY == vt.DEV_END  # decided 2024-04-01 00:02 (confirm delay), first fill in the window
+    assert vt.JUDGMENT_LAST_DAY + 3 * vt.DAY == vt.JUDGMENT_END == datetime(2026, 10, 3, tzinfo=UTC)
+    # the virtual exit (E0 time of LAST + 2 days) lies inside the window
+    assert vt.MEASURE.ref_time(vt.JUDGMENT_LAST_DAY + vt.DAY) <= vt.JUDGMENT_END
+
+
+def test_sample_end_bounds_every_series():
+    daily, hourly = series([100] * 10, start=vt.DEV_END - 5 * DAY)  # crosses DEV_END
+    with pytest.raises(LookAheadError):
+        vt.require_sample_end(daily, vt.DEV_END)
+    vt.require_sample_end(daily, vt.JUDGMENT_END)
+    late, _ = series([100] * 3, start=vt.JUDGMENT_END - DAY)  # reaches into the excluded window
+    with pytest.raises(LookAheadError):
+        vt.require_sample_end(late, vt.JUDGMENT_END)
+    with pytest.raises(vt.VtError):
+        vt.require_sample_end(daily, datetime(2025, 1, 1, tzinfo=UTC))
+    with pytest.raises(vt.VtError):
+        vt.VtConfig(START, START, Decimal(1), ZERO, sample_end=datetime(2025, 1, 1, tzinfo=UTC))
+
+
+def test_simulate_refuses_bars_after_dev_end_unless_the_judgment_end_is_set():
+    closes = geometric(90, daily=0.002)
+    start = vt.DEV_END - 70 * DAY
+    daily, hourly = series(closes, start=start)
+    first = start + 60 * DAY
+    last = first + 15 * DAY
+    tg = vt.compute_targets(daily, first, last, "fixed", None, Decimal(1))
+    with pytest.raises(LookAheadError):
+        vt.simulate_vt(daily, hourly, vt.VtConfig(first, last, Decimal(10_000_000), ZERO), tg)
+    run_ok = vt.simulate_vt(daily, hourly, vt.VtConfig(first, last, Decimal(10_000_000), ZERO,
+                                                       sample_end=vt.JUDGMENT_END), tg)
+    assert run_ok.terminal_ok
+
+
+def test_issue_judgment_permit_matches_the_step5_pulls(tmp_path):
+    permit = vt.issue_judgment_permit(_judgment_checks(), tmp_path / "bars")
+    doc = {"provenance": "real", "interval": "day", "pull_id": "jid-day", "market": "KRW-BTC",
+           "requested_start": vt.JUDGMENT_RANGE[0], "requested_end": vt.JUDGMENT_RANGE[1]}
+    assert permit.allows_pull(doc, vt.JUDGMENT_PULLS[0][2], tmp_path / "bars")
+    assert not permit.allows_pull(doc | {"requested_end": vt.PULL_RANGE[1]}, vt.JUDGMENT_PULLS[0][2],
+                                  tmp_path / "bars")
+    for key, bad in (("pull_json_sha256", "0" * 64), ("verify_ok", False), ("requested_end", "2026-12-03T00:00:00Z"),
+                     ("pull_dir_name", "day_other"), ("at_or_after_requested_end", 1),
+                     ("at_or_after_requested_end", None), ("provenance", "fixture")):
+        checks = _judgment_checks()
+        checks["day"][key] = bad
+        with pytest.raises(vt.VtError):
+            vt.issue_judgment_permit(checks, tmp_path / "bars")
+
+
+def _verdict_inputs(ann=(0.1, 0.08, 0.06), b5=0.05, mdd=0.15, fclass="root", fbps=120.0, held=0.6, reb=40,
+                    vt_status="LIQUIDATED", b5_status="LIQUIDATED"):
+    cells = []
+    for s, a in zip(vt.SCENARIOS_USED, ann):
+        for vol in vt.TARGET_VOLS:
+            cells.append({
+                "sigma_target": str(vol), "scenario": s, "fee_bps": 25, "capital_krw": str(vt.CAPITAL_JUDGED),
+                "vt_m60": {"terminal": {"status": vt_status if s == "E1" else "LIQUIDATED"},
+                           "annualized_net_log_return": {"value": a}, "daily_mdd": {"value": mdd},
+                           "held_day_fraction": {"value": held}, "rebalances": reb},
+                "b5_fixed_weight": {"weight": "0.4", "terminal": {"status": b5_status},
+                                    "annualized_net_log_return": {"value": b5}},
+            })
+        cells.append({"sigma_target": str(vt.TARGET_VOL_JUDGED), "scenario": s, "fee_bps": 5,
+                      "capital_krw": str(vt.CAPITAL_JUDGED)})
+    fstar = [{"sigma_target": str(vt.TARGET_VOL_JUDGED), "scenario": s, "capital_krw": c,
+              "break_even_fee": {"classification": fclass, "value_bps": fbps}}
+             for s in vt.SCENARIOS_USED for c in (str(vt.CAPITAL_JUDGED), str(vt.CAPITAL_SENSITIVITY))]
+    return cells, fstar
+
+
+@pytest.mark.parametrize("kwargs, verdict", [
+    ({}, "PAPER_CANDIDATE"),
+    ({"mdd": 0.20}, "PAPER_CANDIDATE"),
+    ({"mdd": 0.25}, "RISK_REVIEW"),
+    ({"mdd": 0.30}, "RISK_REVIEW"),
+    ({"mdd": 0.31}, "NOT_MET"),
+    ({"mdd": 0.25, "b5": 0.2}, "NOT_MET"),
+    ({"ann": (0.1, 0.08, -0.01)}, "NOT_MET"),
+    ({"ann": (0.1, 0.0, 0.05)}, "NOT_MET"),
+    ({"b5": 0.1}, "NOT_MET"),
+    ({"fbps": 49.9}, "NOT_MET"),
+    ({"fbps": 50.0}, "PAPER_CANDIDATE"),
+    ({"fclass": "non_monotone", "fbps": 294.4}, "PAPER_CANDIDATE"),
+    ({"fclass": "jump", "fbps": 60.0}, "PAPER_CANDIDATE"),
+    ({"fclass": "above_2000_bp", "fbps": None}, "PAPER_CANDIDATE"),
+    ({"fclass": "net_nonpositive_at_zero_fee", "fbps": None}, "NOT_MET"),
+    ({"fclass": "unavailable_unliquidated_rerun", "fbps": None}, "NOT_EVALUABLE"),
+    ({"fclass": "unavailable_exit_bar_missing", "fbps": None}, "NOT_EVALUABLE"),
+    ({"held": 0.09}, "NOT_EVALUABLE"),
+    ({"held": 0.10}, "PAPER_CANDIDATE"),
+    ({"reb": 9}, "NOT_EVALUABLE"),
+    ({"reb": 10}, "PAPER_CANDIDATE"),
+    ({"vt_status": "UNLIQUIDATED"}, "NOT_EVALUABLE"),
+    ({"b5_status": "EXIT_BAR_MISSING"}, "NOT_EVALUABLE"),
+])
+def test_judgment_verdict_follows_p1_to_p4(kwargs, verdict):
+    out = vt.judgment_verdict(*_verdict_inputs(**kwargs))
+    assert out["verdict"] == verdict
+    assert out["judged"] == {"sigma_target": "0.20", "fee_bps": 25, "capital_krw": "10000000", "scenario": "E0",
+                             "stress": ["E1", "E2"]}
+    if verdict == "NOT_EVALUABLE":
+        assert out["not_evaluable_reasons"]
+    else:
+        assert out["not_evaluable_reasons"] == []
+
+
+def test_judgment_verdict_uses_only_the_judged_cells():
+    cells, fstar = _verdict_inputs()
+    # a failing sigma* 40 % cell does not change the verdict
+    for c in cells:
+        if c.get("sigma_target") == "0.40":
+            c["vt_m60"]["annualized_net_log_return"]["value"] = -1.0
+    assert vt.judgment_verdict(cells, fstar)["verdict"] == "PAPER_CANDIDATE"
+    with pytest.raises(vt.VtError):
+        vt.judgment_verdict([c for c in cells if c.get("scenario") != "E2"], fstar)
+
+
+def test_run_judgment_smoke_on_synthetic_bars(monkeypatch):
+    first = datetime(2026, 8, 15, tzinfo=UTC)
+    monkeypatch.setattr(vt, "JUDGMENT_FIRST_DAY", first)  # a short window keeps the test fast
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=11, label="vt-m60-j")
+    out = vt.run_judgment(daily, hourly)
+    assert out["schema"] == vt.SCHEMA_JUDGMENT and out["labels"][0] == "SYNTHETIC / NOT_EVIDENCE"
+    assert out["sample"]["first_signal_day"] == "2026-08-15T00:00:00Z"
+    assert out["sample"]["last_signal_day"] == "2026-09-30T00:00:00Z"
+    assert out["sample"]["g_end"] == "2026-10-03T00:00:00Z"
+    assert len(out["cells"]) == 36 and len(out["break_even_fee"]) == 12
+    assert out["verdict"]["verdict"] in ("PAPER_CANDIDATE", "RISK_REVIEW", "NOT_MET", "NOT_EVALUABLE")
+    assert out["verdict"] == vt.judgment_verdict(out["cells"], out["break_even_fee"])
+    judged = [c for c in out["cells"] if c["judged_cell"]][0]
+    assert judged["vt_m60"]["last_ref"] == "2026-10-02T01:00:00Z"  # virtual exit at M(E + 1)
+
+
+def test_run_judgment_refuses_the_excluded_window():
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END + 2 * DAY, seed=3,
+                                   label="vt-m60-x")
+    with pytest.raises(LookAheadError):
+        vt.run_judgment(daily, hourly)
+
+
+# --- PR #74 review 1 ---------------------------------------------------------------------------------------------
+
+def _fstar_cells(curve_result):
+    cells, fstar = _verdict_inputs()
+    for f in fstar:
+        f["break_even_fee"] = curve_result
+    return cells, fstar
+
+
+@pytest.mark.parametrize("zero_bps, p4", [(50, True), (49.999, False), (50.001, True), (100, True)])
+def test_break_even_fee_at_the_50_bp_boundary_reaches_p4(zero_bps, p4):
+    """MAJOR-01: an exact 50 bp crossing (a grid point with net exactly 0) is returned as 50, not the bracket
+    midpoint 49.9999985; crossings just below or above 50 bp stay on their side."""
+    curve = vt.break_even_fee_curve(lambda f: 1.0 - float(f) / zero_bps)
+    assert curve["value_bps"] == pytest.approx(zero_bps, abs=1e-5)
+    if zero_bps in (50, 100):
+        assert curve["value_bps"] == zero_bps and curve["classification"] == "root"
+    out = vt.judgment_verdict(*_fstar_cells(curve))
+    assert out["conditions"]["P4"]["pass"] is p4
+    assert out["verdict"] == ("PAPER_CANDIDATE" if p4 else "NOT_MET")
+
+
+def _runner():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "tools" / "vt_m60_judgment_run.py"
+    spec = importlib.util.spec_from_file_location("vt_m60_judgment_run_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses resolve annotations through sys.modules
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _prepared(r, end=None, start=datetime(2026, 5, 1, tzinfo=UTC)):
+    daily, hourly = synthetic_bars(start, end or vt.JUDGMENT_END, seed=5, label="vt-m60-runner")
+    return r.Prepared(daily, hourly, None, {"required_all_pass": True}, {"code_state": {"commit": "c0ffee"}})
+
+
+SENTINEL = "SENTINEL_RESULT_7c1e"
+
+
+def _short_window(monkeypatch):
+    monkeypatch.setattr(vt, "JUDGMENT_FIRST_DAY", datetime(2026, 8, 15, tzinfo=UTC))
+
+
+def test_runner_uses_one_study_wide_marker_directory():
+    """review 2 BLOCKER-01: the marker directory is a fixed constant, independent of pull_root and out_root."""
+    import inspect
+    r = _runner()
+    assert str(r.STATE_DIR).replace("\\", "/") == "C:/MoneyLab-state/vt_m60_judgment"
+    assert inspect.signature(r.main).parameters["marker_root"].default is None  # None = STATE_DIR at call time
+    assert "pull_root" not in inspect.signature(r.claim_run).parameters
+    assert "pull_root" not in inspect.signature(r.execute).parameters
+
+
+def test_runner_claims_after_preflight_and_runs_the_engine_once(tmp_path, monkeypatch, capsys):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+
+    def engine(daily, hourly, *, permit):
+        assert (markers / r.MARKER_STARTED).exists()  # claimed before the computation
+        calls.append(1)
+        return {"verdict": {"verdict": SENTINEL}, "value": SENTINEL}
+
+    sums = r.execute(_prepared(r), tmp_path / "data-root-A" / "run-1", markers, engine)
+    assert calls == [1] and set(sums) == {"SHA256SUMS.txt", "manifest.json", "quality.json", "result.json"}
+    assert (markers / r.MARKER_FINISHED).exists()
+    for name in sums:
+        assert not os.access(tmp_path / "data-root-A" / "run-1" / name, os.W_OK)
+    out = capsys.readouterr()
+    assert SENTINEL not in out.out and SENTINEL not in out.err  # output discipline
+    # a second attempt from another data root and output parent is refused before the engine
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "data-root-B" / "run-2", markers, engine)
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("case", ["excluded_window", "real_without_permit"])
+def test_runner_preflight_failure_does_not_consume_the_run(tmp_path, monkeypatch, case):
+    """review 2 MAJOR-02: the engine's own input checks run before the claim."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    if case == "excluded_window":
+        prep = _prepared(r, end=vt.JUDGMENT_END + DAY)
+    else:
+        d, h = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=5, label="x", kind="real")
+        prep = r.Prepared(d, h, None, {}, {})
+    with pytest.raises(r.StopRun, match="preflight"):
+        r.execute(prep, tmp_path / "out", markers, lambda *a, **k: calls.append(1))
+    assert calls == [] and not (markers / r.MARKER_STARTED).exists()
+    r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: {"ok": True})  # the run is still available
+
+
+def _drop_hours(hourly, keep):
+    hours = [b for b in hourly.bars if keep(b)]
+    return BarSeries.build(hours, provenance_for(hours, "synthetic", "t"))
+
+
+def test_missing_final_e0_bar_ends_not_evaluable_with_or_without_later_hours(monkeypatch):
+    """review 3 MAJOR-03: no pre-run STOP for a missing final E0 bar; the engine's EXIT_BAR_MISSING ->
+    NOT_EVALUABLE applies whether or not hourly bars follow the gap."""
+    _short_window(monkeypatch)
+    daily, hourly = synthetic_bars(datetime(2026, 5, 1, tzinfo=UTC), vt.JUDGMENT_END, seed=5, label="vt-m60-runner")
+    final_bar = vt.MEASURE.ref_time(vt.JUDGMENT_LAST_DAY + DAY) - timedelta(hours=1)
+    gap_only = _drop_hours(hourly, lambda b: b.start_utc != final_bar)
+    truncated = _drop_hours(hourly, lambda b: b.start_utc < final_bar)
+    for h in (gap_only, truncated):
+        vt.judgment_preflight(daily, h)  # no STOP
+        out = vt.run_judgment(daily, h)
+        e0 = [c for c in out["cells"] if c["judged_cell"]][0]
+        assert e0["vt_m60"]["terminal"]["status"] == vt.TERMINAL_EXIT_BAR_MISSING
+        assert out["verdict"]["verdict"] == "NOT_EVALUABLE"
+
+
+def test_claim_write_failures_leave_the_run_unused(tmp_path, monkeypatch):
+    """review 3 MAJOR-02: a failed write, sync or link publishes nothing."""
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    for name in ("fsync", "link"):
+        with monkeypatch.context() as m:
+            m.setattr(r.os, name, boom)
+            with pytest.raises(OSError):
+                r.claim_run(markers, {"attempt": name})
+        assert not (markers / r.MARKER_STARTED).exists()
+        assert list(markers.iterdir()) == []  # no temporary file left
+    r.claim_run(markers, {"attempt": "ok"})
+    assert (markers / r.MARKER_STARTED).exists()
+
+
+def test_execute_reports_a_failed_claim_without_consuming_the_run(tmp_path, monkeypatch):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(r.os, "link", boom)
+        with pytest.raises(r.StopRun, match="not used"):
+            r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1))
+    assert calls == [] and not (markers / r.MARKER_STARTED).exists()
+
+
+def test_main_twice_with_two_pull_roots_runs_once(tmp_path, monkeypatch, capsys):
+    """review 3 MINOR-05: main() with two distinct pull roots and unrelated output parents shares STATE_DIR."""
+    _short_window(monkeypatch)
+    r = _runner()
+    monkeypatch.setattr(r, "STATE_DIR", tmp_path / "state")
+    prepared, engine_calls = [], []
+
+    def fake_prepare(pull_root, out_root, marker_root):
+        prepared.append(pull_root)
+        assert marker_root == tmp_path / "state"
+        return _prepared(r)
+
+    def fake_engine(daily, hourly, *, permit):
+        engine_calls.append(1)
+        return {"value": SENTINEL}
+
+    monkeypatch.setattr(r, "prepare", fake_prepare)
+    monkeypatch.setattr(vt, "run_judgment", fake_engine)
+    assert r.main([str(tmp_path / "A" / "data" / "raw" / "upbit" / "candles_v06"), str(tmp_path / "X" / "run")]) == 0
+    assert r.main([str(tmp_path / "B" / "data" / "raw" / "upbit" / "candles_v06"), str(tmp_path / "Y" / "run")]) == 2
+    assert len(prepared) == 1 and engine_calls == [1]
+    out = capsys.readouterr().out
+    assert "already started" in out and SENTINEL not in out
+
+
+def test_an_engine_failure_keeps_the_claim(tmp_path, monkeypatch):
+    _short_window(monkeypatch)
+    r = _runner()
+    markers = tmp_path / "state"
+
+    def broken(*a, **k):
+        raise KeyboardInterrupt  # interrupted mid-run
+
+    with pytest.raises(KeyboardInterrupt):
+        r.execute(_prepared(r), tmp_path / "out", markers, broken)
+    assert (markers / r.MARKER_STARTED).exists() and not (markers / r.MARKER_FINISHED).exists()
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out-retry", markers, lambda *a, **k: {"ok": True})
+
+
+def test_main_stops_before_any_check_when_the_run_was_claimed(tmp_path, capsys):
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+    (markers / r.MARKER_STARTED).write_text("{}", encoding="utf-8")
+    assert r.main([str(tmp_path / "pulls"), str(tmp_path / "out")], marker_root=markers) == 2
+    assert "already started" in capsys.readouterr().out and not (tmp_path / "out").exists()
+
+
+def test_concurrent_claims_admit_exactly_one_run(tmp_path):
+    import threading
+    r = _runner()
+    markers = tmp_path / "m"
+    markers.mkdir()
+    wins, losses = [], []
+    barrier = threading.Barrier(8)
+
+    def attempt(i):
+        barrier.wait()
+        try:
+            r.claim_run(markers, {"attempt": i})
+            wins.append(i)
+        except r.RunClaimedError:
+            losses.append(i)
+
+    threads = [threading.Thread(target=attempt, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(wins) == 1 and len(losses) == 7
+
+
+def _boundary_series(dev_last_day=None, jdg_day_start=None, jdg_hour_start=None):
+    d = vt.DEV_END
+    dev, _ = series([100] * 3, start=(dev_last_day or d - DAY) - 2 * DAY)
+    jd, _ = series([100] * 3, start=jdg_day_start or d)
+    _, jh = series([100] * 3, start=jdg_hour_start or d)
+    return dev, jd, jh
+
+
+@pytest.mark.parametrize("bars, series_kw, n", [
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"}, {}, 0),
+    ({"d0": "2024-04-02T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"}, {}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-03T00:00:00Z"}, {}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"dev_last_day": datetime(2024, 3, 30, tzinfo=UTC)}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"jdg_day_start": datetime(2024, 4, 2, tzinfo=UTC)}, 1),
+    ({"d0": "2024-04-01T00:00:00Z", "g_start": "2024-04-01T00:00:00Z"},
+     {"jdg_hour_start": datetime(2024, 4, 2, tzinfo=UTC)}, 1),
+])
+def test_boundary_problems_flag_each_window_start_mismatch(bars, series_kw, n):
+    """review 1 MINOR-02 / review 2 test gap 3: each boundary condition on its own."""
+    r = _runner()
+    assert len(r.boundary_problems(bars, *_boundary_series(**series_kw))) == n
+
+
+@pytest.mark.parametrize("name, curve, cls, value", [
+    ("zero_at_zero_fee", lambda f: -float(f) / 100, "net_nonpositive_at_zero_fee", None),
+    ("jump_onto_zero", lambda f: 1.0 if f < 100 else 0.0, "jump", 100.0),
+    ("non_monotone_exact_zero", lambda f: 1 - float(f) / 100 if f <= 100 else (float(f) - 100) / 200,
+     "non_monotone", 100.0),
+])
+def test_exact_zero_crossings_keep_their_classification(name, curve, cls, value):
+    """review 3 MINOR-06: an exact zero is not automatically a verified root."""
+    out = vt.break_even_fee_curve(curve)
+    assert out["classification"] == cls
+    assert out["value_bps"] == value
+    assert out["verified_root"] is False
+
+
+def test_exact_zero_at_an_unliquidated_bracket_point_is_unavailable():
+    out = vt.break_even_fee_curve(lambda f: _unliq(0.0) if f == 100 else 1 - float(f) / 100)
+    assert out["classification"] == "unavailable_unliquidated_rerun" and out["value_bps"] is None
+
+
+
+def _failing_temp_remove(r, monkeypatch):
+    """Fail every removal of the temporary marker, through os.remove and os.unlink (Path.unlink) alike."""
+    real = {name: getattr(r.os, name) for name in ("remove", "unlink")}
+
+    def make(name):
+        def fail(path, *a, **k):
+            if ".RUN_STARTED.json." in str(path):
+                raise PermissionError(13, "held by another process")
+            return real[name](path, *a, **k)
+        return fail
+
+    for name in real:
+        monkeypatch.setattr(r.os, name, make(name))
+
+
+def test_temp_cleanup_failure_after_publication_still_runs_once(tmp_path, monkeypatch, capsys):
+    """reviews 4/5 MAJOR-02: a successful link is the claim point; a failed temp removal must not stop the run."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    _failing_temp_remove(r, monkeypatch)
+    r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1) or {"ok": True})
+    assert calls == [1]
+    assert json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))["status"] == "STARTED"
+    assert "warning: temporary marker" in capsys.readouterr().out
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: calls.append(1))
+    assert calls == [1]
+
+
+def test_broken_stdout_after_publication_still_runs_once(tmp_path, monkeypatch):
+    """review 5 MAJOR-02: nothing printed between the claim and the engine; a broken stdout cannot stop the run."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers, calls = tmp_path / "state", []
+    _failing_temp_remove(r, monkeypatch)
+
+    def broken_print(*a, **k):
+        raise BrokenPipeError(32, "broken pipe")
+
+    monkeypatch.setattr(r, "print", broken_print, raising=False)
+    sums = r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: calls.append(1) or {"ok": True})
+    assert calls == [1] and "result.json" in sums and (markers / r.MARKER_FINISHED).exists()
+    with pytest.raises(r.RunClaimedError):
+        r.execute(_prepared(r), tmp_path / "out2", markers, lambda *a, **k: calls.append(1))
+    assert calls == [1]
+
+
+def test_stored_marker_note_says_completion_is_unconfirmed(tmp_path, monkeypatch):
+    """review 4 NOTE-02 (separate from the cleanup tests)."""
+    _short_window(monkeypatch)
+    r = _runner()
+    markers = tmp_path / "state"
+    r.execute(_prepared(r), tmp_path / "out", markers, lambda *a, **k: {"ok": True})
+    note = json.loads((markers / r.MARKER_STARTED).read_text(encoding="utf-8"))["note"]
+    assert "completion is unconfirmed" in note and "unopened" in note and "without a result" not in note
+
+
+def test_losing_claim_with_cleanup_failure_is_still_refused(tmp_path, monkeypatch):
+    r = _runner()
+    markers = tmp_path / "state"
+    markers.mkdir()
+    r.claim_run(markers, {"attempt": 1})
+    _failing_temp_remove(r, monkeypatch)
+    with pytest.raises(r.RunClaimedError):
+        r.claim_run(markers, {"attempt": 2})
