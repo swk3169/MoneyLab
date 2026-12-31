@@ -4,7 +4,7 @@ AI 코딩 에이전트를 위한 MoneyLab 작업 지침.
 
 ## 프로젝트
 
-예측시장/투자 전략 연구용 Python 프로젝트. 최종 목표는 수익성이 검증된 자동매매이고, 현재는 v0.3 단계(읽기 전용 Scanner + fixture 기반 오프라인 전략 시뮬레이션 + 실데이터 Recorder/Replay)다. 실거래 adapter는 설계 문서(`docs/live_execution_design.md`)만 있다.
+예측시장/투자 전략 연구용 Python 프로젝트. 최종 목표는 수익성이 검증된 자동매매이고, 현재는 연구 단계다: 읽기 전용 데이터 수집·Recorder/Replay, 오프라인 백테스트·연구 파이프라인, 동결된 사전등록에 따른 forward 모의 운용 기록(주문 없음, 가상 체결. LT-FWD-01 진행 중, LT-FWD-02 시범 운영 중이며 study 시작 전). 실데이터 판정을 마친 연구(v0.4, VT-M60)는 통과하지 못했다. 실거래 adapter는 설계 문서(`docs/live_execution_design.md`)만 있다.
 자세한 내용은 README.md를 참고한다.
 
 ## 환경
