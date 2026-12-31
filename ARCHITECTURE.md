@@ -5,8 +5,9 @@ derived from the code, its import graph and the tests that enforce the dependenc
 separately and is not implemented.
 
 > **Research stage. No live trading.** Order placement, wallet connection, private-key use, automated trading and
-> real-money execution are not implemented. Backtest results so far are synthetic (`SYNTHETIC / NOT_EVIDENCE`).
-> Nothing here is evidence of profitability.
+> real-money execution are not implemented. Results of the BT-1 to BT-3e backtest engine so far are synthetic
+> (`SYNTHETIC / NOT_EVIDENCE`). The real-data studies judged so far (v0.4, VT-M60) did not pass, and the forward paper
+> studies have no results yet. Nothing here is evidence of profitability.
 
 Status labels used below:
 
@@ -30,7 +31,11 @@ Current scope:
 - an offline, cost-aware backtest engine with verification and reporting, run on synthetic fixture data;
 - a research layer: the v0.4 microstructure study pipeline and the MC-V06 Monte Carlo study of the v0.6 decision
   procedures;
-- evidence labels, integrity hashes and an offline test suite in CI.
+- preregistered daily KRW-BTC study engines (VT-M60, LT-FWD-01, LT-FWD-02 DDC-20) and forward paper-study recorders
+  that collect public candles once a day and record decisions and simulated fills (no orders), with hash files,
+  an off-repository hash backup and a private read-only operations page (DASH-01);
+- evidence labels, integrity hashes and an offline test suite in CI;
+- a merge gate (`ops/agent_merge.py`) through which every agent pull request is merged (operating rules v3).
 
 There is no live order path. The `execution` package defines the `ExecutionClient` interface. The only identified implementation is the simulated `PaperExecutionClient` in `paper/engine.py`. A live execution adapter exists only as a design in `docs/live_execution_design.md`; it is not implemented or validated.
 
@@ -88,6 +93,11 @@ imports `storage`. Section 9 records the `risk`/`strategy` cycle and the `provid
 | Offline order-book simulation | `paper/`, `strategy/`, `risk/`, `sizing/`, `pnl/` | `PARTIAL / SYNTHETIC-ONLY` | Offline simulation of quoting strategies on fixtures and recordings. Not paper trading against a live venue. |
 | Analytics | `analytics/` | `IMPLEMENTED` | Metrics, expected value, spot cost models. |
 | Backtest engine | `backtest/` | `PARTIAL / SYNTHETIC-ONLY` | BT-1 to BT-3e: bars, cost model, fills, ledger, metrics, reports, evaluation boundaries, input identity, holdout / forward vault, monthly forward risk check. Tested on synthetic data only. |
+| Daily study engines | `backtest/vt_m60.py`, `backtest/lt_fwd.py`, `backtest/lt_fwd_ddc.py`, `backtest/lt_fwd_eval.py`, `backtest/lt_fwd_ddc_eval.py` | `IMPLEMENTED` | Pure, offline step functions and evaluations defined by the frozen VT-M60, LT-FWD-01 and LT-FWD-02 preregistrations. VT-M60 was judged `NOT_MET`. |
+| Forward paper-study recorders | `providers/upbit/lt_fwd_recorder.py`, `providers/upbit/lt_fwd_02_recorder.py`, `lt_fwd_commands.py`, `lt_fwd_02_commands.py` | `IMPLEMENTED` | Daily public candle collection, decision and simulated-fill records, hash files and commit markers. LT-FWD-01 runs in study mode; LT-FWD-02 is in its trial run. No orders. |
+| Hash backup | `evidence/lt_fwd_hash_backup.py` | `IMPLEMENTED` | Copies the studies' hash files to a separate evidence repository (`docs/lt_fwd_hash_backup.md`). |
+| Operations page | `dash/lt_fwd_dash.py` | `IMPLEMENTED` | DASH-01: private, local, read-only page of study health; shows no performance values; never deployed. |
+| Merge gate | `ops/` | `IMPLEMENTED` | `agent_merge.py` (checks G1–G5 before merging), `freeze_check.py`, `policy.py`. A development-process tool, not a runtime component. |
 | v0.4 research pipeline | `research/` | `IMPLEMENTED` | As-of features, labels, time-ordered splits with a test lock, statistics. Project documents report application to one real Upbit session and a REJECT decision; raw data and run outputs are not stored in Git for independent re-verification. |
 | MC-V06 Monte Carlo study | `research/v06/` | `IMPLEMENTED` | Synthetic data generating processes, v0.6 procedures, operating-characteristic study. Complete; result MIXED / DESIGN-INFORMATIVE. |
 | Research report conformance | `research/report_conformance.py`, `research/report_schema.py` | `IMPLEMENTED` | Deterministic structural checks of a research gate report against a preregistration profile. A pass means structural conformance only; it does not check that values or labels are right. |
@@ -159,7 +169,11 @@ Research status:
 | MC-V06 | Complete. **MIXED / DESIGN-INFORMATIVE.** The futility procedure was anti-conservative at the boundary (rejected more often than nominal) in the synthetic settings; the cause is unresolved, so its validity remains open. |
 | BT4 | **Design only** (BT4-DESIGN-01). Its readiness label READY_WITH_CAUTION refers to proceeding with that design work, not to live-trading readiness. No BT4 freeze or implementation has been performed. A post-hoc futility diagnostic record exists; it publishes no result values and is not a completed formal validation. |
 | v0.6 preregistration | Draft, not frozen. |
-| BT-5 (real-data backtest), BT-6 (forward evaluation) | Not started. |
+| VT-M60 (volatility-targeted daily KRW-BTC) | Frozen 2026-12-19, judged once on its validation period: **NOT_MET**. Verdict recorded in `docs/research_lowturn_preregistration.md`. |
+| LT-FWD-01 (forward paper study) | Frozen preregistration; running since R 2026-12-27 (`docs/lt_fwd_01_readiness_record.md`). Interim reports at days 90/180/270 are report-only; final judgment at day 365. No results yet. |
+| LT-FWD-02 DDC-20 (forward paper study) | Frozen preregistration; trial run since 2026-12-29; study start not yet recorded (`docs/lt_fwd_02_study_start_prep.md`). |
+| Research reference snapshots (`docs/context/`, e.g. ML-CTX-016 to 019) | Reference only; their new candidates are not adopted, approved or implemented. |
+| BT-5 (real-data backtest through `bars-export`), BT-6 (forward evaluation in the backtest engine) | Not started. |
 | Live trading | Not implemented. |
 
 ## 6. Quality & Reproducibility Controls
@@ -175,7 +189,7 @@ Research status:
 | Pinned requirements, deterministic seeds | `requirements*.txt`, seeded procedures |
 | Atomic writes, SHA-256 manifests, read-only verify commands | `storage/atomic.py`, `*-verify` commands |
 | Code-state pinning of backtest runs | `backtest/code_state.py` |
-| Development process: fail-closed agent guard, immutable Work Orders with ERRATA, human authorization gates | `.claude/`, `docs/tasks/`, `docs/agent_workflow.md` |
+| Development process (operating rules v3): fail-closed agent guard, merge gate with Windows CI and an independent review of the exact PR head, freeze check for preregistrations; earlier work used immutable Work Orders with ERRATA and human authorization gates (historical) | `.claude/`, `src/moneylab/ops/`, `CLAUDE.md`, `docs/agent_workflow.md`, `docs/tasks/` |
 
 The development-process controls govern how changes are made; they are not runtime components.
 
@@ -190,8 +204,12 @@ src/moneylab/
   recording/            shared recorder core
   storage/              atomic writes, raw / processed storage
   analytics/            metrics and cost models
-  backtest/             backtest engine, reports, segments, vault, risk check
+  backtest/             backtest engine, reports, segments, vault, risk check; VT-M60 and LT-FWD study engines
   research/             v0.4 pipeline; v06/ Monte Carlo study; report conformance checks
+  lt_fwd_commands.py, lt_fwd_02_commands.py   LT-FWD-01 / LT-FWD-02 CLI commands
+  evidence/             hash backup of forward-study evidence
+  dash/                 DASH-01 private read-only operations page
+  ops/                  merge gate, freeze check, rule-file policy
   strategy/, risk/, sizing/, paper/, pnl/, scanner/, display/
   knowledge/            knowledge records: load, validate, query, context packets
   supervisor/           read-only, non-authoritative research task proposals
@@ -210,7 +228,8 @@ knowledge/              Git-tracked knowledge records (records/), SCHEMA.md, CON
 Current boundaries:
 
 - No live trading, order placement, wallet connection or private-key handling.
-- No real-data backtest yet; all backtest evidence is synthetic.
+- The BT-1 to BT-3e backtest engine has run on synthetic data only. Real-data evidence so far comes from the v0.4
+  study and the VT-M60 judgment (both did not pass); the forward paper studies have no results yet.
 - Polymarket is fixture-only (HTTP 451 in the development environment). No access-restriction bypass is
   implemented, by design.
 - Account fees are unconfirmed; decisions use a conservative 25 bp assumption.
