@@ -94,7 +94,7 @@ Implementation status is not evidence of profitability.
 | `PaperExecutionClient` | PARTIAL / SYNTHETIC-ONLY | `src/moneylab/paper/engine.py`, `tests/test_paper_engine.py`; simulation only |
 | Live execution adapter | NOT_IMPLEMENTED | Design only: [live execution design](docs/live_execution_design.md) |
 | v0.6 preregistration, BT4 | DESIGN_ONLY | [v0.6 draft](docs/research_v06_preregistration_draft.md), [BT4 design](docs/bt4_design_01.md) |
-| VT-M60 real-data evaluation (daily KRW-BTC, volatility-targeted) | COMPLETE: NOT_MET | [preregistration](docs/research_vt_m60_preregistration.md), `src/moneylab/backtest/vt_m60.py`; verdict recorded in the [LT-FWD-01 preregistration](docs/research_lowturn_preregistration.md) |
+| VT-M60 real-data evaluation (daily KRW-BTC, volatility-targeted) | COMPLETE: NOT_MET | [preregistration](docs/research_vt_m60_preregistration.md), `src/moneylab/backtest/vt_m60.py`; [result record](docs/research_vt_m60_result.md) |
 | LT-FWD-01 forward paper study (low-turnover trend filter, fixed weight with volatility cap) | RUNNING | [preregistration](docs/research_lowturn_preregistration.md), [readiness record](docs/lt_fwd_01_readiness_record.md), `src/moneylab/providers/upbit/lt_fwd_recorder.py`, `tests/test_lt_fwd_recorder.py` |
 | LT-FWD-02 drawdown control DDC-20 | TRIAL; study not started | [preregistration](docs/research_lowturn_ddc20_preregistration.md), [study start prep](docs/lt_fwd_02_study_start_prep.md), `src/moneylab/providers/upbit/lt_fwd_02_recorder.py`, `tests/test_lt_fwd_02_recorder.py` |
 | Forward-study hash backup | IMPLEMENTED | [hash backup](docs/lt_fwd_hash_backup.md), `src/moneylab/evidence/lt_fwd_hash_backup.py`, `tests/test_lt_fwd_hash_backup.py` |
@@ -168,7 +168,8 @@ decisions use a conservative 25 bp assumption.
 **Real data: VT-M60 (judged, NOT_MET).** A volatility-targeted daily KRW-BTC strategy was preregistered and frozen
 (2026-12-19), then judged once on a validation period not used during development. The verdict was `NOT_MET`. It
 is recorded in the [LT-FWD-01 preregistration](docs/research_lowturn_preregistration.md), which carries VT-M60's
-definitions forward without changing its verdict. [VT-M60 preregistration](docs/research_vt_m60_preregistration.md)
+definitions forward without changing its verdict. [VT-M60 preregistration](docs/research_vt_m60_preregistration.md) ·
+[Result record](docs/research_vt_m60_result.md)
 
 **Forward paper studies: LT-FWD-01 and LT-FWD-02 (no results yet).** Instead of more historical splits, the next
 studies are judged only on data that arrives after their preregistrations were frozen. Each day a recorder collects
