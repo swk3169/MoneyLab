@@ -3220,7 +3220,7 @@ def win_api() -> _Win32:
 EBOOT_TOLERANCE = 120 * 10_000_000            # 120 s in FILETIME units (R-4 E-BOOT 2, 3)
 ERROR_INVALID_PARAMETER = 87                   # OpenProcess on a pid with no process (with snapshot absence: GONE)
 # R-4 / R-9 RB-1: E-BOOT never holds until the read-only RB-1 check on this host has passed and this is set in G3.
-# RB-1 PASS (user-approved run): S1 - S2 = 52.68 s <= 120 s on DESKTOP-31T80SB. Only lifts RB1_PENDING; every other
+# RB-1 PASS (user-approved run): S1 - S2 = 52.68 s <= 120 s on <PC_NAME>. Only lifts RB1_PENDING; every other
 # E-BOOT check and the LOCK_ABANDON UDR still apply; Fast Startup behaviour stays UNVERIFIED.
 RB1_VERIFIED = True
 
