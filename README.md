@@ -196,7 +196,7 @@ adopted, approved or implemented.
 
 ```mermaid
 flowchart LR
-  P1["1. Research Foundation<br/>MOSTLY BUILT"] --> P2["2. Strategy Discovery & Validation<br/>CURRENT: VT-M60 NOT_MET, FORWARD STUDIES RUNNING"]
+  P1["1. Research Foundation<br/>MOSTLY BUILT"] --> P2["2. Strategy Discovery & Validation<br/>CURRENT: VT-M60 NOT_MET, LT-FWD-01 RUNNING, LT-FWD-02 IN TRIAL"]
   P2 --> P3["3. Replay & Paper Trading<br/>DAILY FORWARD PAPER RECORDING ONLY"]
   P3 --> P4["4. Restricted Live Trading<br/>NOT_IMPLEMENTED"]
   P4 --> P5["5. 24/7 Agentic Trading Operations<br/>NOT_IMPLEMENTED"]
