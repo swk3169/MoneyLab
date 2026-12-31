@@ -25,9 +25,9 @@ results after all costs, within separately approved limits.
 | **Long-term goal** | An evidence-driven, AI Agent-based 24/7 trading system |
 | **Current stage** | Research & Engineering |
 | **Research focus** | Upbit KRW-BTC public market data |
-| **Built today** | Market data capture and replay, a cost-aware backtest engine (synthetic data so far), statistical validation tools, read-only knowledge records and research proposals |
+| **Built today** | Market data capture and replay, a cost-aware backtest engine, statistical validation tools, read-only knowledge records and research proposals, and recorders for preregistered forward paper studies (simulated fills, no orders) |
 | **Engineering focus** | Data pipelines, reproducibility, testable architecture, research integrity, controlled AI-assisted development |
-| **Candidate next steps** | Resolve the open statistical validation issue, freeze a preregistration, run a first real-data backtest. Each step needs separate approval |
+| **In progress** | LT-FWD-01 forward paper study (started 2026-12-27); LT-FWD-02 trial run before its study start. Neither has results yet |
 | **Live trading** | Not implemented, not authorized |
 | **Profitability** | Not demonstrated |
 
@@ -69,8 +69,8 @@ flowchart LR
 
 AI Agents may propose and monitor. They cannot authorize capital or live trading, override limits or promote their
 own results to verified evidence. Performance feedback may inform new research proposals, but it does not authorize
-strategy changes or deployment. Any new proposal must pass the same gates again, and any live trading would need a
-separate Work Order and explicit human approval.
+strategy changes or deployment. Any new proposal must pass the same gates again, and any live trading would need
+explicit human approval.
 
 ## Current Project Status
 
@@ -94,6 +94,11 @@ Implementation status is not evidence of profitability.
 | `PaperExecutionClient` | PARTIAL / SYNTHETIC-ONLY | `src/moneylab/paper/engine.py`, `tests/test_paper_engine.py`; simulation only |
 | Live execution adapter | NOT_IMPLEMENTED | Design only: [live execution design](docs/live_execution_design.md) |
 | v0.6 preregistration, BT4 | DESIGN_ONLY | [v0.6 draft](docs/research_v06_preregistration_draft.md), [BT4 design](docs/bt4_design_01.md) |
+| VT-M60 real-data evaluation (daily KRW-BTC, volatility-targeted) | COMPLETE: NOT_MET | [preregistration](docs/research_vt_m60_preregistration.md), `src/moneylab/backtest/vt_m60.py`; verdict recorded in the [LT-FWD-01 preregistration](docs/research_lowturn_preregistration.md) |
+| LT-FWD-01 forward paper study (low-turnover trend filter, fixed weight with volatility cap) | RUNNING | [preregistration](docs/research_lowturn_preregistration.md), [readiness record](docs/lt_fwd_01_readiness_record.md), `src/moneylab/providers/upbit/lt_fwd_recorder.py`, `tests/test_lt_fwd_recorder.py` |
+| LT-FWD-02 drawdown control DDC-20 | TRIAL; study not started | [preregistration](docs/research_lowturn_ddc20_preregistration.md), [study start prep](docs/lt_fwd_02_study_start_prep.md), `src/moneylab/providers/upbit/lt_fwd_02_recorder.py`, `tests/test_lt_fwd_02_recorder.py` |
+| Forward-study hash backup | IMPLEMENTED | [hash backup](docs/lt_fwd_hash_backup.md), `src/moneylab/evidence/lt_fwd_hash_backup.py`, `tests/test_lt_fwd_hash_backup.py` |
+| DASH-01 operations page (private, local, read-only, no performance values) | IMPLEMENTED | `src/moneylab/dash/lt_fwd_dash.py`, `tests/test_lt_fwd_dash.py`; never deployed or published |
 | Policy and risk engine for live operation | PLANNED | [ARCHITECTURE.md](ARCHITECTURE.md) section 8 |
 | Real-time Paper Trading | PLANNED | Not validated; [ARCHITECTURE.md](ARCHITECTURE.md) section 8 |
 | Real-data backtest (BT-5) | NOT_IMPLEMENTED | Not started; `bars-export` refuses real pulls |
@@ -160,6 +165,21 @@ diagnostic record exists; it publishes no result values and is not a completed f
 [Report](docs/bt4_futility_diag_report.md) The v0.6 preregistration is a draft. BT-5 has not started. Real-time Paper Trading is not validated. The account fee is unconfirmed, so
 decisions use a conservative 25 bp assumption.
 
+**Real data: VT-M60 (judged, NOT_MET).** A volatility-targeted daily KRW-BTC strategy was preregistered and frozen
+(2026-12-19), then judged once on a validation period not used during development. The verdict was `NOT_MET`. It
+is recorded in the [LT-FWD-01 preregistration](docs/research_lowturn_preregistration.md), which carries VT-M60's
+definitions forward without changing its verdict. [VT-M60 preregistration](docs/research_vt_m60_preregistration.md)
+
+**Forward paper studies: LT-FWD-01 and LT-FWD-02 (no results yet).** Instead of more historical splits, the next
+studies are judged only on data that arrives after their preregistrations were frozen. Each day a recorder collects
+public Upbit candles, records the preregistered decisions and simulated fills (no orders), and writes hash files that
+are backed up outside this repository. LT-FWD-01 has been running since its readiness record (R 2026-12-27, first
+judgment day 2026-12-28; [readiness record](docs/lt_fwd_01_readiness_record.md)). Its preregistration schedules
+report-only interim reports at days 90, 180 and 270 and the final judgment at day 365. LT-FWD-02 (drawdown control
+DDC-20) has a frozen preregistration and is in its trial run; its study start has not been recorded yet
+([study start prep](docs/lt_fwd_02_study_start_prep.md)). Performance values are not shown before the scheduled
+reports.
+
 **Forward study: ECON-FWD-M20 (started, no results).** A forward descriptive study on Upbit KRW-BTC daily and
 hourly candles is preregistered, implemented and verified offline, and its start record was written on 2026-12-03.
 Data collection may begin only after 2027-12-06. There are no study results and no profitability evidence yet.
@@ -167,7 +187,9 @@ Data collection may begin only after 2027-12-06. There are no study results and 
 
 **Future research candidates.** On-chain wallet analysis is `FUTURE RESEARCH / UNVERIFIED IDEA`
 ([idea note](docs/research-intake/2026-11-06/WALLET_INTELLIGENCE_IDEA.md)). It is not a verified signal or an
-implementation plan.
+implementation plan. Research reference snapshots in [docs/context](docs/context/README.md) (for example ML-CTX-016
+to ML-CTX-019: dashboard cases, exchange net-flow as a risk-control candidate, flow data sources, a backtest
+checklist review) are reference material only; nothing in them has been adopted, approved or implemented.
 
 ## Roadmap
 
@@ -182,9 +204,9 @@ flowchart LR
 | Stage | Goal | Main deliverables | Status | To move on (proposed) |
 |---|---|---|---|---|
 | 1. Research Foundation | Reproducible data and validation base | Capture, replay, backtest engine, statistics, knowledge records | Mostly built; statistical issue open | Reproducible tests; statistical issue handled; preregistration frozen |
-| 2. Strategy Discovery & Validation | Decide on strategies after costs | Daily long/cash candidates, real-data evaluation | BT-5 not started | Leakage-controlled out-of-sample net result; robustness and capacity review |
-| 3. Replay & Paper Trading | Test operating conditions | Real-time paper service, ledger, fill gap measurement | Offline parts only | Stable paper operation; reconciliation; drawdown and outage controls |
-| 4. Restricted Live Trading | Prove behaviour with bounded capital | Risk engine, execution adapter, credential isolation | Not implemented | Separate Work Order; explicit human approval; legal and API review; bounded tests |
+| 2. Strategy Discovery & Validation | Decide on strategies after costs | Daily long/cash candidates, real-data evaluation | VT-M60 judged NOT_MET; LT-FWD-01 forward study running, LT-FWD-02 in trial | Leakage-controlled out-of-sample net result; robustness and capacity review |
+| 3. Replay & Paper Trading | Test operating conditions | Real-time paper service, ledger, fill gap measurement | Daily forward paper recording with simulated fills; no real-time service | Stable paper operation; reconciliation; drawdown and outage controls |
+| 4. Restricted Live Trading | Prove behaviour with bounded capital | Risk engine, execution adapter, credential isolation | Not implemented | Explicit human approval; legal and API review; bounded tests |
 | 5. 24/7 Agentic Trading Operations | Long-term operation with AI-assisted research | Monitoring, cost accounting, agent authority limits | Not implemented | Ongoing: net system P&L after all costs; monitored safety |
 
 No dates or return targets are promised. Failing a gate means stop, diagnose or reject, not automatic promotion.
@@ -200,7 +222,7 @@ No dates or return targets are promised. Failing a gate means stop, diagnose or 
 | Reproducibility | Atomic writes, manifests, read-only verify commands, pinned dependencies | `src/moneylab/storage/`, `requirements.txt` |
 | Quality | Offline tests, ruff and scoped mypy on Windows CI; experimental Linux job (non-blocking) | [ci-tests.yml](.github/workflows/ci-tests.yml) |
 | Safety engineering | Secret redaction, public-data-only Upbit adapter tests, offline kill switch | `src/moneylab/core/redaction.py`, `tests/test_architecture_and_cli.py` |
-| Agent governance | Immutable Work Orders, human gates, fail-closed guard | [docs/tasks](docs/tasks/README.md), [workflow](docs/agent_workflow.md) |
+| Agent governance | Operating rules v3: every merge, including preregistration freezes, goes through a merge gate (Windows CI, a fresh independent review of the exact head, gate checks G1–G5); user-only steps and prohibited actions; fail-closed guard | [CLAUDE.md](CLAUDE.md), [workflow](docs/agent_workflow.md), `src/moneylab/ops/agent_merge.py` |
 
 An offline kill switch exists for simulations. It is not a live risk-management system.
 
@@ -237,10 +259,17 @@ Claude Code is used as an engineering assistant. Design decisions, approvals and
 The controls below were introduced progressively, so earlier commits predate some of them.
 
 ```text
-Research / Design → Work Order → Human Gate Authorization → Claude Code → Tests / Audit → PR / CI / Merge
+Task → agent/ branch → Tests → PR → Windows CI + independent Codex review of the exact head → merge gate (G1–G5)
 ```
 
-`Proposal ≠ Work Order ≠ Approval ≠ Execution`
+`Proposal ≠ Approval ≠ Execution`
+
+Since operating rules v3 (PR #76, 2026-12-22), new work runs without Work Orders: the coding agent implements, tests and
+opens PRs, an independent reviewer checks each exact PR head, and only the merge gate merges. Some steps stay with the
+user (for example deleting data, opening a test split, changing a frozen preregistration, switching to paper or live
+trading), and some are never done under any approval (real orders, wallet connections, API keys, automated trading).
+Earlier work used immutable Work Orders and per-gate human authorization; those contracts remain in
+[docs/tasks](docs/tasks/README.md) as history.
 
 These controls govern how an AI coding agent changes this repository. They are not capital approval, live-trading
 authorization or a runtime risk engine. The guard is one text-matching layer, not a sandbox.
@@ -252,14 +281,17 @@ authorization or a runtime risk engine. The guard is one text-matching layer, no
 - [docs/live_execution_design.md](docs/live_execution_design.md): design only, not implemented
 - [docs/research-intake/2026-11-06/README.md](docs/research-intake/2026-11-06/README.md): non-authoritative research notes; not requirements, implementation approval or evidence of profitability
 - [docs/public/econ_fwd_m20/README.md](docs/public/econ_fwd_m20/README.md): ECON-FWD-M20 status, verification record, known failures and data-rights status (no results yet)
-- [docs/tasks/README.md](docs/tasks/README.md): Work Order contract
+- [docs/research_lowturn_preregistration.md](docs/research_lowturn_preregistration.md), [docs/research_lowturn_ddc20_preregistration.md](docs/research_lowturn_ddc20_preregistration.md): frozen LT-FWD-01 and LT-FWD-02 preregistrations
+- [docs/context/README.md](docs/context/README.md): research reference snapshots (non-authoritative)
+- [docs/tasks/README.md](docs/tasks/README.md): Work Order contract (historical; superseded by operating rules v3 for new work)
 - [CLAUDE.md](CLAUDE.md): rules for the coding assistant
 - [docs/history/README_v0.1-v0.4.md](docs/history/README_v0.1-v0.4.md): development history (original notes)
 
 ## Limitations & License
 
 - Not a production trading system today. There is no live order path.
-- No profitability claim. Backtest results so far are synthetic; the only real-data study reported so far was rejected after costs.
+- No profitability claim. The real-data studies judged so far did not pass: the v0.4 microstructure study was rejected
+  after costs and VT-M60 was judged `NOT_MET`. The forward paper studies have no results yet.
 - Statistical procedures are still being validated, and the v0.6 preregistration is not frozen.
 - Polymarket appears only as earlier work: its public API returned HTTP 451 in the development environment and the
   cause was not determined. No bypass is implemented. Other markets are possibilities, not work in progress.
