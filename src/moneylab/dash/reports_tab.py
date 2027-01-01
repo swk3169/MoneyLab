@@ -3,19 +3,21 @@
 It shows the study-mode report files the recorders wrote (`processed/<study>/reports/interim_<t>_*.json` and
 `final_*.json`) as they are: nothing is computed here. User decisions (plan option 1): performance values stay
 hidden until each study's J0 + 90 interim report, so a study shows values only from its own report files, and
-an interim report's values only once its date J0 + t has come (the recorder writes it after that day's run; a
-file dated earlier is listed but not shown). Trial-mode reports are listed by name only.
+a report only from the time its recorder may write it (interim t: J0 + t d 01:05 UTC; final: J0 + 365 d 01:05
+UTC; a file dated earlier is listed but not shown). J0 comes only from a start record the recorder would accept
+(the study, mode "study", label STUDY, the frozen preregistration, J0 = R + 1 day). Trial-mode reports are listed
+by name only.
 
 A report is shown only when it reads as the recorder's report: the study's schema, mode "study", and the kind
 and point its file name says. Each shows its file SHA-256, the code commit and input cutoff it names, and:
-- the cell metrics table ("cells", the preregistration's metrics per cell as the report gives them);
-- every other field as written (operational review G1 - G4, grades, P1 - P4, promotion order, ...), in a bounded
-  nested list; the input pull list and the decision list are counted, not listed.
+- a summary table of selected metrics per cell, then every field of every cell as written;
+- every other field as written (operational review G1 - G4, grades, P1 - P4, promotion order, ...);
+all in bounded nested lists sharing one budget per report; the input pull list and the decision list are
+counted, not listed. Numbers are shown as the JSON gives them (not rounded).
 """
 from __future__ import annotations
 
-import math
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +29,14 @@ CELL_COLUMNS = (("n_returns", "returns"), ("annualized_net_log_return", "annuali
                 ("mean_weight", "mean weight"), ("max_weight", "max weight"), ("trades", "trades"))
 COUNTED = ("inputs", "decisions")  # long lists: their length only
 SKIPPED = ("cells", "schema", "study", "mode", "kind", "t", "code_commit", "input_cutoff_utc", "label", "start_label")
-MAX_LEAVES = 400
+MAX_LEAVES = 400  # entries (table rows, list items) per report, shared by every part of it
 MAX_DEPTH = 5
 MAX_TEXT = 160
+# the start record the recorders accept (load_start): the study, mode "study" and the frozen preregistration
+PREREG_SHA256 = {"LT-FWD-01": "7d444efe1c1cc4e9768e5174f5678d124d884c453de7e4bc915b221fc1a500e4",  # lt_fwd
+                 "LT-FWD-02": "ce54e90ad89efdba2fd1c9a27382a67bb14299c89deb4130f33cf0400ea5eedb"}  # lt_fwd_ddc
+RECORD_NOT_BEFORE = timedelta(hours=1, minutes=5)  # both recorders: reports run after that day's record run
+FINAL_AFTER = timedelta(days=ops.PERIOD_DAYS, hours=1, minutes=5)  # both recorders: J0 + 365 d 01:05 UTC
 
 
 def _num(v: Any) -> str:
@@ -38,7 +45,7 @@ def _num(v: Any) -> str:
     if isinstance(v, int):
         return str(v)
     if isinstance(v, float):
-        return "nan" if math.isnan(v) else f"{v:.6g}"
+        return repr(v)  # the value as the report's JSON writes it (shortest round-trip form)
     return dash.UNSHOWN
 
 
@@ -49,26 +56,27 @@ def _text(v: Any) -> str:
     return s if len(s) <= MAX_TEXT else s[:MAX_TEXT] + "…"
 
 
+MORE = "<li class='muted'>(more not shown)</li>"
+
+
 def _tree(v: Any, budget: list[int], depth: int = 0) -> str:
-    """A bounded nested list of a report field: scalars as they are (escaped), dicts and lists nested."""
+    """A bounded nested list of a report field: scalars as they are (escaped), dicts and lists nested. Every list
+    item takes one entry of the report's shared budget, so the output stays bounded whatever the shape."""
     e = dash._e
-    if budget[0] <= 0:
-        return "<span class='muted'>(more not shown)</span>"
     if isinstance(v, dict) or isinstance(v, list):
         items = list(v.items()) if isinstance(v, dict) else [(f"[{i}]", x) for i, x in enumerate(v)]
         if not items:
             return "{}" if isinstance(v, dict) else "[]"
         if depth >= MAX_DEPTH:
-            budget[0] -= 1
             return f"<span class='muted'>({len(items)} entries)</span>"
         rows = []
         for k, x in items:
             if budget[0] <= 0:
-                rows.append("<li class='muted'>(more not shown)</li>")
+                rows.append(MORE)
                 break
+            budget[0] -= 1
             rows.append(f"<li><b>{e(_text(k))}</b>: {_tree(x, budget, depth + 1)}</li>")
         return "<ul>" + "".join(rows) + "</ul>"
-    budget[0] -= 1
     return e(_text(v))
 
 
@@ -93,13 +101,21 @@ def _why_not(doc: dict[str, Any] | None, spec: dash.Spec, kind: tuple[str, int |
     return None
 
 
-def _cells_html(cells: Any) -> list[str]:
+def _cells_html(cells: Any, budget: list[int]) -> list[str]:
+    """A summary table of selected metrics per cell, then every field of every cell as written (same budget)."""
     e = dash._e
     if not isinstance(cells, dict) or not cells:
         return []
-    parts = ["<table><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
+    parts = ["<p class='muted'>Selected metrics per cell (every field of every cell follows the table):</p>",
+             "<table><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
     for name, m in cells.items():
+        if budget[0] <= 0:
+            parts.append(f"<tr><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(more not shown)</td></tr>")
+            break
+        budget[0] -= 1
         if not isinstance(m, dict):
+            parts.append(f"<tr><td>{e(_text(name))}</td><td colspan='{len(CELL_COLUMNS)}' class='muted'>"
+                         "(not a metrics entry)</td></tr>")
             continue
         if "unavailable" in m:
             parts.append(f"<tr><td>{e(_text(name))}</td><td colspan='{len(CELL_COLUMNS)}' class='muted'>"
@@ -108,31 +124,44 @@ def _cells_html(cells: Any) -> list[str]:
         parts.append(f"<tr><td>{e(_text(name))}</td>" + "".join(f"<td>{e(_num(m.get(k)))}</td>"
                                                                for k, _h in CELL_COLUMNS) + "</tr>")
     parts.append("</table>")
+    parts.append("<details><summary>Every field of every cell</summary>" + _tree(cells, budget, 1) + "</details>")
     return parts
 
 
-def study_reports(data: Path, spec: dash.Spec, today: date) -> dict[str, Any]:
+def _j0(start: dict[str, Any] | None, spec: dash.Spec) -> tuple[datetime | None, str | None]:
+    """J0 from a start record the recorder would accept for the study (load_start): the study, mode "study", the
+    frozen preregistration, the recorder's schema and label, R at 00:00 UTC and J0 = R + 1 day."""
+    if start is None:
+        return None, "no readable start record (J0 unknown)"
+    if start.get("study") != spec.study_id or start.get("mode") != "study" or start.get("label") != "STUDY" \
+            or start.get("schema") != spec.schema or start.get("prereg_sha256") != PREREG_SHA256[spec.study_id]:
+        return None, "the start record is not this study's study-mode record of the frozen preregistration"
+    r, j0 = dash._parse_utc(start.get("r_day")), dash._parse_utc(start.get("j0"))
+    if r is None or j0 is None or r != r.replace(hour=0, minute=0, second=0, microsecond=0) \
+            or j0 != r + timedelta(days=1):
+        return None, "the start record's R and J0 are not the recorder's calendar (J0 = R + 1 day, 00:00 UTC)"
+    return j0, None
+
+
+def study_reports(data: Path, spec: dash.Spec, now: datetime) -> dict[str, Any]:
     """The study's start (J0) and its report files: each listed, shown when it reads as the recorder's report and
-    its date has come; the trial's report file names."""
+    the time the recorder may write it has come (interim t: J0 + t d 01:05 UTC; final: J0 + 365 d 01:05 UTC);
+    the trial's report file names."""
     study = data / "processed" / spec.study_dirs["study"]
     start = dash._doc(study / "start.json")
-    j0 = None
-    if start is not None:
-        try:
-            j0 = date.fromisoformat(str(start.get("j0", ""))[:10])
-        except ValueError:
-            j0 = None
-    out: dict[str, Any] = {"j0": j0, "reports": [], "trial": []}
+    j0, start_why = _j0(start, spec)
+    out: dict[str, Any] = {"j0": j0.date() if j0 else None, "start_why": start_why if start else None,
+                           "reports": [], "trial": []}
     for p in dash._files(study / "reports", "*"):
         kind = _kind(p.name)
         item: dict[str, Any] = {"name": p.name if kind else "(unexpected file name)", "shown": False, "why": None}
         if kind is None:
             item["why"] = "not a report file name"
         elif j0 is None:
-            item["why"] = "no readable start record (J0 unknown)"
-        elif kind[0] == "interim" and today < j0 + timedelta(days=kind[1] or 0):
+            item["why"] = start_why
+        elif kind[0] == "interim" and now < j0 + timedelta(days=kind[1] or 0) + RECORD_NOT_BEFORE:
             item["why"] = f"dated before J0 + {kind[1]}: not shown"
-        elif kind[0] == "final" and today < j0 + timedelta(days=ops.PERIOD_DAYS):
+        elif kind[0] == "final" and now < j0 + FINAL_AFTER:
             item["why"] = f"dated before J0 + {ops.PERIOD_DAYS}: not shown"
         else:
             doc = dash._doc(p)
@@ -148,14 +177,15 @@ def study_reports(data: Path, spec: dash.Spec, today: date) -> dict[str, Any]:
 
 def reports_html(data: Path, now: datetime) -> list[str]:
     e = dash._e
-    today = now.date()
     parts = ["<h1>Reports</h1><p class='muted'>The study-mode report files as the recorders wrote them; nothing is "
              "computed on this page. A study shows performance values only from its own reports, an interim report "
              "only from its date J0 + t on. Trial reports are listed by name only.</p>"]
     for spec in (dash.LT1, dash.LT2):
-        r = study_reports(data, spec, today)
+        r = study_reports(data, spec, now)
         parts.append(f"<h2>{e(spec.study_id)}</h2>")
-        if r["j0"] is None:
+        if r["start_why"]:
+            parts.append(f"<p class='bad'>{e(r['start_why'])}: no report is shown.</p>")
+        elif r["j0"] is None:
             parts.append("<p class='muted'>The study has not started (no readable start record).</p>")
         else:
             sched = ", ".join(f"J0 + {t} = {(r['j0'] + timedelta(days=t)).isoformat()}" for t in ops.INTERIM_DAYS)
@@ -175,12 +205,16 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                          f"{e(dash._fmt(doc.get('code_commit'), dash._HEX, 40))}; input cutoff "
                          f"{e(_text(doc.get('input_cutoff_utc')))}; start label {e(_text(doc.get('start_label')))}"
                          f"</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
-            parts += _cells_html(doc.get("cells"))
             budget = [MAX_LEAVES]
+            parts += _cells_html(doc.get("cells"), budget)
             rest = []
             for k, v in doc.items():
                 if k in SKIPPED:
                     continue
+                if budget[0] <= 0:
+                    rest.append(MORE)
+                    break
+                budget[0] -= 1
                 if k in COUNTED and isinstance(v, list):
                     rest.append(f"<li><b>{e(k)}</b>: {len(v)} entries</li>")
                 else:
