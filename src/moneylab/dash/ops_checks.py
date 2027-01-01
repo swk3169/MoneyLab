@@ -230,7 +230,7 @@ def _j0_as_written_ok(data: Path, spec: dash.Spec, j0: date | None) -> bool:
     """The study start record's j0 as written is a valid UTC timestamp at 00:00 of the date DASH-01 read."""
     doc = dash._doc(data / "processed" / spec.study_dirs["study"] / "start.json")
     t = dash._parse_utc(doc.get("j0")) if isinstance(doc, dict) else None
-    return t is not None and j0 is not None and t.date() == j0 and (t.hour, t.minute, t.second) == (0, 0, 0)
+    return t is not None and j0 is not None and t.date() == j0 and (t.hour, t.minute, t.second, t.microsecond) == (0, 0, 0, 0)
 
 
 def local_zone_label(now: datetime | None = None) -> str:
@@ -254,10 +254,12 @@ def next_report(summary: dict[str, Any], today: date) -> tuple[str, date] | None
     return (f"end of period J0 + {PERIOD_DAYS}", end) if end >= today else None
 
 
-def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] | None = None
-               ) -> list[tuple[str, str]]:
-    """(date, reasons) found by the existing checks from J0 on, newest first; '—' for study-wide problems."""
-    j0 = _j0(summary)
+def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] | None = None,
+               j0_known: bool = True) -> list[tuple[str, str]]:
+    """(date, reasons) found by the existing checks from J0 on, newest first; '—' for study-wide problems.
+    j0_known False (the start record's J0 does not read as written): only what was observed (the day checks, the
+    requests), no missing date inferred from J0."""
+    j0 = _j0(summary) if j0_known else None
     if summary.get("start") is None and not summary.get("start_problem"):
         return []
     out: list[tuple[str, str]] = []
@@ -342,6 +344,11 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
                    tasks_text: str | None, state_dir: Path | None, now: datetime,
                    reqs: list[dict[str, Any]] | None = None) -> Checks:
     today = now.astimezone(UTC).date()
+    study = [s for s in summaries if s["mode"] == "study"]
+    started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
+    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 is not a whole UTC timestamp
+    # (DASH-01 keeps only the date part of the timestamp, so read the J0 as written)
+    j0_unknown = started and (_j0(study[0]) is None or not _j0_as_written_ok(data, spec, _j0(study[0])))
     rows = []
     for s in summaries:
         mode = s["mode"]
@@ -350,18 +357,14 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
             continue
         lr = last_run(data, spec, mode)
         j0 = _j0(s)
+        known = not (mode == "study" and j0_unknown)  # no obligation or report date from an unknown J0
         rows.append(RecordRow(mode, True, lr, lr is not None and now - lr[1] > RECORD_LATE,
-                              mode == "study" and j0 is not None and j0 < today,
-                              next_report(s, today) if mode == "study" else None))
+                              mode == "study" and known and j0 is not None and j0 < today,
+                              next_report(s, today) if mode == "study" and known else None))
     log = state_dir / STATE_SUBDIR[study_id] / "logs" / "hash_backup.log" if state_dir is not None else None
     b = last_backup(log)
-    study = [s for s in summaries if s["mode"] == "study"]
-    started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
-    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 is not a whole UTC timestamp
-    # (DASH-01 keeps only the date part of the timestamp, so read the J0 as written)
-    j0_unknown = started and (_j0(study[0]) is None or not _j0_as_written_ok(data, spec, _j0(study[0])))
     if started:
-        devs = deviations(study[0], today, reqs)
+        devs = deviations(study[0], today, reqs, j0_known=not j0_unknown)
         if j0_unknown and not study[0].get("start_problem"):
             devs.insert(0, ("—", "시작 기록의 J0를 읽을 수 없음 (J0 모름: 날짜별 점검 못 함)"))
     else:  # before the study: the trial's integrity problems (no readiness criteria)

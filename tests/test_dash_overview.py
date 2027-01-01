@@ -100,7 +100,7 @@ def test_the_problem_table_is_worst_first_and_at_most_seven_rows():
     table = "".join(overview.problems_html(fs))
     assert table.count("<tr><td>") == overview.PROBLEM_ROWS and "4건 더 있습니다" in table
     assert "결과 NOT_RUN_YET, 한 번도 실행 안 됨" not in table  # ranked below the problems
-    assert fs[-2].value == "결과 NOT_RUN_YET, 한 번도 실행 안 됨, 다음 실행 2027-01-06 오전 10:10:00"
+    assert fs[-2].value == f"결과 NOT_RUN_YET, 한 번도 실행 안 됨, 다음 실행 2027-01-06 오전 10:10:00 ({ops.local_zone_label(NOW)})"
 
 
 def test_every_status_is_a_symbol_and_a_word():
@@ -167,7 +167,7 @@ def test_a_known_backup_failure_stays_a_problem():
 def test_an_unreadable_next_run_is_not_ok():
     t = ops.Task("MoneyLab LT-FWD-02 daily", "2027-01-05 오전 10:10:01", "OK", True, dash.UNSHOWN)
     assert ops.status_of_task(t) == "warn"
-    assert overview.findings(_checks(tasks=[t]), NOW)[0].value.endswith("다음 실행 읽을 수 없음")
+    assert overview.findings(_checks(tasks=[t]), NOW)[0].value.endswith(f"다음 실행 읽을 수 없음 ({ops.local_zone_label(NOW)})")
     assert overview.summary_status(overview.findings(_checks(tasks=[t]), NOW)) == "caution"
 
 
@@ -265,7 +265,8 @@ def test_report_labels_are_korean(label, want):
 
 
 @pytest.mark.parametrize("j0,bad", [("2027-01-02T00:00:00Z", False), ("2027-01-02T99:99:99Z", True),
-                                    ("2027-01-02T05:00:00Z", True), ("2027-01-02", True)])
+                                    ("2027-01-02T05:00:00Z", True), ("2027-01-02", True),
+                                    ("2027-01-02T00:00:00.123456Z", True), ("2027-01-02T00:00:00.000000Z", False)])
 def test_the_j0_is_read_as_written_in_the_start_record(tmp_path, j0, bad):
     import json
     data = tmp_path / "data"
@@ -278,6 +279,9 @@ def test_the_j0_is_read_as_written_in_the_start_record(tmp_path, j0, bad):
     summary = body.split("<p class='summary'>", 1)[1].split("</p>", 1)[0]
     assert ("J0를 모릅니다" in body) is bad and ("시작 기록의 J0를 읽을 수 없음" in body) is bad
     assert "<span class='bad'>✗ 문제</span>" in summary  # bad J0, or dates 01-02 .. 01-04 without a record
+    top = body.split("<details>", 1)[0]
+    # no date or obligation is inferred from an unknown J0; a valid J0 gives the missing dates and the report date
+    assert ("이 날짜 기록 없음" in top) is not bad and ("J0 + 90 = 2027-04-02" in top) is not bad
 
 
 def _on_zone(hours: int) -> datetime:
@@ -294,3 +298,5 @@ def test_the_task_times_say_when_the_pc_is_not_on_kst():
     assert ops.local_zone_label(_on_zone(9)) == "이 PC의 시간, KST"
     assert ops.local_zone_label(_on_zone(-5)) == "이 PC의 시간 UTC-5, KST 아님"
     assert "예약 작업 (이 PC의 시간 UTC-5, KST 아님)" in "".join(ops.checks_html(_checks(), _on_zone(-5)))
+    fs = overview.findings(_checks(tasks=[_task("weekly", "NOT_RUN_YET", "never")]), _on_zone(-5))
+    assert fs[0].value.endswith("(이 PC의 시간 UTC-5, KST 아님)")

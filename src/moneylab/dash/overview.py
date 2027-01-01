@@ -49,7 +49,8 @@ def findings(c: ops.Checks, now: datetime) -> list[Finding]:
             if st != "ok":
                 last = "한 번도 실행 안 됨" if t.last_run == "never" else f"마지막 실행 {_read(t.last_run)}"
                 out.append(Finding(st, f"예약 작업 {t.name}",
-                                   f"결과 {t.result}, {last}, 다음 실행 {_read(t.next_run)}"))
+                                   f"결과 {t.result}, {last}, 다음 실행 {_read(t.next_run)} "
+                                   f"({ops.local_zone_label(now)})"))
     for r in c.records:
         if not r.started or not r.due:
             continue
