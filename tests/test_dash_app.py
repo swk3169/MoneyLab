@@ -40,6 +40,11 @@ def _tree(*roots: Path) -> dict[str, tuple[int, int, str]]:
 
 @pytest.fixture
 def folders(tmp_path: Path) -> tuple[Path, Path, Path]:
+    return make_folders(tmp_path)
+
+
+def make_folders(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """LT-FWD-01 trial start and two days with a mirror, LT-FWD-02 trial start and one day, two request records."""
     data, mirror, mirror2 = tmp_path / "data", tmp_path / "mirror", tmp_path / "mirror-02"
     _w(data / "processed/lt_fwd_01-trial/start.json",
        {"label": "DRY_RUN", "r_day": "2026-12-22T00:00:00Z", "j0": "2026-12-23T00:00:00Z", "code_commit": "92e5f92",
