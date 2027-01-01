@@ -67,7 +67,7 @@ def test_a_missing_date_screen():
     table = "".join(overview.problems_html(fs))
     assert "<span class='bad'>✗ 문제</span>" in table and "이탈 2027-01-03" in table and "이 날짜 기록 없음" in table
     strip = "".join(overview.strip_html(_checks(devs=ops.deviations(_summary(days), NOW.date())), [_summary(days)], NOW.date()))
-    assert "title='2027-01-03: 기록 없음'>·</span>" in strip
+    assert "title='2027-01-03: 이 날짜 기록 없음'>·</span>" in strip
 
 
 def test_a_hash_mismatch_screen():
@@ -100,6 +100,7 @@ def test_the_problem_table_is_worst_first_and_at_most_seven_rows():
     table = "".join(overview.problems_html(fs))
     assert table.count("<tr><td>") == overview.PROBLEM_ROWS and "4건 더 있습니다" in table
     assert "결과 NOT_RUN_YET, 한 번도 실행 안 됨" not in table  # ranked below the problems
+    assert fs[-2].value == "결과 NOT_RUN_YET, 한 번도 실행 안 됨, 다음 실행 2027-01-06 오전 10:10:00"
 
 
 def test_every_status_is_a_symbol_and_a_word():
@@ -166,6 +167,7 @@ def test_a_known_backup_failure_stays_a_problem():
 def test_an_unreadable_next_run_is_not_ok():
     t = ops.Task("MoneyLab LT-FWD-02 daily", "2027-01-05 오전 10:10:01", "OK", True, dash.UNSHOWN)
     assert ops.status_of_task(t) == "warn"
+    assert overview.findings(_checks(tasks=[t]), NOW)[0].value.endswith("다음 실행 읽을 수 없음")
     assert overview.summary_status(overview.findings(_checks(tasks=[t]), NOW)) == "caution"
 
 
@@ -197,9 +199,52 @@ def test_an_unreadable_start_record_is_not_shown_as_not_started():
     assert "시작 기록을 읽을 수 없어 J0를 모릅니다" in strip and "아직 시작되지 않았습니다" not in strip
 
 
+def test_a_request_problem_on_a_date_without_a_record_shows_in_the_strip():
+    days = _days()[:3]  # 01-02 .. 01-04; today 01-05 has no run yet
+    reqs = [{"date": "2027-01-05", "total": 41, "not_ok": 0, "unanswered": 0, "malformed": 0}]
+    c = _checks(devs=ops.deviations(_summary(days), NOW.date(), reqs))
+    strip = "".join(overview.strip_html(c, [_summary(days)], NOW.date()))
+    assert "title='2027-01-05: 하루 요청 한도 초과 (41 / 40)'>✗</span>" in strip
+
+
+def _collect(tmp_path, study):
+    return ops.collect_checks("LT-FWD-02", dash.LT2, [study], tmp_path, None, None, NOW)
+
+
+def test_a_start_record_whose_j0_does_not_read_is_a_problem(tmp_path):
+    study = {"mode": "study", "start": {"label": "STUDY", "r_day": "2027-01-01", "j0": "?", "code_commit": "x"},
+             "start_problem": None, "days": [], "commit_problems": [], "mirror_problems": []}
+    c = _collect(tmp_path, study)
+    assert c.study_started and c.start_unreadable and c.devs[0][1].startswith("시작 기록의 J0를 읽을 수 없음")
+    fs = overview.findings(c, NOW)
+    assert overview.summary_status(fs) == "bad"
+    strip = "".join(overview.strip_html(c, [study], NOW.date()))
+    assert "J0를 모릅니다" in strip
+    sec = "".join(ops.checks_html(c, NOW))
+    assert "시작 기록 또는 J0를 읽을 수 없음" in sec and "시작 전" not in sec
+
+
+def test_a_lost_start_record_is_not_shown_as_not_started(tmp_path):
+    study = {"mode": "study", "start": None, "days": [], "commit_problems": [], "mirror_problems": [],
+             "start_problem": "the start record is missing or unreadable, but study evidence exists"}
+    c = _collect(tmp_path, study)
+    assert c.start_unreadable and c.devs == [("—", study["start_problem"])]
+    sec = "".join(ops.checks_html(c, NOW))
+    assert "시작 기록 또는 J0를 읽을 수 없음" in sec and "study 기록은 있지만 시작 기록이 없거나 읽을 수 없음" in sec
+    assert "시작 전" not in sec
+    assert overview.findings(c, NOW)[0].value == "study 기록은 있지만 시작 기록이 없거나 읽을 수 없음"
+
+
+def test_before_the_study_the_deviation_table_lists_the_trial_problems():
+    c = _checks(started=False, devs=[("trial 2026-12-30", "hash problems")])
+    sec = "".join(ops.checks_html(c, NOW))
+    assert "study 시작 전: trial의" in sec and "해시 불일치" in sec
+
+
 def test_reasons_are_korean_in_the_new_parts():
-    assert overview.ko_reasons("hash problems; mirror: missing copy (required in study mode); odd") == \
+    assert ops.ko_reasons("hash problems; mirror: missing copy (required in study mode); odd") == \
         "해시 불일치; 미러: 사본 없음 (study 모드 필수); odd"
+    assert "09:59 KST" in ops.ko_reason("no valid 00:59 snapshot of the date in its commit")
 
 
 def test_the_page_check_reads_what_the_server_reads(monkeypatch):

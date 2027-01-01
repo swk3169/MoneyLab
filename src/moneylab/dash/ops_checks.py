@@ -319,7 +319,7 @@ class Checks:
     backup_late: bool
     study_started: bool
     devs: list[tuple[str, str]]
-    start_unreadable: bool = False  # study evidence exists but its start record cannot be read (J0 unknown)
+    start_unreadable: bool = False  # the study has begun (evidence or a start record) but its J0 cannot be read
 
 
 def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
@@ -341,13 +341,16 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
     b = last_backup(log)
     study = [s for s in summaries if s["mode"] == "study"]
     started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
+    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 does not
+    j0_unknown = started and _j0(study[0]) is None
     if started:
         devs = deviations(study[0], today, reqs)
+        if j0_unknown and not study[0].get("start_problem"):
+            devs.insert(0, ("—", "시작 기록의 J0를 읽을 수 없음 (J0 모름: 날짜별 점검 못 함)"))
     else:  # before the study: the trial's integrity problems (no readiness criteria)
         devs = [(f"trial {d}", r) for s in summaries if s["mode"] == "trial" for d, r in trial_problems(s)]
     return Checks(study_id, today, parse_tasks(tasks_text, study_id), rows, b,
-                  b.when is not None and now - b.when > BACKUP_LATE, started, devs,
-                  bool(study) and bool(study[0].get("start_problem")))
+                  b.when is not None and now - b.when > BACKUP_LATE, started, devs, j0_unknown)
 
 
 TRIAL_PROBLEMS = ("hash problems", "no hash file", "mirror: differs", "mirror: only in mirror")
@@ -399,6 +402,10 @@ def checks_html(c: Checks, now: datetime) -> list[str]:
     parts.append("<h3>마지막 기록과 다음 보고</h3><table><tr><th>모드</th><th>마지막 기록일(UTC 날짜)</th>"
                  "<th>마지막 실행</th><th>경과</th><th>다음 보고</th></tr>")
     for r in c.records:
+        if r.mode == "study" and c.start_unreadable:
+            parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td><td colspan='4'>"
+                         f"{badge('bad', '시작 기록 또는 J0를 읽을 수 없음(study 기록은 있음)')}</td></tr>")
+            continue
         if not r.started:
             parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td><td colspan='4' class='muted'>시작 전</td></tr>")
             continue
@@ -423,14 +430,15 @@ def checks_html(c: Checks, now: datetime) -> list[str]:
                  f"<tr><td>{e(kst(b.when))}</td>{cell(st, outcome)}"
                  f"{cell('bad' if c.backup_late else 'ok' if b.when else 'warn', _age(now, b.when))}</tr></table>")
 
-    parts.append("<h3>이탈 목록 (study 모드, J0부터; 아래 상세 기록의 점검 결과)</h3>")
-    if not c.study_started:
-        parts.append("<p class='muted'>study가 아직 시작되지 않았습니다.</p>")
-    elif not c.devs:
+    if c.study_started:
+        parts.append("<h3>이탈 목록 (study 모드, J0부터; 아래 상세 기록의 점검 결과)</h3>")
+    else:
+        parts.append("<h3>이탈 목록 (study 시작 전: trial의 해시·미러·커밋 표시 문제)</h3>")
+    if not c.devs:
         parts.append(f"<p>{badge('ok', '없음')}</p>")
     else:
         parts.append("<table><tr><th>날짜</th><th>점검 결과</th></tr>")
-        parts += [f"<tr><td>{e(d)}</td>{cell('bad', r)}</tr>" for d, r in c.devs[:DEVIATIONS_SHOWN]]
+        parts += [f"<tr><td>{e(d)}</td>{cell('bad', ko_reasons(r))}</tr>" for d, r in c.devs[:DEVIATIONS_SHOWN]]
         parts.append("</table>")
         if len(c.devs) > DEVIATIONS_SHOWN:
             parts.append(f"<p class='muted'>오래된 {len(c.devs) - DEVIATIONS_SHOWN}건은 표시하지 않았습니다.</p>")
@@ -452,6 +460,48 @@ def badge(st: str, text: str = "") -> str:
 
 def cell(st: str, text: str) -> str:
     return f"<td>{badge(st, text)}</td>"
+
+
+# the DASH-01 reasons as shown in the Korean parts (the folded detail tables keep the English); unknown ones as
+# written
+REASON_KO = {
+    "no committed daily run": "커밋된 일일 실행 없음",
+    "more than one committed daily run": "커밋된 일일 실행이 둘 이상",
+    "a committed run not made by the cited commit": "인용 커밋이 아닌 코드로 만든 실행이 있음",
+    "hash problems": "해시 불일치",
+    "no hash file": "해시 파일 없음",
+    "mirror journal or publication intent problems": "미러 기록·공개 의도 문제",
+    "no start record": "시작 기록 없음",
+    "its commit has problems": "커밋에 문제 있음",
+    "published after the record date": "기록일 뒤에 공개됨",
+    "not made by the cited commit": "인용 커밋으로 만든 실행이 아님",
+    "recovered": "복구된 실행",
+    "no valid 00:59 snapshot of the date in its commit": "커밋에 그날 09:59 KST 유효 스냅샷 없음",
+    "the start record is missing or unreadable, but study evidence exists":
+        "study 기록은 있지만 시작 기록이 없거나 읽을 수 없음",
+    "no complete day pull of the date among its inputs": "입력에 그날 일봉 완전 수집 없음",
+    "no complete hour pull of the date among its inputs": "입력에 그날 시간봉 완전 수집 없음",
+    "G1 not recorded for both candidates": "두 후보 모두의 G1 기록 없음",
+    "G1 not recorded": "G1 기록 없음",
+}
+_MIRROR_KO = {"differs": "다름", "only in mirror": "미러에만 있음", "missing copy": "사본 없음", "no mirror": "미러 없음"}
+
+
+def ko_reason(r: str) -> str:
+    if r in REASON_KO:
+        return REASON_KO[r]
+    if r.startswith("mirror: "):
+        rest = r[len("mirror: "):]
+        req = rest.endswith(" (required in study mode)")
+        rest = rest.removesuffix(" (required in study mode)")
+        return f"미러: {_MIRROR_KO.get(rest, rest)}" + (" (study 모드 필수)" if req else "")
+    if r.startswith("cells missing or without decision / fill records: "):
+        return "결정·체결 기록이 없는 셀: " + r.split(": ", 1)[1]
+    return r
+
+
+def ko_reasons(text: str) -> str:
+    return "; ".join(ko_reason(r) for r in text.split("; "))
 
 
 def status_of_task(t: Task) -> str:
