@@ -156,16 +156,16 @@ def test_the_two_tabs_show_status_codes_dates_and_commits_but_no_performance_val
     assert headers["referrer-policy"] == "no-referrer" and "default-src 'none'" in headers["content-security-policy"]
     status2, _h, lt2 = _req(port, f"/lt2?key={key}")
     assert status2 == 200
-    assert _req(port, f"/?key={key}")[2].count("LT-FWD-01 operations") == 1  # "/" is the first tab
+    assert _req(port, f"/?key={key}")[2].count("<h1>LT-FWD-01 운영</h1>") == 1  # "/" is the first tab
     for body in (lt1, lt2):
         assert f"/lt1?key={key}" in body and f"/lt2?key={key}" in body  # the tabs keep the key
         text = body.split("</head>", 1)[1].replace(key, "")  # the page, not its style sheet or the random key
         assert SECRET not in text and "98765432" not in text
         for word in ("equity", "weight", "return", "drawdown", "MDD", "price", "0.123", "0.3<"):
             assert word not in text, word
-    assert "LT-FWD-01 operations" in lt1 and "LT-FWD-02" not in lt1.split("<nav>")[1].split("</nav>")[1]
+    assert "LT-FWD-01 운영" in lt1 and "LT-FWD-02" not in lt1.split("<nav>")[1].split("</nav>")[1]
     assert "2026-12-25" in lt1 and "ACTIVE" in lt1 and "TARGET" in lt1 and dash.DEFAULT_CODE[:12] in lt1
-    assert "LT-FWD-02 operations" in lt2 and "2026-12-30" in lt2 and "2 of 40" in lt2 and CODE2[:8] in lt2
+    assert "LT-FWD-02 운영" in lt2 and "2026-12-30" in lt2 and "2 of 40" in lt2 and CODE2[:8] in lt2
     assert "lt_fwd_01" not in lt2.split("</nav>")[1]
     assert _req(port, f"/nope?key={key}")[0] == 404
 

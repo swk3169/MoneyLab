@@ -248,9 +248,9 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
     if summary.get("start_problem"):
         out.append(("—", summary["start_problem"]))
     if summary.get("commit_problems"):
-        out.append(("—", f"{len(summary['commit_problems'])} commit marker problem(s) (listed below)"))
+        out.append(("—", f"커밋 표시 문제 {len(summary['commit_problems'])}건 (상세 기록 참고)"))
     if summary.get("mirror_problems"):
-        out.append(("—", f"{len(summary['mirror_problems'])} mirror journal / intent problem(s) (listed below)"))
+        out.append(("—", f"미러 기록·공개 의도 문제 {len(summary['mirror_problems'])}건 (상세 기록 참고)"))
     days = {d.date: d for d in summary.get("days", [])}
     dated: dict[str, list[str]] = {}
     if j0 is not None:
@@ -258,7 +258,7 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
         end = min(today, j0 + timedelta(days=PERIOD_DAYS))  # record dates are J0 .. J0 + 364
         while d < end:  # a date before today with no record (today's run may not have happened yet)
             if d.isoformat() not in days:
-                dated.setdefault(d.isoformat(), []).append("no record for this date")
+                dated.setdefault(d.isoformat(), []).append("이 날짜 기록 없음")
             d += timedelta(days=1)
     for k, day in days.items():
         if day.why_not and (j0 is None or k >= j0.isoformat()):
@@ -268,13 +268,13 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
             continue
         bad = []
         if r["total"] > dash.LT2_DAY_BUDGET:
-            bad.append(f"requests over the daily budget ({r['total']} of {dash.LT2_DAY_BUDGET})")
+            bad.append(f"하루 요청 한도 초과 ({r['total']} / {dash.LT2_DAY_BUDGET})")
         if r["not_ok"]:
-            bad.append(f"{r['not_ok']} response(s) not ok")
+            bad.append(f"정상 아닌 응답 {r['not_ok']}건")
         if r["unanswered"]:
-            bad.append(f"{r['unanswered']} request(s) without a response record")
+            bad.append(f"응답 기록 없는 요청 {r['unanswered']}건")
         if r["malformed"]:
-            bad.append(f"{r['malformed']} unexpected request file name(s)")
+            bad.append(f"예상 밖 요청 파일 이름 {r['malformed']}건")
         if bad:
             dated.setdefault(r["date"], []).extend(bad)
     out += [(k, "; ".join(v)) for k, v in sorted(dated.items(), reverse=True)]
@@ -288,79 +288,168 @@ def _age(now: datetime, t: datetime | None) -> str:
         return dash.UNSHOWN
     s = int((now - t).total_seconds())
     if s < 0:
-        return "in the future"
-    return f"{s // 3600} h {s % 3600 // 60} min ago"
+        return "미래 시각"
+    return f"{s // 3600}시간 {s % 3600 // 60}분 전"
 
 
-def checks_html(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
-                tasks_text: str | None, state_dir: Path | None, now: datetime,
-                reqs: list[dict[str, Any]] | None = None) -> list[str]:
-    e = dash._e
+def kst(t: datetime | None) -> str:
+    """A time as shown on the page: KST."""
+    return t.astimezone(KST).strftime("%Y-%m-%d %H:%M KST") if t is not None else "—"
+
+
+# --- the checks of one study, computed once for the page section and the overview ---------------------------------
+
+@dataclass
+class RecordRow:
+    mode: str
+    started: bool
+    last: tuple[str, datetime] | None
+    late: bool  # more than RECORD_LATE since the last daily run
+    due: bool  # study mode with J0 passed: a missing or late record is a problem
+    report: tuple[str, date] | None  # study mode: the next report
+
+
+@dataclass
+class Checks:
+    study_id: str
+    today: date
+    tasks: list[Task] | None
+    records: list[RecordRow]
+    backup: Backup
+    backup_late: bool
+    study_started: bool
+    devs: list[tuple[str, str]]
+
+
+def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
+                   tasks_text: str | None, state_dir: Path | None, now: datetime,
+                   reqs: list[dict[str, Any]] | None = None) -> Checks:
     today = now.astimezone(UTC).date()
-    parts = [f"<h2>{e(study_id)} checks</h2>"]
-
-    tasks = parse_tasks(tasks_text, study_id)
-    parts.append("<h3>Scheduled tasks (Windows local time)</h3>")
-    if tasks is None:
-        parts.append("<p class='muted'>Not read (schtasks did not answer).</p>")
-    elif not tasks:
-        parts.append(f"<p class='bad'>No task named {e(TASK_PREFIX[study_id])} ...</p>")
-    else:
-        parts.append("<table><tr><th>task</th><th>last run</th><th>last result</th><th>next run</th></tr>")
-        for t in tasks:
-            cls = "ok" if t.result_ok else "muted" if t.result == "NOT_RUN_YET" else "bad"
-            parts.append(f"<tr><td>{e(t.name)}</td><td>{e(t.last_run)}</td><td class='{cls}'>{e(t.result)}</td>"
-                         f"<td>{e(t.next_run)}</td></tr>")
-        parts.append("</table>")
-
-    parts.append("<h3>Last record and next report</h3><table><tr><th>mode</th><th>latest record date</th>"
-                 "<th>last run (UTC)</th><th>since then</th><th>next report</th></tr>")
+    rows = []
     for s in summaries:
         mode = s["mode"]
         if s.get("start") is None:
-            parts.append(f"<tr><td>{e(mode)}</td><td colspan='4' class='muted'>not started</td></tr>")
+            rows.append(RecordRow(mode, False, None, False, False, None))
             continue
         lr = last_run(data, spec, mode)
         j0 = _j0(s)
-        late = lr is not None and now - lr[1] > RECORD_LATE
-        due = j0 is not None and j0 < today and mode == "study"
-        if lr is None:
-            cells = f"<td>—</td><td>—</td><td class='{'bad' if due else 'muted'}'>no run record</td>"
-        else:
-            cells = (f"<td>{e(lr[0])}</td><td>{e(lr[1].strftime('%Y-%m-%d %H:%M'))}</td>"
-                     f"<td class='{'bad' if late and mode == 'study' else 'ok' if not late else 'muted'}'>"
-                     f"{e(_age(now, lr[1]))}</td>")
-        if mode == "study":
-            nr = next_report(s, today)
-            rep = "—" if nr is None else f"{nr[0]} = {nr[1].isoformat()} (in {(nr[1] - today).days} days)"
-        else:
-            rep = "trial: no reports"
-        parts.append(f"<tr><td>{e(mode)}</td>{cells}<td>{e(rep)}</td></tr>")
-    parts.append("</table>")
-
+        rows.append(RecordRow(mode, True, lr, lr is not None and now - lr[1] > RECORD_LATE,
+                              mode == "study" and j0 is not None and j0 < today,
+                              next_report(s, today) if mode == "study" else None))
     log = state_dir / STATE_SUBDIR[study_id] / "logs" / "hash_backup.log" if state_dir is not None else None
     b = last_backup(log)
-    late = b.when is not None and now - b.when > BACKUP_LATE
-    ok = b.status in ("CONFIRMED", "NO_CHANGE") and not late and not b.files_skipped
-    outcome = b.status + (", some files skipped (see the log)" if b.files_skipped else "")
-    when = b.when.strftime("%Y-%m-%d %H:%M KST") if b.when else "—"
-    parts.append("<h3>Hash backup (last run in its log)</h3><table><tr><th>last run</th><th>outcome</th>"
-                 f"<th>since then</th></tr><tr><td>{e(when)}</td><td class='{'ok' if ok else 'bad'}'>{e(outcome)}"
-                 f"</td><td class='{'bad' if late else 'ok'}'>{e(_age(now, b.when))}</td></tr></table>")
-
-    parts.append("<h3>Deviations (study mode, from J0; the checks above and below)</h3>")
     study = [s for s in summaries if s["mode"] == "study"]
-    if not study or study[0].get("start") is None and not study[0].get("start_problem"):
-        parts.append("<p class='muted'>The study has not started.</p>")
+    started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
+    return Checks(study_id, today, parse_tasks(tasks_text, study_id), rows, b,
+                  b.when is not None and now - b.when > BACKUP_LATE, started,
+                  deviations(study[0], today, reqs) if started else [])
+
+
+def backup_ok(c: Checks) -> bool:
+    return c.backup.status in ("CONFIRMED", "NO_CHANGE") and not c.backup_late and not c.backup.files_skipped
+
+
+MODE_KO = {"trial": "trial(시험)", "study": "study(본 연구)"}
+
+
+def checks_html(c: Checks, now: datetime) -> list[str]:
+    """The checks section: scheduled tasks, last record and next report, hash backup, deviations (Korean, KST).
+    Status cells carry a symbol and a word, not only a color."""
+    e = dash._e
+    parts = [f"<h2>{e(c.study_id)} 점검 항목</h2>"]
+
+    parts.append("<h3>예약 작업 (이 PC의 시간, KST)</h3>")
+    if c.tasks is None:
+        parts.append("<p class='warn'>? 확인 못 함: schtasks가 응답하지 않았습니다.</p>")
+    elif not c.tasks:
+        parts.append(f"<p class='bad'>✗ 문제: {e(TASK_PREFIX[c.study_id])} 이름의 작업이 없습니다.</p>")
     else:
-        devs = deviations(study[0], today, reqs)
-        if not devs:
-            parts.append("<p class='ok'>None found.</p>")
+        parts.append("<table><tr><th>작업</th><th>마지막 실행</th><th>마지막 결과</th><th>다음 실행</th></tr>")
+        for t in c.tasks:
+            st = status_of_task(t)
+            parts.append(f"<tr><td>{e(t.name)}</td><td>{e(_ko_time(t.last_run))}</td>{cell(st, t.result)}"
+                         f"<td>{e(_ko_time(t.next_run))}</td></tr>")
+        parts.append("</table>")
+
+    parts.append("<h3>마지막 기록과 다음 보고</h3><table><tr><th>모드</th><th>마지막 기록일(UTC 날짜)</th>"
+                 "<th>마지막 실행</th><th>경과</th><th>다음 보고</th></tr>")
+    for r in c.records:
+        if not r.started:
+            parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td><td colspan='4' class='muted'>시작 전</td></tr>")
+            continue
+        if r.last is None:
+            st = "bad" if r.due else "info"
+            cells = f"<td>—</td><td>—</td>{cell(st, '실행 기록 없음')}"
         else:
-            parts.append("<table><tr><th>date</th><th>what the checks found</th></tr>")
-            parts += [f"<tr><td>{e(d)}</td><td class='bad'>{e(r)}</td></tr>" for d, r in devs[:DEVIATIONS_SHOWN]]
-            parts.append("</table>")
-            if len(devs) > DEVIATIONS_SHOWN:
-                parts.append(f"<p class='muted'>{len(devs) - DEVIATIONS_SHOWN} older entries not shown.</p>")
+            st = ("bad" if r.due else "info") if r.late else "ok"
+            cells = f"<td>{e(r.last[0])}</td><td>{e(kst(r.last[1]))}</td>{cell(st, _age(now, r.last[1]))}"
+        if r.mode == "study":
+            rep = "—" if r.report is None else (f"{_report_ko(r.report[0])} = {r.report[1].isoformat()} "
+                                                f"({(r.report[1] - c.today).days}일 남음)")
+        else:
+            rep = "trial은 보고 없음"
+        parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td>{cells}<td>{e(rep)}</td></tr>")
+    parts.append("</table>")
+
+    b = c.backup
+    st = status_of_backup(c)
+    outcome = b.status + (", 일부 파일 건너뜀(로그 확인)" if b.files_skipped else "")
+    parts.append("<h3>해시 백업 (로그의 마지막 실행)</h3><table><tr><th>마지막 실행</th><th>결과</th><th>경과</th></tr>"
+                 f"<tr><td>{e(kst(b.when))}</td>{cell(st, outcome)}"
+                 f"{cell('bad' if c.backup_late else 'ok' if b.when else 'warn', _age(now, b.when))}</tr></table>")
+
+    parts.append("<h3>이탈 목록 (study 모드, J0부터; 아래 상세 기록의 점검 결과)</h3>")
+    if not c.study_started:
+        parts.append("<p class='muted'>study가 아직 시작되지 않았습니다.</p>")
+    elif not c.devs:
+        parts.append(f"<p>{badge('ok', '없음')}</p>")
+    else:
+        parts.append("<table><tr><th>날짜</th><th>점검 결과</th></tr>")
+        parts += [f"<tr><td>{e(d)}</td>{cell('bad', r)}</tr>" for d, r in c.devs[:DEVIATIONS_SHOWN]]
+        parts.append("</table>")
+        if len(c.devs) > DEVIATIONS_SHOWN:
+            parts.append(f"<p class='muted'>오래된 {len(c.devs) - DEVIATIONS_SHOWN}건은 표시하지 않았습니다.</p>")
     return parts
 
+
+# --- status words and symbols --------------------------------------------------------------------------------------
+
+# one word and symbol per status; the color (CSS class) only repeats it
+STATUS = {"ok": ("✓", "정상"), "warn": ("?", "확인 못 함"), "caution": ("⚠", "주의"), "bad": ("✗", "문제"),
+          "info": ("·", "참고")}
+
+
+def badge(st: str, text: str = "") -> str:
+    sym, word = STATUS[st]
+    tail = f" {dash._e(text)}" if text else ""
+    return f"<span class='{st}'>{sym} {word}</span>{tail}"
+
+
+def cell(st: str, text: str) -> str:
+    return f"<td>{badge(st, text)}</td>"
+
+
+def status_of_task(t: Task) -> str:
+    if t.result_ok:
+        return "warn" if t.last_run == dash.UNSHOWN else "ok"
+    if t.result in ("NOT_RUN_YET", "RUNNING", "READY"):
+        return "caution"
+    return "warn" if t.result == dash.UNSHOWN else "bad"
+
+
+def status_of_backup(c: Checks) -> str:
+    if c.backup.status in ("NOT_SET", "NO_LOG", "NO_RUN", "UNKNOWN") or c.backup.when is None:
+        return "warn"
+    if c.backup.status in ("CONFIRMED", "NO_CHANGE"):
+        return "bad" if c.backup_late else "caution" if c.backup.files_skipped else "ok"
+    return "bad"
+
+
+def _ko_time(text: str) -> str:
+    return "실행 안 됨" if text == "never" else text
+
+
+def _report_ko(label: str) -> str:
+    if label.startswith("interim "):
+        return "중간 보고 " + label[len("interim "):]
+    return "기간 끝 " + label.split(" ", 3)[-1] if label.startswith("end of period") else label
