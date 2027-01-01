@@ -150,6 +150,8 @@ def _j0(start: dict[str, Any] | None, spec: dash.Spec) -> tuple[datetime | None,
             or start.get("schema") != spec.schema or start.get("prereg_sha256") != PREREG_SHA256[spec.study_id]:
         return None, "시작 기록이 이 study의 사전등록 고정본에 대한 study 모드 기록이 아님"
     r, j0 = dash._parse_utc(start.get("r_day")), dash._parse_utc(start.get("j0"))
+    if r is not None and r.date() >= ops.J0_LAST:  # no day after it to be J0 in the calendar range
+        return None, "시작 기록의 J0가 날짜 범위를 벗어남(기간을 계산할 수 없음)"
     if r is None or j0 is None or r != r.replace(hour=0, minute=0, second=0, microsecond=0) \
             or j0 != r + timedelta(days=1):
         return None, "시작 기록의 R과 J0가 기록기 달력과 다름(J0 = R + 1일, 09:00 KST)"

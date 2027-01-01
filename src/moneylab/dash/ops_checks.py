@@ -50,6 +50,9 @@ _RESULTS = {0: "OK", 0x41300: "READY", 0x41301: "RUNNING", 0x41302: "DISABLED", 
 _NEVER = "1999-11-30"  # schtasks' last run time for a task that has not run
 _TIME_TEXT = re.compile(r"[0-9/:.\- ]{6,24}(AM|PM|오전|오후)?[0-9/:.\- ]{0,12}")
 _LOCAL = re.compile(r"(\d{4})-(\d{2})-(\d{2}) (오전|오후|AM|PM) (\d{1,2}):(\d{2}):(\d{2})")
+# the English (US) form schtasks writes, e.g. "1/4/2027 12:35:00 PM" (month first), and the 24-hour ISO form
+_LOCAL_US = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4}) (\d{1,2}):(\d{2}):(\d{2}) (AM|PM)")
+_LOCAL_24 = re.compile(r"(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2}):(\d{2})")
 _LOG_HEAD = re.compile(r"==== (\d{4})-(\d{2})-(\d{2}) +(\d{1,2}):(\d{2}):(\d{2})")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 
@@ -120,12 +123,20 @@ def parse_tasks(text: str | None, study_id: str) -> list[Task] | None:
 
 
 def local_time(text: str) -> datetime | None:
-    """A schtasks time such as '2027-01-01 오전 10:10:01' as a KST time (this PC's zone), else None."""
-    m = _LOCAL.fullmatch(text)
-    if not m:
+    """A schtasks time as this PC shows it ('2027-01-01 오전 10:10:01', '1/4/2027 12:35:00 PM' or
+    '2027-01-01 10:10:01') as a time in KST (only for ordering the times of one PC), else None. Other forms (for
+    example day-first dates) are not guessed."""
+    if m := _LOCAL.fullmatch(text):
+        y, mo, d, half, h, mi, s = m.groups()
+        hour = int(h) % 12 + (12 if half in ("오후", "PM") else 0)
+    elif m := _LOCAL_US.fullmatch(text):
+        mo, d, y, h, mi, s, half = m.groups()
+        hour = int(h) % 12 + (12 if half == "PM" else 0)
+    elif m := _LOCAL_24.fullmatch(text):
+        y, mo, d, h, mi, s = m.groups()
+        hour = int(h)
+    else:
         return None
-    y, mo, d, half, h, mi, s = m.groups()
-    hour = int(h) % 12 + (12 if half in ("오후", "PM") else 0)
     try:
         return datetime(int(y), int(mo), int(d), hour, int(mi), int(s), tzinfo=KST)
     except ValueError:
@@ -326,7 +337,12 @@ def _age(now: datetime, t: datetime | None) -> str:
 
 def kst(t: datetime | None) -> str:
     """A time as shown on the page: KST."""
-    return t.astimezone(KST).strftime("%Y-%m-%d %H:%M KST") if t is not None else "—"
+    if t is None:
+        return "—"
+    try:
+        return t.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
+    except OverflowError:  # a valid UTC time at the end of the calendar has no KST date
+        return "읽을 수 없음(달력 범위 밖)"
 
 
 # --- the checks of one study, computed once for the page section and the overview ---------------------------------

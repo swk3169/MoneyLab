@@ -332,3 +332,25 @@ def test_the_earliest_next_run_of_several_triggers_is_shown():
                       _row("MoneyLab LT-FWD-01 hash backup", "x", "2", "N/A")])
     (t,) = ops.parse_tasks(text, "LT-FWD-01")
     assert (t.result, t.next_run) == ("OK", "2027-01-01 오후 8:00:00")
+
+
+# --- DASH-APP PR 5 ----------------------------------------------------------------------------------------------
+
+def test_the_earliest_next_run_of_a_multi_trigger_task_in_english_and_24_hour_forms():
+    """PR #117 MINOR: one row per trigger; the earliest next run is kept in every form schtasks writes."""
+    for later, earlier in (("1/2/2027 8:00:00 PM", "1/2/2027 10:10:00 AM"),
+                           ("12/31/2027 9:00:00 AM", "1/2/2027 12:30:00 PM"),
+                           ("2027-01-02 20:00:00", "2027-01-02 10:10:00")):
+        text = "\n".join([HEADER, _row("MoneyLab LT-FWD-01 daily", "2027-01-01 오전 10:10:01", "0", later),
+                          _row("MoneyLab LT-FWD-01 daily", "2027-01-01 오전 10:10:01", "0", earlier)])
+        (t,) = ops.parse_tasks(text, "LT-FWD-01")
+        assert t.next_run == earlier, (later, earlier)
+    assert ops.local_time("1/4/2027 12:35:00 PM") == datetime(2027, 1, 4, 12, 35, tzinfo=ops.KST)
+    assert ops.local_time("1/4/2027 12:35:00 AM") == datetime(2027, 1, 4, 0, 35, tzinfo=ops.KST)
+    assert ops.local_time("04/01/2027 12:35:00") is None  # day-first or month-first: not guessed
+
+
+def test_a_time_at_the_end_of_the_calendar_is_unreadable_not_an_error():
+    """PR #119 round 6 MINOR: a valid UTC time whose KST date does not exist."""
+    assert ops.kst(datetime(9999, 12, 31, 15, 0, tzinfo=UTC)) == "읽을 수 없음(달력 범위 밖)"
+    assert ops.kst(datetime(9999, 12, 31, 14, 59, tzinfo=UTC)) == "9999-12-31 23:59 KST"

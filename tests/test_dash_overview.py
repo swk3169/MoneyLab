@@ -338,3 +338,24 @@ def test_a_j0_at_the_end_of_the_calendar_is_unreadable_not_a_crash(tmp_path):
              "prereg_sha256": reports_tab.PREREG_SHA256["LT-FWD-02"], "r_day": "9999-12-30T00:00:00Z",
              "j0": "9999-12-31T00:00:00Z"}
     assert reports_tab._j0(start, dash.LT2) == (None, "시작 기록의 J0가 날짜 범위를 벗어남(기간을 계산할 수 없음)")
+
+
+def test_an_r_day_at_the_end_of_the_calendar_is_unreadable(tmp_path):
+    """PR #119 round 6 MINOR: R = 9999-12-31 has no next day for J0."""
+    start = {"study": "LT-FWD-02", "mode": "study", "label": "STUDY", "schema": dash.LT2.schema,
+             "prereg_sha256": reports_tab.PREREG_SHA256["LT-FWD-02"], "r_day": "9999-12-31T00:00:00Z",
+             "j0": "9999-12-31T00:00:00Z"}
+    assert reports_tab._j0(start, dash.LT2)[0] is None
+    import json
+    st = tmp_path / "data/processed/lt_fwd_02/start.json"
+    st.parent.mkdir(parents=True)
+    st.write_text(json.dumps(start), encoding="utf-8")
+    src = app.Source(tmp_path / "data", None, dash.DEFAULT_CODE, None)
+    for tab in ("lt2", "reports"):
+        app.page(tab, src, "KEY", now=NOW)  # builds
+
+
+def test_the_summary_says_what_it_counts_after_the_study_starts():
+    line = "".join(overview.summary_html(_checks(), []))
+    assert "study 점검: J0 이후만" in line and "trial 기록은 아래 상세 기록" in line
+    assert "J0 이후만" not in "".join(overview.summary_html(_checks(started=False), []))
