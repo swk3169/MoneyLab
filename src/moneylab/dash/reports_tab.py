@@ -153,6 +153,8 @@ def _j0(start: dict[str, Any] | None, spec: dash.Spec) -> tuple[datetime | None,
     if r is None or j0 is None or r != r.replace(hour=0, minute=0, second=0, microsecond=0) \
             or j0 != r + timedelta(days=1):
         return None, "시작 기록의 R과 J0가 기록기 달력과 다름(J0 = R + 1일, 09:00 KST)"
+    if j0.date() > ops.J0_LAST:
+        return None, "시작 기록의 J0가 날짜 범위를 벗어남(기간을 계산할 수 없음)"
     return j0, None
 
 

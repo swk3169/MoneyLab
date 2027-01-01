@@ -82,7 +82,7 @@ def summary_html(c: ops.Checks, fs: list[Finding]) -> list[str]:
     counts = {k: sum(1 for f in fs if f.status == k) for k in _RANK}
     detail = ", ".join(f"{ops.STATUS[k][1]} {n}건" for k, n in counts.items() if n) or "발견된 문제 없음"
     if not c.study_started:
-        detail += " (study 시작 전: 예약 작업, 해시 백업, trial 해시·미러·커밋 표시 점검)"
+        detail += " (study 시작 전: 예약 작업, 해시 백업, trial 해시·미러·커밋 표시, 요청 점검)"
     return [f"<p class='summary'><b>{e(c.study_id)}</b> {ops.badge(st)} — {e(detail)}</p>"]
 
 

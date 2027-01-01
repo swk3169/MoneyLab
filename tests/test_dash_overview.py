@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from test_dash_app import make_folders
 
-from moneylab.dash import app, overview, page_check
+from moneylab.dash import app, overview, page_check, reports_tab
 from moneylab.dash import lt_fwd_dash as dash
 from moneylab.dash import ops_checks as ops
 
@@ -300,3 +300,41 @@ def test_the_task_times_say_when_the_pc_is_not_on_kst():
     assert "예약 작업 (이 PC의 시간 UTC-5, KST 아님)" in "".join(ops.checks_html(_checks(), _on_zone(-5)))
     fs = overview.findings(_checks(tasks=[_task("weekly", "NOT_RUN_YET", "never")]), _on_zone(-5))
     assert fs[0].value.endswith("(이 PC의 시간 UTC-5, KST 아님)")
+
+
+def _write_requests(data, day: str, n: int) -> None:
+    base = data / "raw/upbit/lt_fwd_02_requests" / day
+    base.mkdir(parents=True)
+    for k in range(n):
+        stamp = f"{day.replace('-', '')}T0220{k:02d}000000Z"
+        (base / f"req_{stamp}_daily.json").write_text("{}", encoding="utf-8")
+        (base / f"res_{stamp}_daily.json").write_text('{"status_code": 200}', encoding="utf-8")
+
+
+def test_before_the_study_request_problems_count(tmp_path):
+    data, mirror, mirror2 = make_folders(tmp_path)
+    _write_requests(data, "2026-12-31", 41)
+    body = app.page("lt2", app.Source(data, mirror, dash.DEFAULT_CODE, mirror2), "KEY", now=NOW)
+    top = body.split("<details>", 1)[0]
+    summary = top.split("<p class='summary'>", 1)[1].split("</p>", 1)[0]
+    assert "<span class='bad'>✗ 문제</span>" in summary
+    assert "요청 2026-12-31" in top and "하루 요청 한도 초과 (41 / 40)" in top
+    assert ops.request_problems([{"date": "2027-01-01", "total": 1, "not_ok": 0, "unanswered": 0,
+                                  "malformed": 0}]) == []
+
+
+def test_a_j0_at_the_end_of_the_calendar_is_unreadable_not_a_crash(tmp_path):
+    import json
+    data = tmp_path / "data"
+    st = data / "processed/lt_fwd_02/start.json"
+    st.parent.mkdir(parents=True)
+    st.write_text(json.dumps({"label": "STUDY", "r_day": "9999-12-30T00:00:00Z", "j0": "9999-12-31T00:00:00Z",
+                              "code_commit": "b87234a4f16aea13cc75cdf8f13f461259c599f6"}), encoding="utf-8")
+    src = app.Source(data, None, dash.DEFAULT_CODE, None)
+    body = app.page("lt2", src, "KEY", now=NOW)
+    assert "J0를 모릅니다" in body and "시작 기록의 J0를 읽을 수 없음" in body
+    app.page("reports", src, "KEY", now=NOW)  # builds
+    start = {"study": "LT-FWD-02", "mode": "study", "label": "STUDY", "schema": dash.LT2.schema,
+             "prereg_sha256": reports_tab.PREREG_SHA256["LT-FWD-02"], "r_day": "9999-12-30T00:00:00Z",
+             "j0": "9999-12-31T00:00:00Z"}
+    assert reports_tab._j0(start, dash.LT2) == (None, "시작 기록의 J0가 날짜 범위를 벗어남(기간을 계산할 수 없음)")

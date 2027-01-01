@@ -218,19 +218,24 @@ def last_run(data: Path, spec: dash.Spec, mode: str) -> tuple[str, datetime] | N
     return None
 
 
+J0_LAST = date.max - timedelta(days=2 * PERIOD_DAYS)  # a later J0 has no representable period: unreadable
+
+
 def _j0(summary: dict[str, Any]) -> date | None:
     st = summary.get("start") or {}
     try:
-        return date.fromisoformat(st.get("j0", ""))
+        d = date.fromisoformat(st.get("j0", ""))
     except (TypeError, ValueError):
         return None
+    return d if d <= J0_LAST else None
 
 
 def _j0_as_written_ok(data: Path, spec: dash.Spec, j0: date | None) -> bool:
     """The study start record's j0 as written is a valid UTC timestamp at 00:00 of the date DASH-01 read."""
     doc = dash._doc(data / "processed" / spec.study_dirs["study"] / "start.json")
     t = dash._parse_utc(doc.get("j0")) if isinstance(doc, dict) else None
-    return t is not None and j0 is not None and t.date() == j0 and (t.hour, t.minute, t.second, t.microsecond) == (0, 0, 0, 0)
+    return t is not None and j0 is not None and t.date() == j0 \
+        and (t.hour, t.minute, t.second, t.microsecond) == (0, 0, 0, 0)
 
 
 def local_zone_label(now: datetime | None = None) -> str:
@@ -281,8 +286,18 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
     for k, day in days.items():
         if day.why_not and (j0 is None or k >= j0.isoformat()):
             dated.setdefault(k, []).extend(day.why_not)
+    for k, bad in request_problems(reqs, j0.isoformat() if j0 is not None else None):
+        dated.setdefault(k, []).extend(bad)
+    out += [(k, "; ".join(v)) for k, v in sorted(dated.items(), reverse=True)]
+    return out
+
+
+def request_problems(reqs: list[dict[str, Any]] | None, since: str | None = None) -> list[tuple[str, list[str]]]:
+    """The LT-FWD-02 request checks of the DASH-01 request table (the budget is shared by trial and study), per
+    request date on or after since."""
+    out = []
     for r in reqs or []:
-        if j0 is not None and r["date"] < j0.isoformat():
+        if since is not None and r["date"] < since:
             continue
         bad = []
         if r["total"] > dash.LT2_DAY_BUDGET:
@@ -294,8 +309,7 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
         if r["malformed"]:
             bad.append(f"예상 밖 요청 파일 이름 {r['malformed']}건")
         if bad:
-            dated.setdefault(r["date"], []).extend(bad)
-    out += [(k, "; ".join(v)) for k, v in sorted(dated.items(), reverse=True)]
+            out.append((r["date"], bad))
     return out
 
 
@@ -367,8 +381,9 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
         devs = deviations(study[0], today, reqs, j0_known=not j0_unknown)
         if j0_unknown and not study[0].get("start_problem"):
             devs.insert(0, ("—", "시작 기록의 J0를 읽을 수 없음 (J0 모름: 날짜별 점검 못 함)"))
-    else:  # before the study: the trial's integrity problems (no readiness criteria)
+    else:  # before the study: the trial's integrity problems and the request checks (no readiness criteria)
         devs = [(f"trial {d}", r) for s in summaries if s["mode"] == "trial" for d, r in trial_problems(s)]
+        devs += [(f"요청 {d}", "; ".join(bad)) for d, bad in sorted(request_problems(reqs), reverse=True)]
     return Checks(study_id, today, parse_tasks(tasks_text, study_id), rows, b,
                   b.when is not None and now - b.when > BACKUP_LATE, started, devs, j0_unknown)
 
@@ -453,7 +468,7 @@ def checks_html(c: Checks, now: datetime) -> list[str]:
     if c.study_started:
         parts.append("<h3>이탈 목록 (study 모드, J0부터; 아래 상세 기록의 점검 결과)</h3>")
     else:
-        parts.append("<h3>이탈 목록 (study 시작 전: trial의 해시·미러·커밋 표시 문제)</h3>")
+        parts.append("<h3>이탈 목록 (study 시작 전: trial의 해시·미러·커밋 표시 문제와 요청 점검)</h3>")
     if not c.devs:
         parts.append(f"<p>{badge('ok', '없음')}</p>")
     else:
