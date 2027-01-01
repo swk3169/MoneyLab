@@ -34,8 +34,8 @@ SOURCE_REFERENCE: 공개 X 게시물(zostaff, 2026-12-31 15:54 UTC 게시, 2027-
 ## 3. 목록의 신뢰도와 한계
 
 1. **편향된 선택:** 대부분 주식 횡단면·옵션 가격결정·고빈도 미시구조 문헌이다. MoneyLab의 조건(단일 자산, 현물 long/cash, 일 1회 이하 판단, ₩1M, 수수료 25bp 가정)에 직접 맞는 문헌은 적다. 이 점은 `SRC-006`(151 Trading Strategies)에서 이미 내린 결론과 같다: 전략 목록 부족이 문제가 아니라 사전등록한 가설이 비용을 넘는지가 문제다.
-2. **반대 증거가 고르게 들어 있지 않다:** 재현·출판 후 감소 문헌(McLean-Pontiff, Hou-Xue-Zhang, Jensen-Kelly-Pedersen, Harvey-Liu-Zhu)은 들어 있지만, "변동성 관리 포트폴리오" 항목의 직접 반론(Cederburg 외 2020)은 없다.
-3. **MoneyLab이 실제로 쓰는 문헌이 빠져 있다:** LT-FWD-01이 인용한 Faber(이동평균 추세)와 Detzel 외(2021, Financial Management), LT-FWD-02가 인용한 Grossman-Zhou(1993)·Black-Perold(1992, CPPI)는 목록에 없다.
+2. **반대 증거가 고르게 들어 있지 않다:** 재현·출판 후 감소 문헌(McLean-Pontiff, Hou-Xue-Zhang, Jensen-Kelly-Pedersen, Harvey-Liu-Zhu)은 들어 있지만, "변동성 관리 포트폴리오" 항목의 직접 반론(Cederburg 외 2020)은 확인한 1~184번 항목에 없다.
+3. **MoneyLab이 실제로 쓰는 문헌이 확인한 범위에 없다:** LT-FWD-01이 인용한 Faber(이동평균 추세)와 Detzel 외(2021, Financial Management), LT-FWD-02가 인용한 Grossman-Zhou(1993)·Black-Perold(1992, CPPI)는 확인한 1~184번 항목에 없다.
 4. **목록은 근거가 아니다:** 목록에 실렸다는 사실, 게시물의 북마크·조회 수는 어떤 논문의 타당성도 보여주지 않는다. 인용할 때는 반드시 원문을 연다.
 
 ## 4. 저장소의 기존 문서와의 대응(main 4d7a7b8 기준)
