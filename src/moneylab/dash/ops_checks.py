@@ -218,12 +218,33 @@ def last_run(data: Path, spec: dash.Spec, mode: str) -> tuple[str, datetime] | N
     return None
 
 
+J0_LAST = date.max - timedelta(days=2 * PERIOD_DAYS)  # a later J0 has no representable period: unreadable
+
+
 def _j0(summary: dict[str, Any]) -> date | None:
     st = summary.get("start") or {}
     try:
-        return date.fromisoformat(st.get("j0", ""))
+        d = date.fromisoformat(st.get("j0", ""))
     except (TypeError, ValueError):
         return None
+    return d if d <= J0_LAST else None
+
+
+def _j0_as_written_ok(data: Path, spec: dash.Spec, j0: date | None) -> bool:
+    """The study start record's j0 as written is a valid UTC timestamp at 00:00 of the date DASH-01 read."""
+    doc = dash._doc(data / "processed" / spec.study_dirs["study"] / "start.json")
+    t = dash._parse_utc(doc.get("j0")) if isinstance(doc, dict) else None
+    return t is not None and j0 is not None and t.date() == j0 \
+        and (t.hour, t.minute, t.second, t.microsecond) == (0, 0, 0, 0)
+
+
+def local_zone_label(now: datetime | None = None) -> str:
+    """The scheduled-task times are this PC's local time; say so when it is not KST."""
+    off = (now or datetime.now(UTC)).astimezone().utcoffset()
+    if off == timedelta(hours=9):
+        return "이 PC의 시간, KST"
+    hours = (off or timedelta()).total_seconds() / 3600
+    return f"이 PC의 시간 UTC{hours:+g}, KST 아님"
 
 
 def next_report(summary: dict[str, Any], today: date) -> tuple[str, date] | None:
@@ -238,19 +259,21 @@ def next_report(summary: dict[str, Any], today: date) -> tuple[str, date] | None
     return (f"end of period J0 + {PERIOD_DAYS}", end) if end >= today else None
 
 
-def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] | None = None
-               ) -> list[tuple[str, str]]:
-    """(date, reasons) found by the existing checks from J0 on, newest first; '—' for study-wide problems."""
-    j0 = _j0(summary)
+def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] | None = None,
+               j0_known: bool = True) -> list[tuple[str, str]]:
+    """(date, reasons) found by the existing checks from J0 on, newest first; '—' for study-wide problems.
+    j0_known False (the start record's J0 does not read as written): only what was observed (the day checks, the
+    requests), no missing date inferred from J0."""
+    j0 = _j0(summary) if j0_known else None
     if summary.get("start") is None and not summary.get("start_problem"):
         return []
     out: list[tuple[str, str]] = []
     if summary.get("start_problem"):
         out.append(("—", summary["start_problem"]))
     if summary.get("commit_problems"):
-        out.append(("—", f"{len(summary['commit_problems'])} commit marker problem(s) (listed below)"))
+        out.append(("—", f"커밋 표시 문제 {len(summary['commit_problems'])}건 (상세 기록 참고)"))
     if summary.get("mirror_problems"):
-        out.append(("—", f"{len(summary['mirror_problems'])} mirror journal / intent problem(s) (listed below)"))
+        out.append(("—", f"미러 기록·공개 의도 문제 {len(summary['mirror_problems'])}건 (상세 기록 참고)"))
     days = {d.date: d for d in summary.get("days", [])}
     dated: dict[str, list[str]] = {}
     if j0 is not None:
@@ -258,26 +281,35 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
         end = min(today, j0 + timedelta(days=PERIOD_DAYS))  # record dates are J0 .. J0 + 364
         while d < end:  # a date before today with no record (today's run may not have happened yet)
             if d.isoformat() not in days:
-                dated.setdefault(d.isoformat(), []).append("no record for this date")
+                dated.setdefault(d.isoformat(), []).append("이 날짜 기록 없음")
             d += timedelta(days=1)
     for k, day in days.items():
         if day.why_not and (j0 is None or k >= j0.isoformat()):
             dated.setdefault(k, []).extend(day.why_not)
+    for k, bad in request_problems(reqs, j0.isoformat() if j0 is not None else None):
+        dated.setdefault(k, []).extend(bad)
+    out += [(k, "; ".join(v)) for k, v in sorted(dated.items(), reverse=True)]
+    return out
+
+
+def request_problems(reqs: list[dict[str, Any]] | None, since: str | None = None) -> list[tuple[str, list[str]]]:
+    """The LT-FWD-02 request checks of the DASH-01 request table (the budget is shared by trial and study), per
+    request date on or after since."""
+    out = []
     for r in reqs or []:
-        if j0 is not None and r["date"] < j0.isoformat():
+        if since is not None and r["date"] < since:
             continue
         bad = []
         if r["total"] > dash.LT2_DAY_BUDGET:
-            bad.append(f"requests over the daily budget ({r['total']} of {dash.LT2_DAY_BUDGET})")
+            bad.append(f"하루 요청 한도 초과 ({r['total']} / {dash.LT2_DAY_BUDGET})")
         if r["not_ok"]:
-            bad.append(f"{r['not_ok']} response(s) not ok")
+            bad.append(f"정상 아닌 응답 {r['not_ok']}건")
         if r["unanswered"]:
-            bad.append(f"{r['unanswered']} request(s) without a response record")
+            bad.append(f"응답 기록 없는 요청 {r['unanswered']}건")
         if r["malformed"]:
-            bad.append(f"{r['malformed']} unexpected request file name(s)")
+            bad.append(f"예상 밖 요청 파일 이름 {r['malformed']}건")
         if bad:
-            dated.setdefault(r["date"], []).extend(bad)
-    out += [(k, "; ".join(v)) for k, v in sorted(dated.items(), reverse=True)]
+            out.append((r["date"], bad))
     return out
 
 
@@ -288,79 +320,259 @@ def _age(now: datetime, t: datetime | None) -> str:
         return dash.UNSHOWN
     s = int((now - t).total_seconds())
     if s < 0:
-        return "in the future"
-    return f"{s // 3600} h {s % 3600 // 60} min ago"
+        return "미래 시각"
+    return f"{s // 3600}시간 {s % 3600 // 60}분 전"
 
 
-def checks_html(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
-                tasks_text: str | None, state_dir: Path | None, now: datetime,
-                reqs: list[dict[str, Any]] | None = None) -> list[str]:
-    e = dash._e
+def kst(t: datetime | None) -> str:
+    """A time as shown on the page: KST."""
+    return t.astimezone(KST).strftime("%Y-%m-%d %H:%M KST") if t is not None else "—"
+
+
+# --- the checks of one study, computed once for the page section and the overview ---------------------------------
+
+@dataclass
+class RecordRow:
+    mode: str
+    started: bool
+    last: tuple[str, datetime] | None
+    late: bool  # more than RECORD_LATE since the last daily run
+    due: bool  # study mode with J0 passed: a missing or late record is a problem
+    report: tuple[str, date] | None  # study mode: the next report
+
+
+@dataclass
+class Checks:
+    study_id: str
+    today: date
+    tasks: list[Task] | None
+    records: list[RecordRow]
+    backup: Backup
+    backup_late: bool
+    study_started: bool
+    devs: list[tuple[str, str]]
+    start_unreadable: bool = False  # the study has begun (evidence or a start record) but its J0 cannot be read
+
+
+def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
+                   tasks_text: str | None, state_dir: Path | None, now: datetime,
+                   reqs: list[dict[str, Any]] | None = None) -> Checks:
     today = now.astimezone(UTC).date()
-    parts = [f"<h2>{e(study_id)} checks</h2>"]
-
-    tasks = parse_tasks(tasks_text, study_id)
-    parts.append("<h3>Scheduled tasks (Windows local time)</h3>")
-    if tasks is None:
-        parts.append("<p class='muted'>Not read (schtasks did not answer).</p>")
-    elif not tasks:
-        parts.append(f"<p class='bad'>No task named {e(TASK_PREFIX[study_id])} ...</p>")
-    else:
-        parts.append("<table><tr><th>task</th><th>last run</th><th>last result</th><th>next run</th></tr>")
-        for t in tasks:
-            cls = "ok" if t.result_ok else "muted" if t.result == "NOT_RUN_YET" else "bad"
-            parts.append(f"<tr><td>{e(t.name)}</td><td>{e(t.last_run)}</td><td class='{cls}'>{e(t.result)}</td>"
-                         f"<td>{e(t.next_run)}</td></tr>")
-        parts.append("</table>")
-
-    parts.append("<h3>Last record and next report</h3><table><tr><th>mode</th><th>latest record date</th>"
-                 "<th>last run (UTC)</th><th>since then</th><th>next report</th></tr>")
+    study = [s for s in summaries if s["mode"] == "study"]
+    started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
+    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 is not a whole UTC timestamp
+    # (DASH-01 keeps only the date part of the timestamp, so read the J0 as written)
+    j0_unknown = started and (_j0(study[0]) is None or not _j0_as_written_ok(data, spec, _j0(study[0])))
+    rows = []
     for s in summaries:
         mode = s["mode"]
         if s.get("start") is None:
-            parts.append(f"<tr><td>{e(mode)}</td><td colspan='4' class='muted'>not started</td></tr>")
+            rows.append(RecordRow(mode, False, None, False, False, None))
             continue
         lr = last_run(data, spec, mode)
         j0 = _j0(s)
-        late = lr is not None and now - lr[1] > RECORD_LATE
-        due = j0 is not None and j0 < today and mode == "study"
-        if lr is None:
-            cells = f"<td>—</td><td>—</td><td class='{'bad' if due else 'muted'}'>no run record</td>"
-        else:
-            cells = (f"<td>{e(lr[0])}</td><td>{e(lr[1].strftime('%Y-%m-%d %H:%M'))}</td>"
-                     f"<td class='{'bad' if late and mode == 'study' else 'ok' if not late else 'muted'}'>"
-                     f"{e(_age(now, lr[1]))}</td>")
-        if mode == "study":
-            nr = next_report(s, today)
-            rep = "—" if nr is None else f"{nr[0]} = {nr[1].isoformat()} (in {(nr[1] - today).days} days)"
-        else:
-            rep = "trial: no reports"
-        parts.append(f"<tr><td>{e(mode)}</td>{cells}<td>{e(rep)}</td></tr>")
-    parts.append("</table>")
-
+        known = not (mode == "study" and j0_unknown)  # no obligation or report date from an unknown J0
+        rows.append(RecordRow(mode, True, lr, lr is not None and now - lr[1] > RECORD_LATE,
+                              mode == "study" and known and j0 is not None and j0 < today,
+                              next_report(s, today) if mode == "study" and known else None))
     log = state_dir / STATE_SUBDIR[study_id] / "logs" / "hash_backup.log" if state_dir is not None else None
     b = last_backup(log)
-    late = b.when is not None and now - b.when > BACKUP_LATE
-    ok = b.status in ("CONFIRMED", "NO_CHANGE") and not late and not b.files_skipped
-    outcome = b.status + (", some files skipped (see the log)" if b.files_skipped else "")
-    when = b.when.strftime("%Y-%m-%d %H:%M KST") if b.when else "—"
-    parts.append("<h3>Hash backup (last run in its log)</h3><table><tr><th>last run</th><th>outcome</th>"
-                 f"<th>since then</th></tr><tr><td>{e(when)}</td><td class='{'ok' if ok else 'bad'}'>{e(outcome)}"
-                 f"</td><td class='{'bad' if late else 'ok'}'>{e(_age(now, b.when))}</td></tr></table>")
+    if started:
+        devs = deviations(study[0], today, reqs, j0_known=not j0_unknown)
+        if j0_unknown and not study[0].get("start_problem"):
+            devs.insert(0, ("—", "시작 기록의 J0를 읽을 수 없음 (J0 모름: 날짜별 점검 못 함)"))
+    else:  # before the study: the trial's integrity problems and the request checks (no readiness criteria)
+        devs = [(f"trial {d}", r) for s in summaries if s["mode"] == "trial" for d, r in trial_problems(s)]
+        devs += [(f"요청 {d}", "; ".join(bad)) for d, bad in sorted(request_problems(reqs), reverse=True)]
+    return Checks(study_id, today, parse_tasks(tasks_text, study_id), rows, b,
+                  b.when is not None and now - b.when > BACKUP_LATE, started, devs, j0_unknown)
 
-    parts.append("<h3>Deviations (study mode, from J0; the checks above and below)</h3>")
-    study = [s for s in summaries if s["mode"] == "study"]
-    if not study or study[0].get("start") is None and not study[0].get("start_problem"):
-        parts.append("<p class='muted'>The study has not started.</p>")
+
+TRIAL_PROBLEMS = ("hash problems", "no hash file", "mirror: differs", "mirror: only in mirror")
+
+
+def trial_problems(summary: dict[str, Any]) -> list[tuple[str, str]]:
+    """The trial's integrity problems the DASH-01 checks found (start record, commit markers, hashes, mirror); not
+    its readiness reasons."""
+    out: list[tuple[str, str]] = []
+    if summary.get("start_problem"):
+        out.append(("—", summary["start_problem"]))
+    if summary.get("commit_problems"):
+        out.append(("—", f"커밋 표시 문제 {len(summary['commit_problems'])}건 (상세 기록 참고)"))
+    if summary.get("mirror_problems"):
+        out.append(("—", f"미러 기록·공개 의도 문제 {len(summary['mirror_problems'])}건 (상세 기록 참고)"))
+    for day in sorted(summary.get("days", []), key=lambda d: d.date, reverse=True):
+        bad = [w for w in day.why_not if w in TRIAL_PROBLEMS]
+        if bad:
+            out.append((day.date, "; ".join(bad)))
+    return out
+
+
+def backup_ok(c: Checks) -> bool:
+    return c.backup.status in ("CONFIRMED", "NO_CHANGE") and not c.backup_late and not c.backup.files_skipped
+
+
+MODE_KO = {"trial": "trial(시험)", "study": "study(본 연구)"}
+
+
+def checks_html(c: Checks, now: datetime) -> list[str]:
+    """The checks section: scheduled tasks, last record and next report, hash backup, deviations (Korean, KST).
+    Status cells carry a symbol and a word, not only a color."""
+    e = dash._e
+    parts = [f"<h2>{e(c.study_id)} 점검 항목</h2>"]
+
+    parts.append(f"<h3>예약 작업 ({e(local_zone_label(now))})</h3>")
+    if c.tasks is None:
+        parts.append("<p class='warn'>? 확인 못 함: schtasks가 응답하지 않았습니다.</p>")
+    elif not c.tasks:
+        parts.append(f"<p class='bad'>✗ 문제: {e(TASK_PREFIX[c.study_id])} 이름의 작업이 없습니다.</p>")
     else:
-        devs = deviations(study[0], today, reqs)
-        if not devs:
-            parts.append("<p class='ok'>None found.</p>")
+        parts.append("<table><tr><th>작업</th><th>마지막 실행</th><th>마지막 결과</th><th>다음 실행</th></tr>")
+        for t in c.tasks:
+            st = status_of_task(t)
+            parts.append(f"<tr><td>{e(t.name)}</td><td>{e(_ko_time(t.last_run))}</td>{cell(st, t.result)}"
+                         f"<td>{e(_ko_time(t.next_run))}</td></tr>")
+        parts.append("</table>")
+
+    parts.append("<h3>마지막 기록과 다음 보고</h3><table><tr><th>모드</th><th>마지막 기록일(UTC 날짜)</th>"
+                 "<th>마지막 실행</th><th>경과</th><th>다음 보고</th></tr>")
+    for r in c.records:
+        if r.mode == "study" and c.start_unreadable:
+            parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td><td colspan='4'>"
+                         f"{badge('bad', '시작 기록 또는 J0를 읽을 수 없음(study 기록은 있음)')}</td></tr>")
+            continue
+        if not r.started:
+            parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td><td colspan='4' class='muted'>시작 전</td></tr>")
+            continue
+        if r.last is None:
+            st = "bad" if r.due else "info"
+            cells = f"<td>—</td><td>—</td>{cell(st, '실행 기록 없음')}"
         else:
-            parts.append("<table><tr><th>date</th><th>what the checks found</th></tr>")
-            parts += [f"<tr><td>{e(d)}</td><td class='bad'>{e(r)}</td></tr>" for d, r in devs[:DEVIATIONS_SHOWN]]
-            parts.append("</table>")
-            if len(devs) > DEVIATIONS_SHOWN:
-                parts.append(f"<p class='muted'>{len(devs) - DEVIATIONS_SHOWN} older entries not shown.</p>")
+            st = ("bad" if r.due else "info") if r.late else "ok"
+            cells = f"<td>{e(r.last[0])}</td><td>{e(kst(r.last[1]))}</td>{cell(st, _age(now, r.last[1]))}"
+        if r.mode == "study":
+            rep = "—" if r.report is None else (f"{_report_ko(r.report[0])} = {r.report[1].isoformat()} "
+                                                f"({(r.report[1] - c.today).days}일 남음)")
+        else:
+            rep = "trial은 보고 없음"
+        parts.append(f"<tr><td>{e(MODE_KO[r.mode])}</td>{cells}<td>{e(rep)}</td></tr>")
+    parts.append("</table>")
+
+    b = c.backup
+    st = status_of_backup(c)
+    outcome = b.status + (", 일부 파일 건너뜀(로그 확인)" if b.files_skipped else "")
+    parts.append("<h3>해시 백업 (로그의 마지막 실행)</h3><table><tr><th>마지막 실행</th><th>결과</th><th>경과</th></tr>"
+                 f"<tr><td>{e(kst(b.when))}</td>{cell(st, outcome)}"
+                 f"{cell('bad' if c.backup_late else 'ok' if b.when else 'warn', _age(now, b.when))}</tr></table>")
+
+    if c.study_started:
+        parts.append("<h3>이탈 목록 (study 모드, J0부터; 아래 상세 기록의 점검 결과)</h3>")
+    else:
+        parts.append("<h3>이탈 목록 (study 시작 전: trial의 해시·미러·커밋 표시 문제와 요청 점검)</h3>")
+    if not c.devs:
+        parts.append(f"<p>{badge('ok', '없음')}</p>")
+    else:
+        parts.append("<table><tr><th>날짜</th><th>점검 결과</th></tr>")
+        parts += [f"<tr><td>{e(d)}</td>{cell('bad', ko_reasons(r))}</tr>" for d, r in c.devs[:DEVIATIONS_SHOWN]]
+        parts.append("</table>")
+        if len(c.devs) > DEVIATIONS_SHOWN:
+            parts.append(f"<p class='muted'>오래된 {len(c.devs) - DEVIATIONS_SHOWN}건은 표시하지 않았습니다.</p>")
     return parts
 
+
+# --- status words and symbols --------------------------------------------------------------------------------------
+
+# one word and symbol per status; the color (CSS class) only repeats it
+STATUS = {"ok": ("✓", "정상"), "warn": ("?", "확인 못 함"), "caution": ("⚠", "주의"), "bad": ("✗", "문제"),
+          "info": ("·", "참고")}
+
+
+def badge(st: str, text: str = "") -> str:
+    sym, word = STATUS[st]
+    tail = f" {dash._e(text)}" if text else ""
+    return f"<span class='{st}'>{sym} {word}</span>{tail}"
+
+
+def cell(st: str, text: str) -> str:
+    return f"<td>{badge(st, text)}</td>"
+
+
+# the DASH-01 reasons as shown in the Korean parts (the folded detail tables keep the English); unknown ones as
+# written
+REASON_KO = {
+    "no committed daily run": "커밋된 일일 실행 없음",
+    "more than one committed daily run": "커밋된 일일 실행이 둘 이상",
+    "a committed run not made by the cited commit": "인용 커밋이 아닌 코드로 만든 실행이 있음",
+    "hash problems": "해시 불일치",
+    "no hash file": "해시 파일 없음",
+    "mirror journal or publication intent problems": "미러 기록·공개 의도 문제",
+    "no start record": "시작 기록 없음",
+    "its commit has problems": "커밋에 문제 있음",
+    "published after the record date": "기록일 뒤에 공개됨",
+    "not made by the cited commit": "인용 커밋으로 만든 실행이 아님",
+    "recovered": "복구된 실행",
+    "no valid 00:59 snapshot of the date in its commit": "커밋에 그날 09:59 KST 유효 스냅샷 없음",
+    "the start record is missing or unreadable, but study evidence exists":
+        "study 기록은 있지만 시작 기록이 없거나 읽을 수 없음",
+    "no complete day pull of the date among its inputs": "입력에 그날 일봉 완전 수집 없음",
+    "no complete hour pull of the date among its inputs": "입력에 그날 시간봉 완전 수집 없음",
+    "G1 not recorded for both candidates": "두 후보 모두의 G1 기록 없음",
+    "G1 not recorded": "G1 기록 없음",
+}
+_MIRROR_KO = {"differs": "다름", "only in mirror": "미러에만 있음", "missing copy": "사본 없음", "no mirror": "미러 없음"}
+
+
+def ko_reason(r: str) -> str:
+    if r in REASON_KO:
+        return REASON_KO[r]
+    if r.startswith("mirror: "):
+        rest = r[len("mirror: "):]
+        req = rest.endswith(" (required in study mode)")
+        rest = rest.removesuffix(" (required in study mode)")
+        return f"미러: {_MIRROR_KO.get(rest, rest)}" + (" (study 모드 필수)" if req else "")
+    if r.startswith("cells missing or without decision / fill records: "):
+        return "결정·체결 기록이 없는 셀: " + r.split(": ", 1)[1]
+    return r
+
+
+def ko_reasons(text: str) -> str:
+    return "; ".join(ko_reason(r) for r in text.split("; "))
+
+
+def status_of_task(t: Task) -> str:
+    if t.result_ok:
+        return "warn" if dash.UNSHOWN in (t.last_run, t.next_run) else "ok"
+    if t.result in ("NOT_RUN_YET", "RUNNING", "READY"):
+        return "caution"
+    return "warn" if t.result == dash.UNSHOWN else "bad"
+
+
+SEVERITY = {"ok": 0, "info": 0, "warn": 1, "caution": 2, "bad": 3}
+
+
+def worst(*sts: str) -> str:
+    return max(sts, key=lambda s: SEVERITY[s])
+
+
+def status_of_backup(c: Checks) -> str:
+    """The worst of the outcome and the age: a known failure stays a problem when the time cannot be read, and a
+    late run is a problem whatever the outcome."""
+    b = c.backup
+    if b.status in ("CONFIRMED", "NO_CHANGE"):
+        outcome = "caution" if b.files_skipped else "ok"
+    elif b.status in ("NOT_SET", "NO_LOG", "NO_RUN", "UNKNOWN"):
+        outcome = "warn"
+    else:
+        outcome = "bad"
+    age = "warn" if b.when is None else "bad" if c.backup_late else "ok"
+    return worst(outcome, age)
+
+
+def _ko_time(text: str) -> str:
+    return "실행 안 됨" if text == "never" else text
+
+
+def _report_ko(label: str) -> str:
+    if label.startswith("interim "):
+        return "중간 보고 " + label[len("interim "):]
+    return "기간 끝 " + label.split(" ", 3)[-1] if label.startswith("end of period") else label

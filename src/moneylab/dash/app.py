@@ -40,10 +40,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from moneylab.dash import lt_fwd_dash as dash
 from moneylab.dash import ops_checks as ops
+from moneylab.dash import overview
 from moneylab.dash import reports_tab
 
 HOST = "127.0.0.1"
-TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"), ("reports", "Reports"))
+TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"), ("reports", "판정 리포트"))
 KEY_PARAM = "key"
 _METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"})
 _HEADERS = (("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
@@ -52,7 +53,13 @@ _HEADERS = (("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
                                         "frame-ancestors 'none'"))
 _STYLE = ("<style>body{font-family:system-ui,sans-serif;margin:24px;color:#1f2328}table{border-collapse:collapse;"
           "margin:8px 0 20px}td,th{border:1px solid #d0d7de;padding:4px 8px;font-size:13px;text-align:left}"
-          "th{background:#f6f8fa}.ok{color:#1a7f37}.bad{color:#cf222e;font-weight:600}.muted{color:#57606a}"
+          "th{background:#f6f8fa}.muted{color:#57606a}"
+          # status only: each status is a symbol and a word; its color only repeats it
+          ".ok{color:#1a7f37}.bad{color:#cf222e;font-weight:600}.caution{color:#9a6700;font-weight:600}"
+          ".warn{color:#8250df;font-weight:600}.info{color:#57606a}.summary{font-size:16px}"
+          ".strip{display:flex;flex-wrap:wrap;gap:2px;margin:6px 0}.day{display:inline-block;min-width:16px;"
+          "height:18px;padding:0 2px;border:1px solid #d0d7de;font-size:11px;text-align:center;line-height:18px}"
+          ".day.mark{border:2px solid #1f2328;font-weight:600}details{margin:12px 0}summary{cursor:pointer}"
           "nav a{display:inline-block;padding:6px 14px;margin-right:4px;border:1px solid #d0d7de;"
           "border-bottom:none;border-radius:6px 6px 0 0;text-decoration:none;color:#0969da}"
           "nav a.on{background:#f6f8fa;color:#1f2328;font-weight:600}nav{border-bottom:1px solid #d0d7de;"
@@ -86,34 +93,44 @@ def page(tab: str, src: Source, key: str, *, now: datetime) -> str:
     """One tab of the page: the static page's sections for that study (same checks, same display rules)."""
     nav = "".join(f"<a class='{'on' if t == tab else ''}' href='/{t}?{KEY_PARAM}={dash._e(key)}'>{dash._e(n)}</a>"
                   for t, n in TABS)
-    parts = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'>",
-             f"<title>{dash._e(dict(TABS)[tab])} ops (private)</title>{_STYLE}</head><body>", f"<nav>{nav}</nav>",
-             f"<p class='muted'>Read {dash._e(now.strftime('%Y-%m-%d %H:%M:%S UTC'))} (reload to read again). "
-             "Private, local, read-only. "
-             + ("Performance values appear only on this tab, as a study's own report files give them (from J0 + 90)."
+    parts = ["<!DOCTYPE html><html lang='ko'><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'>",
+             f"<title>{dash._e(dict(TABS)[tab])} 운영 (비공개)</title>{_STYLE}</head><body>", f"<nav>{nav}</nav>",
+             f"<p class='muted'>읽은 시각 {dash._e(ops.kst(now))} (새로 고침하면 다시 읽습니다). 이 PC에서만 열리는 "
+             "읽기 전용 화면입니다. "
+             + ("성과 값은 이 탭에만, 각 study의 리포트 파일에 적힌 그대로 나옵니다(J0 + 90부터)."
                 if tab == "reports" else
-                "No performance values are shown (preregistration: interim and final reports only, on the Reports "
-                "tab). An operations view: the readiness records cite the files and hashes themselves.") + "</p>"]
+                "성과 값은 보이지 않습니다(사전등록: 중간·최종 보고에서만, 판정 리포트 탭). 준비 기록은 파일과 "
+                "해시를 직접 인용합니다.") + "</p>"]
     if tab == "reports":
         parts += reports_tab.reports_html(src.data, now)
     elif tab == "lt1":
-        parts.append(f"<h1>LT-FWD-01 operations</h1><p class='muted'>Cited implementation commit "
-                     f"{dash._e(src.code_commit[:12])}.</p>")
         lt1 = src.lt1()
-        parts += ops.checks_html("LT-FWD-01", dash.LT1, lt1, src.data, src.tasks_text(), src.state, now)
-        for s in lt1:
-            parts += dash._study_html(s, src.code_commit, dash.LT1)
+        c = ops.collect_checks("LT-FWD-01", dash.LT1, lt1, src.data, src.tasks_text(), src.state, now)
+        parts += _study_top("LT-FWD-01", c, lt1, now,
+                            f"인용한 구현 커밋 {dash._e(src.code_commit[:12])}.")
+        parts += _details([p for s in lt1 for p in dash._study_html(s, src.code_commit, dash.LT1)])
     else:
-        parts.append("<h1>LT-FWD-02 operations</h1><p class='muted'>Runs must be made by the commit their start "
-                     "record names. Readiness is not counted on this page.</p>")
         # every request date for the deviations; the request table keeps its window of the latest dates
         lt2, reqs = src.lt2(), dash.lt2_requests(src.data, last=ops.ALL_DATES)
-        parts += ops.checks_html("LT-FWD-02", dash.LT2, lt2, src.data, src.tasks_text(), src.state, now, reqs)
-        for s in lt2:
-            parts += dash._study_html(s, s.get("code_commit") or "", dash.LT2)
-        parts += dash._requests_html(reqs[-dash.LT2_REQUEST_DAYS:])
+        c = ops.collect_checks("LT-FWD-02", dash.LT2, lt2, src.data, src.tasks_text(), src.state, now, reqs)
+        parts += _study_top("LT-FWD-02", c, lt2, now,
+                            "실행은 시작 기록이 적은 커밋으로 해야 합니다. 이 화면에서는 준비 일수를 세지 않습니다.")
+        parts += _details([p for s in lt2 for p in dash._study_html(s, s.get("code_commit") or "", dash.LT2)]
+                          + dash._requests_html(reqs[-dash.LT2_REQUEST_DAYS:]))
     parts.append("</body></html>")
     return "\n".join(parts)
+
+
+def _study_top(study_id: str, c: ops.Checks, summaries: list[dict[str, Any]], now: datetime, note: str) -> list[str]:
+    """The top of a study tab: summary line, problem table, record-date strip, then the checks."""
+    fs = overview.findings(c, now)
+    return ([f"<h1>{dash._e(study_id)} 운영</h1><p class='muted'>{note}</p>"] + overview.summary_html(c, fs)
+            + overview.problems_html(fs) + overview.strip_html(c, summaries, c.today) + ops.checks_html(c, now))
+
+
+def _details(parts: list[str]) -> list[str]:
+    """The DASH-01 sections (the same tables as the static page, in English), folded."""
+    return ["<details><summary>상세 기록 (DASH-01 정적 페이지와 같은 표, 영어)</summary>", *parts, "</details>"]
 
 
 def make_handler(src: Source, key: str, port_of: Callable[[], int],
@@ -217,8 +234,8 @@ def url_of(server: ThreadingHTTPServer, key: str, tab: str = TABS[0][0]) -> str:
     return f"http://{HOST}:{server.server_address[1]}/{tab}?{KEY_PARAM}={key}"
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m moneylab.dash.app", description=__doc__.splitlines()[0])
+def add_source_args(p: argparse.ArgumentParser) -> None:
+    """The options that say where the page reads from (shared with moneylab.dash.page_check)."""
     p.add_argument("--data-dir", type=Path, default=Path(os.environ.get("MONEYLAB_DATA_DIR", "C:/MoneyLab/data")))
     p.add_argument("--mirror", type=Path, default=Path(os.environ.get("MONEYLAB_LT_FWD_HASH_MIRROR",
                                                                       "C:/MoneyLab-mirror")))
@@ -229,12 +246,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MONEYLAB_STATE_DIR", "C:/MoneyLab-state")),
                    help="where the hash backup logs are (read only; default: $MONEYLAB_STATE_DIR or C:/MoneyLab-state)")
     p.add_argument("--no-tasks", action="store_true", help="do not read the scheduled task list")
+
+
+def source_of(args: argparse.Namespace) -> Source:
+    return Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror, state=args.state_dir,
+                  tasks=None if args.no_tasks else ops.run_schtasks)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m moneylab.dash.app", description=__doc__.splitlines()[0])
+    add_source_args(p)
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: chosen by the system)")
     p.add_argument("--open", action="store_true", help="open the page in the default browser")
     args = p.parse_args(argv)
-    src = Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror, state=args.state_dir,
-                 tasks=None if args.no_tasks else ops.run_schtasks)
-    server, key = make_server(src, args.port)
+    server, key = make_server(source_of(args), args.port)
     url = url_of(server, key)
     print(f"MoneyLab operations page (read-only, 127.0.0.1 only): {url}\nStop with Ctrl+C.", flush=True)
     if args.open:

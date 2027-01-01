@@ -171,10 +171,10 @@ def test_deviations_come_from_the_existing_checks():
             {"date": "2027-01-04", "total": 41, "not_ok": 1, "unanswered": 2, "malformed": 0},
             {"date": "2027-01-02", "total": 4, "not_ok": 0, "unanswered": 0, "malformed": 0}]
     devs = ops.deviations(_summary(days, commit_problems=["a", "b"]), date(2027, 1, 5), reqs)
-    assert devs == [("—", "2 commit marker problem(s) (listed below)"),
-                    ("2027-01-04", "hash problems; mirror: differs; requests over the daily budget (41 of 40); "
-                                   "1 response(s) not ok; 2 request(s) without a response record"),
-                    ("2027-01-03", "no record for this date")]
+    assert devs == [("—", "커밋 표시 문제 2건 (상세 기록 참고)"),
+                    ("2027-01-04", "hash problems; mirror: differs; 하루 요청 한도 초과 (41 / 40); "
+                                   "정상 아닌 응답 1건; 응답 기록 없는 요청 2건"),
+                    ("2027-01-03", "이 날짜 기록 없음")]
     assert ops.deviations(_summary([dash.Day("2027-01-02")]), date(2027, 1, 3)) == []
     assert ops.deviations(_summary([]), date(2027, 1, 2)) == []  # today's run may not have happened yet
     assert ops.deviations(_summary([], start=None), date(2027, 3, 1)) == []  # not started
@@ -182,7 +182,7 @@ def test_deviations_come_from_the_existing_checks():
 
 
 def _page_checks(body: str) -> str:
-    return body.split("checks</h2>", 1)[1].split("<h2>", 1)[0]
+    return body.split("점검 항목</h2>", 1)[1].split("<details>", 1)[0]
 
 
 def test_the_tabs_start_with_the_checks_and_show_no_log_text_or_command(tmp_path):
@@ -196,17 +196,17 @@ def test_the_tabs_start_with_the_checks_and_show_no_log_text_or_command(tmp_path
     now = datetime(2027, 1, 1, 7, 0, tzinfo=UTC)
     lt1, lt2 = (app.page(t, src, "KEY", now=now) for t in ("lt1", "lt2"))
     for body, sid in ((lt1, "LT-FWD-01"), (lt2, "LT-FWD-02")):
-        assert body.index(f"{sid} checks") < body.index("<h2>", body.index(f"{sid} checks") + 1)
+        assert body.index(f"{sid} 점검 항목") < body.index("<details>")
         sec = _page_checks(body)
         assert "CONFIRMED" in sec and "2027-01-01 13:10 KST" in sec
         for leak in (SHA, "secret-place", "lt_fwd_hash_backup.py", "<script>", SECRET, "equity", "return"):
             assert leak not in sec, leak
     assert "MoneyLab LT-FWD-01 daily" in lt1 and "MoneyLab LT-FWD-02" not in _page_checks(lt1)
     assert "NOT_RUN_YET" in lt2 and "MoneyLab LT-FWD-01" not in _page_checks(lt2)
-    assert "trial: no reports" in lt1
+    assert "trial은 보고 없음" in lt1
     src = app.Source(data, mirror, dash.DEFAULT_CODE, mirror2)  # neither read
     sec = _page_checks(app.page("lt1", src, "KEY", now=now))
-    assert "Not read (schtasks did not answer)" in sec and "NOT_SET" in sec
+    assert "확인 못 함: schtasks가 응답하지 않았습니다" in sec and "NOT_SET" in sec
 
 
 def test_serving_the_checks_writes_nothing(tmp_path):
@@ -262,7 +262,8 @@ def test_a_run_with_files_left_out_is_flagged_on_the_page(tmp_path):
                  encoding="utf-8")
     src = app.Source(data, None, dash.DEFAULT_CODE, None, state=state)
     sec = _page_checks(app.page("lt2", src, "KEY", now=datetime(2027, 1, 1, 5, tzinfo=UTC)))
-    assert "<td class='bad'>CONFIRMED, some files skipped (see the log)</td>" in sec and "b.json" not in sec
+    assert "<td><span class='caution'>⚠ 주의</span> CONFIRMED, 일부 파일 건너뜀(로그 확인)</td>" in sec \
+        and "b.json" not in sec
 
 
 def test_an_english_never_run_time_reads_never():
@@ -288,7 +289,7 @@ def test_no_missing_record_after_the_recording_period():
     days = [dash.Day((j0 + timedelta(days=i)).isoformat()) for i in range(ops.PERIOD_DAYS)]
     assert ops.deviations(_summary(days), j0 + timedelta(days=ops.PERIOD_DAYS + 30)) == []
     assert ops.deviations(_summary(days[:-1]), j0 + timedelta(days=ops.PERIOD_DAYS + 30)) == \
-        [((j0 + timedelta(days=ops.PERIOD_DAYS - 1)).isoformat(), "no record for this date")]
+        [((j0 + timedelta(days=ops.PERIOD_DAYS - 1)).isoformat(), "이 날짜 기록 없음")]
 
 
 def test_old_request_problems_stay_in_the_deviations(tmp_path):
@@ -309,7 +310,7 @@ def test_old_request_problems_stay_in_the_deviations(tmp_path):
             (base / d.isoformat() / f"res_{stamp}_daily.json").write_text('{"status_code": 200}', encoding="utf-8")
     src = app.Source(data, None, dash.DEFAULT_CODE, None)
     body = app.page("lt2", src, "KEY", now=datetime(2027, 1, 22, 5, tzinfo=UTC))
-    assert "requests over the daily budget (41 of 40)" in _page_checks(body)
+    assert "하루 요청 한도 초과 (41 / 40)" in _page_checks(body)
     table = body.split("LT-FWD-02 requests", 1)[1]
     assert "2027-01-02" not in table and "2027-01-21" in table and "2027-01-08" in table
 

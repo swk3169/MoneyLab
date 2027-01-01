@@ -67,7 +67,7 @@ def _text(v: Any) -> str:
     return s if len(s) <= MAX_TEXT else s[:MAX_TEXT] + "…"
 
 
-MORE = "<li class='muted'>(more not shown)</li>"
+MORE = "<li class='muted'>(더 있음, 표시 안 함)</li>"
 
 
 def _tree(v: Any, budget: list[int], depth: int = 0) -> str:
@@ -102,13 +102,13 @@ def _kind(name: str) -> tuple[str, int | None] | None:
 
 def _why_not(doc: dict[str, Any] | None, spec: dash.Spec, kind: tuple[str, int | None]) -> str | None:
     if doc is None:
-        return "unreadable"
+        return "읽을 수 없음"
     if doc.get("schema") != spec.schema or doc.get("study") != spec.study_id:
-        return "not this study's recorder schema"
+        return "이 study 기록기의 형식이 아님"
     if doc.get("mode") != "study" or doc.get("start_label") != "STUDY":
-        return "not a study-mode report (mode and start label)"
+        return "study 모드 리포트가 아님(모드와 시작 라벨)"
     if doc.get("kind") != kind[0] or (kind[0] == "interim" and doc.get("t") != kind[1]):
-        return "its kind or point differs from its file name"
+        return "종류나 시점이 파일 이름과 다름"
     return None
 
 
@@ -118,25 +118,25 @@ def _cells_html(cells: Any) -> list[str]:
     if not isinstance(cells, dict) or not cells:
         return []
     budget = [MAX_CELL_ROWS]
-    parts = ["<p class='muted'>Selected metrics per cell (every field of every cell follows the table):</p>",
+    parts = ["<p class='muted'>셀별 주요 지표 요약(표 아래에 모든 셀의 모든 항목이 있습니다):</p>",
              "<table><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
     for name, m in cells.items():
         if budget[0] <= 0:
-            parts.append(f"<tr><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(more not shown)</td></tr>")
+            parts.append(f"<tr><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(더 있음, 표시 안 함)</td></tr>")
             break
         budget[0] -= 1
         if not isinstance(m, dict):
             parts.append(f"<tr><td>{e(_text(name))}</td><td colspan='{len(CELL_COLUMNS)}' class='muted'>"
-                         "(not a metrics entry)</td></tr>")
+                         "(지표 항목이 아님)</td></tr>")
             continue
         if "unavailable" in m:
             parts.append(f"<tr><td>{e(_text(name))}</td><td colspan='{len(CELL_COLUMNS)}' class='muted'>"
-                         f"unavailable: {e(_text(m['unavailable']))}</td></tr>")
+                         f"없음(unavailable): {e(_text(m['unavailable']))}</td></tr>")
             continue
         parts.append(f"<tr><td>{e(_text(name))}</td>" + "".join(f"<td>{e(_num(m.get(k)))}</td>"
                                                                for k, _h in CELL_COLUMNS) + "</tr>")
     parts.append("</table>")
-    parts.append("<details><summary>Every field of every cell</summary>" + _tree(cells, [MAX_CELL_ENTRIES], 1)
+    parts.append("<details><summary>모든 셀의 모든 항목(리포트 원문 값)</summary>" + _tree(cells, [MAX_CELL_ENTRIES], 1)
                  + "</details>")
     return parts
 
@@ -145,14 +145,16 @@ def _j0(start: dict[str, Any] | None, spec: dash.Spec) -> tuple[datetime | None,
     """J0 from a start record the recorder would accept for the study (load_start): the study, mode "study", the
     frozen preregistration, the recorder's schema and label, R at 00:00 UTC and J0 = R + 1 day."""
     if start is None:
-        return None, "no readable start record (J0 unknown)"
+        return None, "읽을 수 있는 시작 기록이 없음(J0 모름)"
     if start.get("study") != spec.study_id or start.get("mode") != "study" or start.get("label") != "STUDY" \
             or start.get("schema") != spec.schema or start.get("prereg_sha256") != PREREG_SHA256[spec.study_id]:
-        return None, "the start record is not this study's study-mode record of the frozen preregistration"
+        return None, "시작 기록이 이 study의 사전등록 고정본에 대한 study 모드 기록이 아님"
     r, j0 = dash._parse_utc(start.get("r_day")), dash._parse_utc(start.get("j0"))
     if r is None or j0 is None or r != r.replace(hour=0, minute=0, second=0, microsecond=0) \
             or j0 != r + timedelta(days=1):
-        return None, "the start record's R and J0 are not the recorder's calendar (J0 = R + 1 day, 00:00 UTC)"
+        return None, "시작 기록의 R과 J0가 기록기 달력과 다름(J0 = R + 1일, 09:00 KST)"
+    if j0.date() > ops.J0_LAST:
+        return None, "시작 기록의 J0가 날짜 범위를 벗어남(기간을 계산할 수 없음)"
     return j0, None
 
 
@@ -171,13 +173,13 @@ def study_reports(data: Path, spec: dash.Spec, now: datetime) -> dict[str, Any]:
         kind = _kind(p.name)
         item: dict[str, Any] = {"name": p.name if kind else "(unexpected file name)", "shown": False, "why": None}
         if kind is None:
-            item["why"] = "not a report file name"
+            item["why"] = "리포트 파일 이름이 아님"
         elif j0 is None:
             item["why"] = start_why
         elif kind[0] == "interim" and now < j0 + timedelta(days=kind[1] or 0) + RECORD_NOT_BEFORE:
-            item["why"] = f"dated before J0 + {kind[1]}: not shown"
+            item["why"] = f"J0 + {kind[1]} 전 날짜라 표시하지 않음"
         elif kind[0] == "final" and now < j0 + FINAL_AFTER:
-            item["why"] = f"dated before J0 + {ops.PERIOD_DAYS}: not shown"
+            item["why"] = f"J0 + {ops.PERIOD_DAYS} 전 날짜라 표시하지 않음"
         else:
             doc = dash._doc(p)
             item["why"] = _why_not(doc, spec, kind)
@@ -192,54 +194,55 @@ def study_reports(data: Path, spec: dash.Spec, now: datetime) -> dict[str, Any]:
 
 def reports_html(data: Path, now: datetime) -> list[str]:
     e = dash._e
-    parts = ["<h1>Reports</h1><p class='muted'>The study-mode report files as the recorders wrote them; nothing is "
-             "computed on this page. A study shows performance values only from its own reports, an interim report "
-             "only from its date J0 + t on. Trial reports are listed by name only.</p>"]
+    parts = ["<h1>판정 리포트</h1><p class='muted'>기록기가 쓴 study 모드 리포트 파일을 그대로 보여 줍니다. 이 화면은 "
+             "아무것도 계산하지 않습니다. 성과 값은 각 study 자신의 리포트에서만, 중간 보고는 그 날짜(J0 + t일 10:05 KST) "
+             "이후에만 나옵니다. trial 리포트는 파일 이름만 보입니다. 리포트 안의 값과 항목 이름은 원문(영어) "
+             "그대로입니다.</p>"]
     for spec in (dash.LT1, dash.LT2):
         r = study_reports(data, spec, now)
         parts.append(f"<h2>{e(spec.study_id)}</h2>")
         if r["start_why"]:
-            parts.append(f"<p class='bad'>{e(r['start_why'])}: no report is shown.</p>")
+            parts.append(f"<p>{ops.badge('bad', r['start_why'] + ': 리포트를 표시하지 않습니다.')}</p>")
         elif r["j0"] is None:
-            parts.append("<p class='muted'>The study has not started (no readable start record).</p>")
+            parts.append("<p class='muted'>study가 아직 시작되지 않았습니다(읽을 수 있는 시작 기록 없음).</p>")
         else:
             sched = ", ".join(f"J0 + {t} = {(r['j0'] + timedelta(days=t)).isoformat()}" for t in ops.INTERIM_DAYS)
             end = (r["j0"] + timedelta(days=ops.PERIOD_DAYS)).isoformat()
-            parts.append(f"<p class='muted'>Interim reports: {e(sched)}; final after J0 + {ops.PERIOD_DAYS} = "
-                         f"{e(end)}.</p>")
+            parts.append(f"<p class='muted'>중간 보고: {e(sched)}; 최종 보고는 J0 + {ops.PERIOD_DAYS} = {e(end)} 이후(날짜는 UTC, 각 날짜 10:05 KST부터 표시).</p>")
         if not r["reports"]:
-            parts.append("<p class='muted'>No report yet.</p>")
+            parts.append("<p class='muted'>아직 리포트가 없습니다.</p>")
         for item in r["reports"]:
             if not item["shown"]:
-                parts.append(f"<h3>{e(item['name'])}</h3><p class='bad'>Not shown: {e(item['why'])}.</p>")
+                parts.append(f"<h3>{e(item['name'])}</h3><p>{ops.badge('bad', '표시 안 함: ' + str(item['why']))}</p>")
                 continue
             doc, (kind, t) = item["doc"], item["kind"]
-            title = f"interim report J0 + {t}" if kind == "interim" else "final report"
+            title = f"중간 보고 J0 + {t}" if kind == "interim" else "최종 보고"
             parts.append(f"<h3>{e(title)}: {e(item['name'])}</h3>")
-            parts.append(f"<p class='muted'>SHA-256 {e(item['sha256'] or dash.UNSHOWN)}; code commit "
-                         f"{e(dash._fmt(doc.get('code_commit'), dash._HEX, 40))}; input cutoff "
-                         f"{e(_text(doc.get('input_cutoff_utc')))}; start label {e(_text(doc.get('start_label')))}"
-                         f"</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
+            cutoff = dash._parse_utc(doc.get("input_cutoff_utc"))
+            parts.append(f"<p class='muted'>SHA-256 {e(item['sha256'] or dash.UNSHOWN)}; 코드 커밋 "
+                         f"{e(dash._fmt(doc.get('code_commit'), dash._HEX, 40))}; 입력 마감 "
+                         f"{e(ops.kst(cutoff) if cutoff else '읽을 수 없음(원문: ' + _text(doc.get('input_cutoff_utc')) + ')')}; 시작 라벨 "
+                         f"{e(_text(doc.get('start_label')))}</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
             keys = [k for k in FIRST if k in doc] + [k for k in doc if k not in FIRST and k not in SKIPPED]
             rest = []
             for i, k in enumerate(keys):
                 v = doc[k]
                 if i >= MAX_FIELDS:
-                    rest.append(f"<li class='muted'>({len(keys) - MAX_FIELDS} more fields not shown)</li>")
+                    rest.append(f"<li class='muted'>(항목 {len(keys) - MAX_FIELDS}개 더 있음, 표시 안 함)</li>")
                     break
                 if k in COUNTED and isinstance(v, list):
-                    rest.append(f"<li><b>{e(k)}</b>: {len(v)} entries</li>")
+                    rest.append(f"<li><b>{e(k)}</b>: {len(v)}개</li>")
                 else:
                     rest.append(f"<li><b>{e(_text(k))}</b>: {_tree(v, [MAX_FIELD], 1)}</li>")
             if rest:  # the conclusions and reviews first, then the cells
                 parts.append("<ul>" + "".join(rest) + "</ul>")
             parts += _cells_html(doc.get("cells"))
         if r["omitted"]:
-            parts.append(f"<p class='bad'>{r['omitted']} more files in the report folder not read (the recorders "
-                         "write at most four reports).</p>")
+            omitted = r["omitted"]
+            parts.append(f"<p>{ops.badge('bad', f'리포트 폴더의 파일 {omitted}개를 더 읽지 않았습니다(기록기는 최대 4개를 씁니다).')}</p>")
         if r["trial"]:
             more = len(r["trial"]) - MAX_TRIAL_NAMES
-            parts.append("<p class='muted'>Trial report files (not shown): "
+            parts.append("<p class='muted'>trial 리포트 파일(내용 표시 안 함): "
                          + ", ".join(e(n) for n in r["trial"][:MAX_TRIAL_NAMES])
-                         + (f" and {more} more" if more > 0 else "") + "</p>")
+                         + (f" 외 {more}개" if more > 0 else "") + "</p>")
     return parts

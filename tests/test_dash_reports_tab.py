@@ -73,11 +73,11 @@ def _lt2(body: str) -> str:
 def test_no_start_and_no_report(tmp_path):
     data = tmp_path / "data"
     body = _html(data, AFTER)
-    assert body.count("has not started") == 2
+    assert body.count("study가 아직 시작되지 않았습니다") == 2
     _start(data)
     lt2 = _lt2(_html(data, AFTER))
-    assert "No report yet" in lt2 and "J0 + 90 = 2027-04-02" in lt2 and "J0 + 270 = 2027-09-29" in lt2
-    assert "final after J0 + 365 = 2028-01-02" in lt2
+    assert "아직 리포트가 없습니다" in lt2 and "J0 + 90 = 2027-04-02" in lt2 and "J0 + 270 = 2027-09-29" in lt2
+    assert "최종 보고는 J0 + 365 = 2028-01-02 이후" in lt2
 
 
 def test_an_interim_report_is_shown_as_written_from_its_date_on(tmp_path):
@@ -85,32 +85,32 @@ def test_an_interim_report_is_shown_as_written_from_its_date_on(tmp_path):
     _start(data)
     _report(data, NAME90, _interim())
     lt2 = _lt2(_html(data, AFTER))
-    assert f"interim report J0 + 90: {NAME90}" in lt2
+    assert f"중간 보고 J0 + 90: {NAME90}" in lt2
     assert "<td>DDC-20</td><td>89</td><td>0.123456789</td><td>0.031</td><td>0.0712</td><td>1.73</td><td>0.41</td>" in lt2
-    assert "unavailable: a measurement has no value" in lt2
+    assert "없음(unavailable): a measurement has no value" in lt2
     assert "INTERIM_REPORT_ONLY" in lt2 and "<b>progress</b>: ACTIVE" in lt2 and "<b>status</b>: PASS" in lt2
-    assert "<b>inputs</b>: 1 entries" in lt2 and PULL not in lt2 and "<b>decisions</b>: 2 entries" in lt2
+    assert "<b>inputs</b>: 1개" in lt2 and PULL not in lt2 and "<b>decisions</b>: 2개" in lt2
     assert "<script>" not in lt2 and "&lt;script&gt;" in lt2
     assert dash._sha256(data / "processed/lt_fwd_02/reports" / NAME90) in lt2 and SHA40 in lt2
     # before J0 + 90 the same file is listed but not shown
     early = _lt2(_html(data, BEFORE))
-    assert "dated before J0 + 90: not shown" in early and "0.123456789" not in early and "DDC-20" not in early
+    assert "J0 + 90 전 날짜라 표시하지 않음" in early and "0.123456789" not in early and "DDC-20" not in early
 
 
 @pytest.mark.parametrize("change,why", [
-    ({"schema": "moneylab.lt_fwd_01.recorder/1"}, "not this study&#x27;s recorder schema"),
-    ({"study": "LT-FWD-01"}, "not this study&#x27;s recorder schema"),
-    ({"mode": "trial"}, "not a study-mode report (mode and start label)"),
-    ({"start_label": "DRY_RUN"}, "not a study-mode report (mode and start label)"),
-    ({"start_label": None}, "not a study-mode report (mode and start label)"),
-    ({"t": 180}, "its kind or point differs from its file name"),
-    ({"kind": "final"}, "its kind or point differs from its file name")])
+    ({"schema": "moneylab.lt_fwd_01.recorder/1"}, "이 study 기록기의 형식이 아님"),
+    ({"study": "LT-FWD-01"}, "이 study 기록기의 형식이 아님"),
+    ({"mode": "trial"}, "study 모드 리포트가 아님(모드와 시작 라벨)"),
+    ({"start_label": "DRY_RUN"}, "study 모드 리포트가 아님(모드와 시작 라벨)"),
+    ({"start_label": None}, "study 모드 리포트가 아님(모드와 시작 라벨)"),
+    ({"t": 180}, "종류나 시점이 파일 이름과 다름"),
+    ({"kind": "final"}, "종류나 시점이 파일 이름과 다름")])
 def test_a_report_that_does_not_read_as_the_recorders_is_not_shown(tmp_path, change, why):
     data = tmp_path / "data"
     _start(data)
     _report(data, NAME90, _interim(**change))
     lt2 = _lt2(_html(data, AFTER))
-    assert f"Not shown: {why}" in lt2 and "0.123456789" not in lt2
+    assert f"표시 안 함: {why}" in lt2 and "0.123456789" not in lt2
 
 
 def test_unreadable_and_unexpected_files_are_listed_only(tmp_path):
@@ -120,14 +120,14 @@ def test_unreadable_and_unexpected_files_are_listed_only(tmp_path):
     _report(data, "interim_045_20270402T030000Z.json", _interim(t=45))
     _report(data, "notes.txt", "0.123456789")
     lt2 = _lt2(_html(data, AFTER))
-    assert "Not shown: unreadable" in lt2 and lt2.count("(unexpected file name)") == 2 and "0.123456789" not in lt2
+    assert "표시 안 함: 읽을 수 없음" in lt2 and lt2.count("(unexpected file name)") == 2 and "0.123456789" not in lt2
 
 
 def test_without_a_start_record_no_report_is_shown(tmp_path):
     data = tmp_path / "data"
     _report(data, NAME90, _interim())
     lt2 = _lt2(_html(data, AFTER))
-    assert "no readable start record (J0 unknown)" in lt2 and "0.123456789" not in lt2
+    assert "읽을 수 있는 시작 기록이 없음(J0 모름)" in lt2 and "0.123456789" not in lt2
 
 
 def test_the_final_report_is_shown_only_after_the_period(tmp_path):
@@ -139,9 +139,9 @@ def test_the_final_report_is_shown_only_after_the_period(tmp_path):
            "promotion_order": ["A", "B"], "cells": {"A/E0": {"n_returns": 364, "daily_mdd": 0.2}}}
     _report(data, "final_20271229T030000Z.json", doc, dash.LT1)
     lt1 = _html(data, datetime(2027, 12, 29, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
-    assert "final report: final_20271229T030000Z.json" in lt1 and "<b>P1</b>: MET" in lt1 and "<td>0.2</td>" in lt1
+    assert "최종 보고: final_20271229T030000Z.json" in lt1 and "<b>P1</b>: MET" in lt1 and "<td>0.2</td>" in lt1
     early = _html(data, datetime(2027, 12, 27, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
-    assert "dated before J0 + 365: not shown" in early and "MET" not in early
+    assert "J0 + 365 전 날짜라 표시하지 않음" in early and "MET" not in early
 
 
 def test_trial_reports_are_names_only(tmp_path):
@@ -149,7 +149,7 @@ def test_trial_reports_are_names_only(tmp_path):
     _start(data)
     _report(data, NAME90, _interim(mode="trial"), mode="trial")
     lt2 = _lt2(_html(data, AFTER))
-    assert f"Trial report files (not shown): {NAME90}" in lt2 and "0.123456789" not in lt2 and "No report yet" in lt2
+    assert f"trial 리포트 파일(내용 표시 안 함): {NAME90}" in lt2 and "0.123456789" not in lt2 and "아직 리포트가 없습니다" in lt2
 
 
 def test_a_large_report_is_bounded(tmp_path):
@@ -158,7 +158,7 @@ def test_a_large_report_is_bounded(tmp_path):
     big = {f"k{i}": {"v": [i] * 5, "s": "x" * 1000} for i in range(500)}
     _report(data, NAME90, _interim(operational_review=big))
     lt2 = _lt2(_html(data, AFTER))
-    assert "(more not shown)" in lt2 and "x" * 1000 not in lt2 and len(lt2) < 200_000
+    assert "(더 있음, 표시 안 함)" in lt2 and "x" * 1000 not in lt2 and len(lt2) < 200_000
 
 
 def test_the_study_tabs_still_show_no_report_values_and_the_tab_needs_the_key(tmp_path):
@@ -202,7 +202,7 @@ def test_only_the_recorders_study_start_record_unlocks_reports(tmp_path, change)
     _start(data, **change)
     _report(data, NAME90, _interim())
     lt2 = _lt2(_html(data, AFTER))
-    assert "no report is shown" in lt2 and "0.123456789" not in lt2 and "Not shown:" in lt2
+    assert "리포트를 표시하지 않습니다" in lt2 and "0.123456789" not in lt2 and "표시 안 함:" in lt2
 
 
 def test_reports_are_shown_from_the_time_the_recorder_may_write_them(tmp_path):
@@ -229,7 +229,7 @@ def test_the_output_is_bounded_whatever_the_shape(tmp_path, change):
     _start(data)
     _report(data, NAME90, _interim(**change))
     lt2 = _lt2(_html(data, AFTER))
-    assert ("(more not shown)" in lt2 or "more fields not shown" in lt2) and len(lt2) < 3_000_000
+    assert ("(더 있음, 표시 안 함)" in lt2 or "개 더 있음, 표시 안 함" in lt2) and len(lt2) < 3_000_000
 
 
 def test_every_cell_field_is_shown_as_written(tmp_path):
@@ -238,7 +238,7 @@ def test_every_cell_field_is_shown_as_written(tmp_path):
     _start(data)
     _report(data, NAME90, _interim())
     lt2 = _lt2(_html(data, AFTER))
-    assert "Selected metrics per cell" in lt2 and "Every field of every cell" in lt2
+    assert "셀별 주요 지표 요약" in lt2 and "모든 셀의 모든 항목" in lt2
     assert "<b>monthly_log_returns</b>: <ul><li><b>2027-01</b>: 0.01</li></ul>" in lt2
 
 
@@ -266,7 +266,7 @@ def test_a_real_sized_final_report_shows_its_conclusions(tmp_path, spec, cells):
     part = body.split("<h2>LT-FWD-02</h2>")[0 if spec is dash.LT1 else 1]
     assert "<b>P4</b>: NOT_MET" in part and "<b>promotion_order</b>" in part and "<b>status</b>: PASS" in part
     assert f"C{cells - 1:03d}/E{(cells - 1) % 3}" in part  # the last cell still in the table
-    assert part.index("<b>grades</b>") < part.index("Selected metrics per cell")
+    assert part.index("<b>grades</b>") < part.index("셀별 주요 지표 요약")
 
 
 def test_many_report_files_and_trial_names_are_bounded(tmp_path):
@@ -277,8 +277,8 @@ def test_many_report_files_and_trial_names_are_bounded(tmp_path):
         _report(data, f"interim_090_20270402T0300{i:02d}Z.json", _interim())
         _report(data, f"interim_090_20270402T0300{i:02d}Z.json", _interim(), mode="trial")
     lt2 = _lt2(_html(data, AFTER))
-    assert lt2.count("interim report J0 + 90:") == reports_tab.MAX_REPORTS
-    assert "20 more files in the report folder not read" in lt2 and " and 10 more</p>" in lt2
+    assert lt2.count("중간 보고 J0 + 90:") == reports_tab.MAX_REPORTS
+    assert "리포트 폴더의 파일 20개를 더 읽지 않았습니다" in lt2 and " 외 10개</p>" in lt2
 
 
 
@@ -295,7 +295,7 @@ def test_long_fields_before_grades_do_not_hide_the_grades(tmp_path):
            "grades": {"A": {"P1": "MET", "grade": "REJECT"}}, "promotion_order": []}
     _report(data, "final_20271229T030000Z.json", json.dumps(doc, sort_keys=True), dash.LT1)
     lt1 = _html(data, datetime(2027, 12, 29, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
-    assert "<b>grade</b>: REJECT" in lt1 and "(more not shown)" in lt1
+    assert "<b>grade</b>: REJECT" in lt1 and "(더 있음, 표시 안 함)" in lt1
     assert lt1.index("<b>grades</b>") < lt1.index("<b>daily_vs_final_ledger</b>")
 
 
@@ -307,4 +307,4 @@ def test_unexpected_files_do_not_displace_reports(tmp_path):
         _report(data, f"aaa_junk_{i:02d}.json", "{}")
     _report(data, NAME90, _interim())
     lt2 = _lt2(_html(data, AFTER))
-    assert f"interim report J0 + 90: {NAME90}" in lt2 and "6 more files in the report folder not read" in lt2
+    assert f"중간 보고 J0 + 90: {NAME90}" in lt2 and "리포트 폴더의 파일 6개를 더 읽지 않았습니다" in lt2
