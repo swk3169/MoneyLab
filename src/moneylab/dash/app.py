@@ -1,15 +1,16 @@
 """DASH-APP: the DASH-01 operations view as a private local web page (127.0.0.1 only, read-only, never deployed).
 
 It serves the same checks and the same display rules as the static page (`moneylab.dash.lt_fwd_dash`): recorder
-status codes, dates and commit ids only. Prices, weights, equity, returns, drawdowns and any other performance
-value are never shown; the preregistrations report performance only in the interim reports (J0 + 90 / 180 / 270)
-and the final report (the report tab is a later change). Every page is built from the study outputs at request
+status codes, dates and commit ids only. On the two study tabs, prices, weights, equity, returns, drawdowns and
+any other performance value are never shown; the preregistrations report performance only in the interim reports
+(J0 + 90 / 180 / 270) and the final report, which the Reports tab shows as written (`moneylab.dash.reports_tab`:
+study mode only, an interim report only from its date on). Every page is built from the study outputs at request
 time with the static page's reading functions, which open files for reading only; this module writes nothing.
 
 - Binds only to 127.0.0.1 (no option to change it). The port is chosen by the system unless --port is given.
 - At start it makes a random access key (`secrets`) and prints the page URL with the key. A request without the
   key, with another key, or for another host name is refused (403); the key is compared in constant time.
-- Each tab starts with the operations checks of `moneylab.dash.ops_checks` (scheduled task results, time since the
+- Each study tab starts with the operations checks of `moneylab.dash.ops_checks` (scheduled task results, time since the
   last record, the last hash backup run, the next report date, deviations). Reading the task list runs
   `schtasks /query` (a query; --no-tasks skips it); the backup log under --state-dir is only read.
 - Only GET is served (other methods: 405). Responses are not cached and send no referrer.
@@ -39,9 +40,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from moneylab.dash import lt_fwd_dash as dash
 from moneylab.dash import ops_checks as ops
+from moneylab.dash import reports_tab
 
 HOST = "127.0.0.1"
-TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"))
+TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"), ("reports", "Reports"))
 KEY_PARAM = "key"
 _METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"})
 _HEADERS = (("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
@@ -87,9 +89,14 @@ def page(tab: str, src: Source, key: str, *, now: datetime) -> str:
     parts = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'>",
              f"<title>{dash._e(dict(TABS)[tab])} ops (private)</title>{_STYLE}</head><body>", f"<nav>{nav}</nav>",
              f"<p class='muted'>Read {dash._e(now.strftime('%Y-%m-%d %H:%M:%S UTC'))} (reload to read again). "
-             "Private, local, read-only. No performance values are shown (preregistration: interim and final "
-             "reports only). An operations view: the readiness records cite the files and hashes themselves.</p>"]
-    if tab == "lt1":
+             "Private, local, read-only. "
+             + ("Performance values appear only on this tab, as a study's own report files give them (from J0 + 90)."
+                if tab == "reports" else
+                "No performance values are shown (preregistration: interim and final reports only, on the Reports "
+                "tab). An operations view: the readiness records cite the files and hashes themselves.") + "</p>"]
+    if tab == "reports":
+        parts += reports_tab.reports_html(src.data, now)
+    elif tab == "lt1":
         parts.append(f"<h1>LT-FWD-01 operations</h1><p class='muted'>Cited implementation commit "
                      f"{dash._e(src.code_commit[:12])}.</p>")
         lt1 = src.lt1()

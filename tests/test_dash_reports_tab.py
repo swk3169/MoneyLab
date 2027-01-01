@@ -1,0 +1,180 @@
+"""DASH-APP PR 3: the report tab (offline; synthetic report files in the recorders' layout).
+
+Checks: study-mode reports are shown as written once their date has come (interim J0 + t, final J0 + 365) and
+only when they read as the study's recorder reports; anything else is listed by name only; trial reports are
+names only; the study tabs still show no performance value; values are escaped and bounded; reading writes
+nothing; the tab needs the key like the others."""
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_dash_app import _req, _tree, make_folders
+
+from moneylab.dash import app, reports_tab
+from moneylab.dash import lt_fwd_dash as dash
+
+J0 = "2027-01-02"
+SHA40 = "b87234a4f16aea13cc75cdf8f13f461259c599f6"
+PULL = "raw/upbit/lt_fwd_02_candles/day_KRW-BTC_20270402T022003000000Z/pull.json"
+
+
+def _w(p: Path, doc: Any) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+
+
+def _start(data: Path, spec: dash.Spec = dash.LT2, j0: str = J0) -> None:
+    _w(data / "processed" / spec.study_dirs["study"] / "start.json",
+       {"label": "STUDY", "r_day": "2027-01-01T00:00:00Z", "j0": f"{j0}T00:00:00Z", "code_commit": SHA40})
+
+
+def _interim(spec: dash.Spec = dash.LT2, t: int = 90, **kw: Any) -> dict[str, Any]:
+    doc = {"schema": spec.schema, "study": spec.study_id, "mode": "study", "kind": "interim", "t": t,
+           "start_label": "STUDY", "input_cutoff_utc": "2027-04-02T02:20:05Z", "inputs": [{"dir": PULL}],
+           "code_commit": SHA40, "decisions": ["E7 x", "E8 y"],
+           "cells": {"DDC-20": {"n_returns": 89, "annualized_net_log_return": 0.123456789, "total_simple_return": 0.031,
+                                "daily_mdd": 0.0712, "calmar": 1.73, "mean_weight": 0.41, "max_weight": 0.9,
+                                "trades": 12, "monthly_log_returns": {"2027-01": 0.01}},
+                     "B5-DDC-20": {"unavailable": "a measurement has no value"}},
+           "label": "INTERIM_REPORT_ONLY (no pass is declared; values and rules do not change)",
+           "operational_review": {"g1": {"DDC-20": {"missing_dates": [], "longest_consecutive": 0,
+                                                    "progress": "ACTIVE", "risk": "NONE"}},
+                                  "g4": {"status": "PASS", "note": "<script>alert(1)</script>"}}}
+    doc.update(kw)
+    return doc
+
+
+def _report(data: Path, name: str, doc: Any, spec: dash.Spec = dash.LT2, mode: str = "study") -> None:
+    _w(data / "processed" / spec.study_dirs[mode] / "reports" / name, doc)
+
+
+NAME90 = "interim_090_20270402T030000123456Z.json"
+AFTER = datetime(2027, 4, 2, 5, tzinfo=UTC)
+BEFORE = datetime(2027, 4, 1, 23, tzinfo=UTC)
+
+
+def _html(data: Path, now: datetime) -> str:
+    return "\n".join(reports_tab.reports_html(data, now))
+
+
+def _lt2(body: str) -> str:
+    return body.split("<h2>LT-FWD-02</h2>", 1)[1]
+
+
+def test_no_start_and_no_report(tmp_path):
+    data = tmp_path / "data"
+    body = _html(data, AFTER)
+    assert body.count("has not started") == 2
+    _start(data)
+    lt2 = _lt2(_html(data, AFTER))
+    assert "No report yet" in lt2 and "J0 + 90 = 2027-04-02" in lt2 and "J0 + 270 = 2027-09-29" in lt2
+    assert "final after J0 + 365 = 2028-01-02" in lt2
+
+
+def test_an_interim_report_is_shown_as_written_from_its_date_on(tmp_path):
+    data = tmp_path / "data"
+    _start(data)
+    _report(data, NAME90, _interim())
+    lt2 = _lt2(_html(data, AFTER))
+    assert f"interim report J0 + 90: {NAME90}" in lt2
+    assert "<td>DDC-20</td><td>89</td><td>0.123457</td><td>0.031</td><td>0.0712</td><td>1.73</td><td>0.41</td>" in lt2
+    assert "unavailable: a measurement has no value" in lt2
+    assert "INTERIM_REPORT_ONLY" in lt2 and "<b>progress</b>: ACTIVE" in lt2 and "<b>status</b>: PASS" in lt2
+    assert "<b>inputs</b>: 1 entries" in lt2 and PULL not in lt2 and "<b>decisions</b>: 2 entries" in lt2
+    assert "<script>" not in lt2 and "&lt;script&gt;" in lt2
+    assert dash._sha256(data / "processed/lt_fwd_02/reports" / NAME90) in lt2 and SHA40 in lt2
+    # before J0 + 90 the same file is listed but not shown
+    early = _lt2(_html(data, BEFORE))
+    assert "dated before J0 + 90: not shown" in early and "0.123457" not in early and "DDC-20" not in early
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"schema": "moneylab.lt_fwd_01.recorder/1"}, "not this study&#x27;s recorder schema"),
+    ({"study": "LT-FWD-01"}, "not this study&#x27;s recorder schema"),
+    ({"mode": "trial"}, "not a study-mode report"),
+    ({"t": 180}, "its kind or point differs from its file name"),
+    ({"kind": "final"}, "its kind or point differs from its file name")])
+def test_a_report_that_does_not_read_as_the_recorders_is_not_shown(tmp_path, change, why):
+    data = tmp_path / "data"
+    _start(data)
+    _report(data, NAME90, _interim(**change))
+    lt2 = _lt2(_html(data, AFTER))
+    assert f"Not shown: {why}" in lt2 and "0.123457" not in lt2
+
+
+def test_unreadable_and_unexpected_files_are_listed_only(tmp_path):
+    data = tmp_path / "data"
+    _start(data)
+    _report(data, NAME90, "{not json")
+    _report(data, "interim_045_20270402T030000Z.json", _interim(t=45))
+    _report(data, "notes.txt", "0.123457")
+    lt2 = _lt2(_html(data, AFTER))
+    assert "Not shown: unreadable" in lt2 and lt2.count("(unexpected file name)") == 2 and "0.123457" not in lt2
+
+
+def test_without_a_start_record_no_report_is_shown(tmp_path):
+    data = tmp_path / "data"
+    _report(data, NAME90, _interim())
+    lt2 = _lt2(_html(data, AFTER))
+    assert "no readable start record (J0 unknown)" in lt2 and "0.123457" not in lt2
+
+
+def test_the_final_report_is_shown_only_after_the_period(tmp_path):
+    data = tmp_path / "data"
+    _start(data, dash.LT1, "2026-12-28")
+    doc = {"schema": dash.LT1.schema, "study": "LT-FWD-01", "mode": "study", "kind": "final", "code_commit": SHA40,
+           "input_cutoff_utc": "2027-12-29T02:00:00Z", "grades": {"A": {"P1": "MET", "grade": "G-A"}},
+           "promotion_order": ["A", "B"], "cells": {"A/E0": {"n_returns": 364, "daily_mdd": 0.2}}}
+    _report(data, "final_20271229T030000Z.json", doc, dash.LT1)
+    lt1 = _html(data, datetime(2027, 12, 29, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
+    assert "final report: final_20271229T030000Z.json" in lt1 and "<b>P1</b>: MET" in lt1 and "<td>0.2</td>" in lt1
+    early = _html(data, datetime(2027, 12, 27, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
+    assert "dated before J0 + 365: not shown" in early and "MET" not in early
+
+
+def test_trial_reports_are_names_only(tmp_path):
+    data = tmp_path / "data"
+    _start(data)
+    _report(data, NAME90, _interim(mode="trial"), mode="trial")
+    lt2 = _lt2(_html(data, AFTER))
+    assert f"Trial report files (not shown): {NAME90}" in lt2 and "0.123457" not in lt2 and "No report yet" in lt2
+
+
+def test_a_large_report_is_bounded(tmp_path):
+    data = tmp_path / "data"
+    _start(data)
+    big = {f"k{i}": {"v": [i] * 5, "s": "x" * 1000} for i in range(500)}
+    _report(data, NAME90, _interim(operational_review=big))
+    lt2 = _lt2(_html(data, AFTER))
+    assert "(more not shown)" in lt2 and "x" * 1000 not in lt2 and len(lt2) < 200_000
+
+
+def test_the_study_tabs_still_show_no_report_values_and_the_tab_needs_the_key(tmp_path):
+    data, mirror, mirror2 = make_folders(tmp_path)
+    _start(data, j0="2026-01-02")  # J0 + 90 has passed by the served (real) clock
+    _report(data, NAME90, _interim())
+    src = app.Source(data, mirror, dash.DEFAULT_CODE, mirror2)
+    for tab in ("lt1", "lt2"):
+        body = app.page(tab, src, "KEY", now=AFTER).split("</head>", 1)[1]
+        assert "0.123457" not in body and "0.123456789" not in body and "INTERIM_REPORT_ONLY" not in body
+    rep = app.page("reports", src, "KEY", now=AFTER)
+    assert "0.123457" in rep and "href='/reports?key=KEY'" in rep
+    server, key = app.make_server(src)
+    import threading
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = server.server_address[1]
+        before = _tree(data, mirror, mirror2)
+        assert _req(port, "/reports")[0] == 403 and _req(port, "/reports?key=x")[0] == 403
+        status, _h, body = _req(port, f"/reports?key={key}")
+        assert status == 200 and "0.123457" in body
+        assert _tree(data, mirror, mirror2) == before
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(5)
