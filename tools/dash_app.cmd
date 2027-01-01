@@ -5,11 +5,11 @@ rem the page URL and its access key (printed below too). Close this window or pr
 rem It installs nothing and writes nothing; set MONEYLAB_PYTHON to use another Python 3.14.
 setlocal
 cd /d "%~dp0.."
-set PYTHONPATH=%CD%\src
-set PYTHONDONTWRITEBYTECODE=1
-if not defined MONEYLAB_PYTHON set MONEYLAB_PYTHON=C:\MoneyLab\.venv\Scripts\python.exe
-if not defined MONEYLAB_DATA_DIR set MONEYLAB_DATA_DIR=C:\MoneyLab\data
-if not defined MONEYLAB_LT_FWD_HASH_MIRROR set MONEYLAB_LT_FWD_HASH_MIRROR=C:\MoneyLab-mirror
-if not defined MONEYLAB_LT_FWD2_HASH_MIRROR set MONEYLAB_LT_FWD2_HASH_MIRROR=C:\MoneyLab-mirror-02
+set "PYTHONPATH=%CD%\src"
+set "PYTHONDONTWRITEBYTECODE=1"
+if not defined MONEYLAB_PYTHON set "MONEYLAB_PYTHON=C:\MoneyLab\.venv\Scripts\python.exe"
+if not defined MONEYLAB_DATA_DIR set "MONEYLAB_DATA_DIR=C:\MoneyLab\data"
+if not defined MONEYLAB_LT_FWD_HASH_MIRROR set "MONEYLAB_LT_FWD_HASH_MIRROR=C:\MoneyLab-mirror"
+if not defined MONEYLAB_LT_FWD2_HASH_MIRROR set "MONEYLAB_LT_FWD2_HASH_MIRROR=C:\MoneyLab-mirror-02"
 "%MONEYLAB_PYTHON%" -m moneylab.dash.app --open %*
 endlocal

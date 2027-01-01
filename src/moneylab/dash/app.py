@@ -10,9 +10,11 @@ time with the static page's reading functions, which open files for reading only
 - At start it makes a random access key (`secrets`) and prints the page URL with the key. A request without the
   key, with another key, or for another host name is refused (403); the key is compared in constant time.
 - Only GET is served (other methods: 405). Responses are not cached and send no referrer.
+- Logs show only the method, the tab and the status code, never the key or other request text.
+- `-B` keeps Python from writing bytecode files (tools/dash_app.cmd sets PYTHONDONTWRITEBYTECODE instead).
 
-    python -m moneylab.dash.app [--data-dir C:/MoneyLab/data] [--mirror C:/MoneyLab-mirror]
-                                [--code-commit <sha>] [--lt2-mirror DIR] [--port N] [--open]
+    python -B -m moneylab.dash.app [--data-dir C:/MoneyLab/data] [--mirror C:/MoneyLab-mirror]
+                                   [--code-commit <sha>] [--lt2-mirror DIR] [--port N] [--open]
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ from moneylab.dash import lt_fwd_dash as dash
 HOST = "127.0.0.1"
 TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"))
 KEY_PARAM = "key"
+_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"})
 _HEADERS = (("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
             ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
             ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; "
@@ -111,10 +114,12 @@ def make_handler(src: Source, key: str, port_of: Callable[[], int],
 
         def do_GET(self) -> None:  # noqa: N802 (http.server's name)
             url = urlsplit(self.path)
-            given = parse_qs(url.query).get(KEY_PARAM, [""])
+            given = parse_qs(url.query, keep_blank_values=True).get(KEY_PARAM, [""])
             # a page for this server's own address only (a page from another site that points a host name at
-            # 127.0.0.1 sends that name), and only with the key printed at start
-            host_ok = self.headers.get("Host", "") in (f"{HOST}:{port_of()}", f"localhost:{port_of()}")
+            # 127.0.0.1 sends that name), and only with the key printed at start; exactly one Host header and
+            # exactly one key parameter (blank ones count)
+            hosts = self.headers.get_all("Host") or []
+            host_ok = len(hosts) == 1 and hosts[0] in (f"{HOST}:{port_of()}", f"localhost:{port_of()}")
             if not host_ok or len(given) != 1 or not hmac.compare_digest(given[0].encode(), key.encode()):
                 self._refuse(HTTPStatus.FORBIDDEN)
                 return
@@ -135,10 +140,23 @@ def make_handler(src: Source, key: str, port_of: Callable[[], int],
 
         do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_CONNECT = _not_get  # noqa: N815
 
+        # Logs name only a known method, a known tab and the numeric status: never request text (the path, the
+        # query with the key, a key put in the path, or the text of a malformed request).
+        def _route(self) -> str:
+            path = urlsplit(getattr(self, "path", "") or "").path.strip("/") or TABS[0][0]
+            return "/" + path if path in dict(TABS) else "-"
+
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            method = getattr(self, "command", None)
+            status = int(code) if isinstance(code, int) else "-"  # HTTPStatus is an int
+            sys.stderr.write(f"{self.log_date_time_string()} {method if method in _METHODS else '-'} "
+                             f"{self._route()} {status}\n")
+
+        def log_error(self, format: str, *args: Any) -> None:  # noqa: A002 (http.server's signature)
+            sys.stderr.write(f"{self.log_date_time_string()} request refused\n")
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 (http.server's signature)
-            # the request path without its query, so the key is not logged
-            sys.stderr.write(f"{self.log_date_time_string()} {self.command} {urlsplit(self.path).path} "
-                             f"{args[1] if len(args) > 1 else ''}\n")
+            sys.stderr.write(f"{self.log_date_time_string()} -\n")
 
     return Handler
 

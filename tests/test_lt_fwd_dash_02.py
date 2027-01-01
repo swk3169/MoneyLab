@@ -231,6 +231,15 @@ def test_request_files_in_a_folder_below_the_date_count_as_the_recorder_counts_t
     assert sum(budget.used(datetime(2026, 12, 30, 12, tzinfo=UTC)).values()) == r["total"]
 
 
+
+def test_a_request_is_answered_only_by_the_response_in_its_own_folder(data):
+    """DASH-APP review 1: the same request name in two folders with one response is one unanswered request."""
+    ok = {"status_code": 200, "rate_limited": None, "transport_error": None}
+    _req(data, "2026-12-30", "20261230T022003000000Z", "daily", ok)
+    _req(data, "2026-12-30/nested", "20261230T022003000000Z", "daily", None)
+    (r,) = dash.lt2_requests(data)
+    assert r["total"] == 2 and r["unanswered"] == 1 and r["malformed"] == 0
+
 @pytest.mark.parametrize("name", ["day_KRW-BTC_20261230T022003496871Z", "hour_KRW-BTC_20261230T022003Z",
                                   "day_KRW-BTC_20261230T0220034968Z", "day_KRW-BTC_20261230T022003", "week_KRW-BTC_20261230T022003Z",
                                   "day_KRW-ETH_20261230T022003Z"])

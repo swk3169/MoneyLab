@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import socket
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -105,7 +106,8 @@ def test_two_servers_get_different_keys(folders):
     assert keys[0] != keys[1]
 
 
-@pytest.mark.parametrize("query", ["", "?key=", "?key=wrong", "?other=1", "?key={key}x", "?key={key}&key={key}"])
+@pytest.mark.parametrize("query", ["", "?key=", "?key=wrong", "?other=1", "?key={key}x", "?key={key}&key={key}",
+                                   "?key={key}&key=", "?key=&key={key}"])
 def test_a_request_without_the_right_key_is_refused(served, query):
     _server, key, port = served
     for tab in ("/", "/lt1", "/lt2", "/nope"):
@@ -120,6 +122,19 @@ def test_another_host_name_is_refused_even_with_the_key(served):
     for host in ("evil.example:%d" % port, "127.0.0.1", f"127.0.0.1:{port + 1}", ""):
         assert _req(port, f"/lt1?key={key}", host=host)[0] == 403, host
     assert _req(port, f"/lt1?key={key}", host=f"localhost:{port}")[0] == 200
+
+
+def test_two_host_headers_are_refused(served):
+    _server, key, port = served
+    conn = http.client.HTTPConnection(app.HOST, port, timeout=10)
+    try:
+        conn.putrequest("GET", f"/lt1?key={key}", skip_host=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        conn.putheader("Host", "evil.example")
+        conn.endheaders()
+        assert conn.getresponse().status == 403
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"])
@@ -178,3 +193,25 @@ def test_the_key_is_not_logged(served, capsys):
     _req(port, f"/lt2?key={key}x")
     err = capsys.readouterr().err
     assert "/lt1" in err and key not in err
+
+
+def _raw(port: int, data: bytes) -> bytes:
+    with socket.create_connection((app.HOST, port), timeout=10) as sock:
+        sock.sendall(data)
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def test_logs_show_no_request_text(served, capsys):
+    """DASH-APP review 1: a key put in the path, an unknown method or a malformed request line is not logged."""
+    _server, key, port = served
+    _req(port, f"/{key}?key={key}")
+    _raw(port, f"FOO{key} /lt1 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    _raw(port, f"GET /lt1?key={key} HTTP/9{key}\r\n\r\n".encode())
+    _raw(port, f"{key}\r\n\r\n".encode())
+    _req(port, f"/lt2?key={key}")
+    err = capsys.readouterr().err
+    assert key not in err and "FOO" not in err
+    assert "GET /lt2 200" in err and "GET - 404" in err

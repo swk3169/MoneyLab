@@ -541,7 +541,8 @@ def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any
     before they were sent, by kind; responses that were not HTTP 200, were rate limited, failed or cannot be read;
     and requests with no response record. Counts only: no response body or value is read. Files in folders below
     a date count too, as the recorder's budget counts them (lt_fwd_02_recorder._files walks the date folder; PR #93
-    Codex review 3 MINOR 2)."""
+    Codex review 3 MINOR 2); a request is answered only by the response in its own folder, as the recorder looks
+    for it."""
     out = []
     for p in [p for p in _dirs(data / "raw" / "upbit" / "lt_fwd_02_requests") if _is_date(p.name)][-last:]:
         kinds: dict[str, int] = {}
@@ -552,13 +553,13 @@ def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any
             kind = m.group(2) if m and m.group(2) in LT2_REQUEST_KINDS else UNSHOWN
             kinds[kind] = kinds.get(kind, 0) + 1
             if m:
-                sent.add(m.groups())
+                sent.add((f.parent.relative_to(p).as_posix(), *m.groups()))  # a response sits beside its request
             else:
                 malformed += 1
         answered, not_ok, odd_res = set(), 0, 0
         for f in _files(p, "**/res_*.json"):
             if m := _RES.fullmatch(f.name):
-                answered.add(m.groups())
+                answered.add((f.parent.relative_to(p).as_posix(), *m.groups()))
             else:
                 odd_res += 1
             doc = _doc(f) or {}
