@@ -70,7 +70,9 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z")
 _HEX = re.compile(r"[0-9a-f]{7,40}")
 _REPORT = re.compile(r"(interim_\d{3}|final)_\d{8}T\d{6,12}Z\.json")  # the recorder's report names
-_PULL_DIR = re.compile(r"(day|hour)_KRW-BTC_\d{8}T\d{12}Z")
+# candle_store names; the recorders also accept them without microseconds (lt_fwd_recorder._PULL_DIR,
+# lt_fwd_02_recorder._PULL_DIR; PR #93 Codex review 3 MINOR 1)
+_PULL_DIR = re.compile(r"(day|hour)_KRW-BTC_\d{8}T\d{6}(\d{6})?Z")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _KINDS_BY_PREFIX = (("raw/upbit/lt_fwd_01_orderbook/", "snapshot file"), ("raw/upbit/lt_fwd_01_candles/", "candle file"),
                     ("raw/upbit/lt_fwd_02_orderbook/", "snapshot file"), ("raw/upbit/lt_fwd_02_candles/", "candle file"),
@@ -537,13 +539,15 @@ LT2_REQUEST_DAYS = 14  # the request table's window (the page says so)
 def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any]]:
     """The LT-FWD-02 request journal per UTC date (trial and study share it, prereg 9.1): the requests recorded
     before they were sent, by kind; responses that were not HTTP 200, were rate limited, failed or cannot be read;
-    and requests with no response record. Counts only: no response body or value is read."""
+    and requests with no response record. Counts only: no response body or value is read. Files in folders below
+    a date count too, as the recorder's budget counts them (lt_fwd_02_recorder._files walks the date folder; PR #93
+    Codex review 3 MINOR 2)."""
     out = []
     for p in [p for p in _dirs(data / "raw" / "upbit" / "lt_fwd_02_requests") if _is_date(p.name)][-last:]:
         kinds: dict[str, int] = {}
         sent = set()
         malformed = 0  # req_ / res_ files whose name is not the recorder's (the recorder stops on them)
-        for f in _files(p, "req_*.json"):
+        for f in _files(p, "**/req_*.json"):
             m = _REQ.fullmatch(f.name)
             kind = m.group(2) if m and m.group(2) in LT2_REQUEST_KINDS else UNSHOWN
             kinds[kind] = kinds.get(kind, 0) + 1
@@ -552,7 +556,7 @@ def lt2_requests(data: Path, last: int = LT2_REQUEST_DAYS) -> list[dict[str, Any
             else:
                 malformed += 1
         answered, not_ok, odd_res = set(), 0, 0
-        for f in _files(p, "res_*.json"):
+        for f in _files(p, "**/res_*.json"):
             if m := _RES.fullmatch(f.name):
                 answered.add(m.groups())
             else:
