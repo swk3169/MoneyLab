@@ -153,11 +153,11 @@ def test_the_two_tabs_show_status_codes_dates_and_commits_but_no_performance_val
     assert status2 == 200
     assert _req(port, f"/?key={key}")[2].count("LT-FWD-01 operations") == 1  # "/" is the first tab
     for body in (lt1, lt2):
-        assert SECRET not in body and "98765432" not in body
-        text = body.split("</head>", 1)[1]  # the page, not its style sheet
+        assert f"/lt1?key={key}" in body and f"/lt2?key={key}" in body  # the tabs keep the key
+        text = body.split("</head>", 1)[1].replace(key, "")  # the page, not its style sheet or the random key
+        assert SECRET not in text and "98765432" not in text
         for word in ("equity", "weight", "return", "drawdown", "MDD", "price", "0.123", "0.3<"):
             assert word not in text, word
-        assert f"/lt1?key={key}" in body and f"/lt2?key={key}" in body  # the tabs keep the key
     assert "LT-FWD-01 operations" in lt1 and "LT-FWD-02" not in lt1.split("<nav>")[1].split("</nav>")[1]
     assert "2026-12-25" in lt1 and "ACTIVE" in lt1 and "TARGET" in lt1 and dash.DEFAULT_CODE[:12] in lt1
     assert "LT-FWD-02 operations" in lt2 and "2026-12-30" in lt2 and "2 of 40" in lt2 and CODE2[:8] in lt2
@@ -207,11 +207,15 @@ def _raw(port: int, data: bytes) -> bytes:
 def test_logs_show_no_request_text(served, capsys):
     """DASH-APP review 1: a key put in the path, an unknown method or a malformed request line is not logged."""
     _server, key, port = served
-    _req(port, f"/{key}?key={key}")
-    _raw(port, f"FOO{key} /lt1 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
-    _raw(port, f"GET /lt1?key={key} HTTP/9{key}\r\n\r\n".encode())
-    _raw(port, f"{key}\r\n\r\n".encode())
+    assert key not in _req(port, f"/{key}?key={key}")[2]
+    answers = [_raw(port, f"FOO{key} /lt1 HTTP/1.1\r\nHost: x\r\n\r\n".encode()),
+               _raw(port, f"GET /lt1?key={key} HTTP/9{key}\r\n\r\n".encode()),
+               _raw(port, f"{key}\r\n\r\n".encode()),
+               _raw(port, f"GET http://[{key} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())]
     _req(port, f"/lt2?key={key}")
     err = capsys.readouterr().err
-    assert key not in err and "FOO" not in err
+    assert key not in err and "FOO" not in err and "Traceback" not in err
+    for answer in answers:  # generic error pages with the same headers, no request text
+        assert answer.startswith(b"HTTP/1."), answer[:40]
+        assert key.encode() not in answer and b"FOO" not in answer and b"Cache-Control: no-store" in answer
     assert "GET /lt2 200" in err and "GET - 404" in err

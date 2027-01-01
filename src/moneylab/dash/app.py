@@ -105,15 +105,30 @@ def make_handler(src: Source, key: str, port_of: Callable[[], int],
                          ("Content-Length", str(len(raw)))):
                 self.send_header(k, v)
             self.end_headers()
-            if self.command != "HEAD":
+            if getattr(self, "command", None) != "HEAD":
                 self.wfile.write(raw)
 
         def _refuse(self, status: HTTPStatus, extra: Sequence[tuple[str, str]] = ()) -> None:
             self._send(status, f"<!DOCTYPE html><title>{status.value}</title><p>{status.value} {status.phrase}</p>",
                        extra)
 
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            # http.server's own error page repeats request text (a malformed line, an unknown method, a key put
+            # where it does not belong): answer with the generic page and the same headers instead
+            try:
+                status = HTTPStatus(code)
+            except ValueError:
+                status = HTTPStatus.BAD_REQUEST
+            self.log_error("")
+            self.close_connection = True
+            self._refuse(status)
+
         def do_GET(self) -> None:  # noqa: N802 (http.server's name)
-            url = urlsplit(self.path)
+            try:
+                url = urlsplit(self.path)
+            except ValueError:  # a malformed request target
+                self._refuse(HTTPStatus.BAD_REQUEST)
+                return
             given = parse_qs(url.query, keep_blank_values=True).get(KEY_PARAM, [""])
             # a page for this server's own address only (a page from another site that points a host name at
             # 127.0.0.1 sends that name), and only with the key printed at start; exactly one Host header and
@@ -143,7 +158,10 @@ def make_handler(src: Source, key: str, port_of: Callable[[], int],
         # Logs name only a known method, a known tab and the numeric status: never request text (the path, the
         # query with the key, a key put in the path, or the text of a malformed request).
         def _route(self) -> str:
-            path = urlsplit(getattr(self, "path", "") or "").path.strip("/") or TABS[0][0]
+            try:
+                path = urlsplit(getattr(self, "path", "") or "").path.strip("/") or TABS[0][0]
+            except ValueError:
+                return "-"
             return "/" + path if path in dict(TABS) else "-"
 
         def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
