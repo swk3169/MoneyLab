@@ -42,7 +42,7 @@ SOURCE_REFERENCE: 공개 X 게시물(zostaff, 2026-12-31 15:54 UTC 게시, 2027-
 
 | 목록 항목(번호는 페이지 순서) | 저장소에 있는 것 | 근거 문서 | 이 메모에서 새로 더하는 것 |
 |---|---|---|---|
-| Deflated Sharpe(49), PBO(50), White Reality Check(131), Harvey-Liu-Zhu(41) | 원문 대조와 MoneyLab 적용 범위(Hansen SPA 포함) | `docs/research_bt4_01_evidence_review.md` S03~S08, `docs/bt4_design_01.md` | 없음 |
+| Deflated Sharpe(49), PBO(50), White Reality Check(131), Harvey-Liu-Zhu(41) | 원문 대조와 MoneyLab 적용 범위(Hansen SPA 포함). 단 White Reality Check(S08)는 원문 텍스트를 추출하지 못해 `UNVERIFIED_CANDIDATE`이고, 그 서술은 S05·S06이 전하는 2차 서술이다 | `docs/research_bt4_01_evidence_review.md` S03~S08, `docs/bt4_design_01.md` | 없음 |
 | López de Prado, ML 펀드 실패 이유(132) | 백테스트 회의 점검표 | `docs/context/ML-CTX-019.md` | 없음 |
 | 전략·알파 공식 목록(101 Alphas(2) 등) | 전략 목록은 비권위 색인, 대량 백테스트 금지 | `docs/research-intake/2026-11-06/reports/SRC-006_151_TRADING_STRATEGIES.md`, `ML-CTX-010` | 없음(같은 결론) |
 | 시계열 모멘텀·추세 추종(30, 32, 33), 암호화폐 위험·수익(90, 91) | v0.6 초안 M20·M60·M120, ECON-SCREEN-03, VT-M60 판정, LT-FWD-01 후보 A(TF-SMA200-M) | `docs/research_v06_preregistration_draft.md`, `docs/research_lowturn_preregistration.md` | BTC 모멘텀 근거의 표본 시기·비용 한계(5.1절) |
@@ -57,7 +57,7 @@ SOURCE_REFERENCE: 공개 X 게시물(zostaff, 2026-12-31 15:54 UTC 게시, 2027-
 
 | 항목 | 원문 내용 | MoneyLab 관점의 한계 |
 |---|---|---|
-| 표본 | CoinDesk 가격, BTC 2011-01-01~2018-05-31(일·주·월) | 판정 구간(2024~)과 거래소(Upbit KRW)가 다르다. 표본 끝에서 7년 가까이 지났다 |
+| 표본 | CoinDesk 가격, BTC 2011-01-01~2018-05-31(일·주·월) | 판정 구간(2024~)과 거래소(Upbit KRW)가 다르다. 표본 끝(2018-05-31)에서 8년 넘게 지났다 |
 | 결과 | 이번 주 수익률이 1~4주 뒤 수익률을 유의하게 예측. 1주 기준 상위 5분위 주평균 11.22%(Sharpe 0.45), 하위 2.60% | 2011~2013년 초기 고변동 구간이 크게 기여했을 수 있다(추정, 원문 미분해) |
 | 표본 외 | 처음 2년으로 분위 경계를 정하고 이후를 표본 외로 본 분석 하나 | 나머지는 표본 내. 사전등록·시도 수 보고 없음 |
 | 비용 | 확인한 범위에서 거래비용 가정 서술을 찾지 못했다 | 주 단위 신호의 회전율로는 비용 후 결과를 알 수 없다 |
