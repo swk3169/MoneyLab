@@ -348,6 +348,9 @@ def test_the_earliest_next_run_of_a_multi_trigger_task_in_english_and_24_hour_fo
     assert ops.local_time("1/4/2027 12:35:00 PM") == datetime(2027, 1, 4, 12, 35, tzinfo=ops.KST)
     assert ops.local_time("1/4/2027 12:35:00 AM") == datetime(2027, 1, 4, 0, 35, tzinfo=ops.KST)
     assert ops.local_time("04/01/2027 12:35:00") is None  # day-first or month-first: not guessed
+    assert ops.local_time("31/12/2027 8:00:00 PM") is None  # day-first with AM/PM: no month 31
+    for bad in ("1/4/2027 13:00:00 AM", "1/4/2027 0:10:00 PM", "2027-01-04 오후 13:00:00", "2027-01-04 25:00:00"):
+        assert ops.local_time(bad) is None, bad
 
 
 def test_a_time_at_the_end_of_the_calendar_is_unreadable_not_an_error():

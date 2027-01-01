@@ -84,7 +84,9 @@ def summary_html(c: ops.Checks, fs: list[Finding]) -> list[str]:
     if not c.study_started:
         detail += " (study 시작 전: 예약 작업, 해시 백업, trial 해시·미러·커밋 표시, 요청 점검)"
     else:
-        detail += " (예약 작업, 해시 백업, study 점검: J0 이후만; trial 기록은 아래 상세 기록)"
+        detail += (" (예약 작업, 해시 백업, study 점검: 시작 기록·커밋·미러와 J0 이후 날짜; trial 기록은 아래 상세 기록)"
+                   if not c.start_unreadable else
+                   " (예약 작업, 해시 백업, study 점검: J0를 몰라 날짜 범위 없이 관찰된 문제만; trial 기록은 아래 상세 기록)")
     return [f"<p class='summary'><b>{e(c.study_id)}</b> {ops.badge(st)} — {e(detail)}</p>"]
 
 

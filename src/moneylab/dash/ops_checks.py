@@ -137,6 +137,8 @@ def local_time(text: str) -> datetime | None:
         hour = int(h)
     else:
         return None
+    if m.re is not _LOCAL_24 and not 1 <= int(h) <= 12:  # a 12-hour clock has hours 1..12
+        return None
     try:
         return datetime(int(y), int(mo), int(d), hour, int(mi), int(s), tzinfo=KST)
     except ValueError:

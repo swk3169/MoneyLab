@@ -357,5 +357,7 @@ def test_an_r_day_at_the_end_of_the_calendar_is_unreadable(tmp_path):
 
 def test_the_summary_says_what_it_counts_after_the_study_starts():
     line = "".join(overview.summary_html(_checks(), []))
-    assert "study 점검: J0 이후만" in line and "trial 기록은 아래 상세 기록" in line
-    assert "J0 이후만" not in "".join(overview.summary_html(_checks(started=False), []))
+    assert "study 점검: 시작 기록·커밋·미러와 J0 이후 날짜" in line and "trial 기록은 아래 상세 기록" in line
+    assert "J0 이후" not in "".join(overview.summary_html(_checks(started=False), []))
+    unknown = ops.Checks("LT-FWD-02", NOW.date(), [], [], ops.Backup(None, "NOT_SET"), False, True, [], True)
+    assert "J0를 몰라 날짜 범위 없이 관찰된 문제만" in "".join(overview.summary_html(unknown, []))
