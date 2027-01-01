@@ -319,6 +319,7 @@ class Checks:
     backup_late: bool
     study_started: bool
     devs: list[tuple[str, str]]
+    start_unreadable: bool = False  # study evidence exists but its start record cannot be read (J0 unknown)
 
 
 def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]], data: Path,
@@ -340,9 +341,33 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
     b = last_backup(log)
     study = [s for s in summaries if s["mode"] == "study"]
     started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
+    if started:
+        devs = deviations(study[0], today, reqs)
+    else:  # before the study: the trial's integrity problems (no readiness criteria)
+        devs = [(f"trial {d}", r) for s in summaries if s["mode"] == "trial" for d, r in trial_problems(s)]
     return Checks(study_id, today, parse_tasks(tasks_text, study_id), rows, b,
-                  b.when is not None and now - b.when > BACKUP_LATE, started,
-                  deviations(study[0], today, reqs) if started else [])
+                  b.when is not None and now - b.when > BACKUP_LATE, started, devs,
+                  bool(study) and bool(study[0].get("start_problem")))
+
+
+TRIAL_PROBLEMS = ("hash problems", "no hash file", "mirror: differs", "mirror: only in mirror")
+
+
+def trial_problems(summary: dict[str, Any]) -> list[tuple[str, str]]:
+    """The trial's integrity problems the DASH-01 checks found (start record, commit markers, hashes, mirror); not
+    its readiness reasons."""
+    out: list[tuple[str, str]] = []
+    if summary.get("start_problem"):
+        out.append(("—", summary["start_problem"]))
+    if summary.get("commit_problems"):
+        out.append(("—", f"커밋 표시 문제 {len(summary['commit_problems'])}건 (상세 기록 참고)"))
+    if summary.get("mirror_problems"):
+        out.append(("—", f"미러 기록·공개 의도 문제 {len(summary['mirror_problems'])}건 (상세 기록 참고)"))
+    for day in sorted(summary.get("days", []), key=lambda d: d.date, reverse=True):
+        bad = [w for w in day.why_not if w in TRIAL_PROBLEMS]
+        if bad:
+            out.append((day.date, "; ".join(bad)))
+    return out
 
 
 def backup_ok(c: Checks) -> bool:
@@ -431,18 +456,31 @@ def cell(st: str, text: str) -> str:
 
 def status_of_task(t: Task) -> str:
     if t.result_ok:
-        return "warn" if t.last_run == dash.UNSHOWN else "ok"
+        return "warn" if dash.UNSHOWN in (t.last_run, t.next_run) else "ok"
     if t.result in ("NOT_RUN_YET", "RUNNING", "READY"):
         return "caution"
     return "warn" if t.result == dash.UNSHOWN else "bad"
 
 
+SEVERITY = {"ok": 0, "info": 0, "warn": 1, "caution": 2, "bad": 3}
+
+
+def worst(*sts: str) -> str:
+    return max(sts, key=lambda s: SEVERITY[s])
+
+
 def status_of_backup(c: Checks) -> str:
-    if c.backup.status in ("NOT_SET", "NO_LOG", "NO_RUN", "UNKNOWN") or c.backup.when is None:
-        return "warn"
-    if c.backup.status in ("CONFIRMED", "NO_CHANGE"):
-        return "bad" if c.backup_late else "caution" if c.backup.files_skipped else "ok"
-    return "bad"
+    """The worst of the outcome and the age: a known failure stays a problem when the time cannot be read, and a
+    late run is a problem whatever the outcome."""
+    b = c.backup
+    if b.status in ("CONFIRMED", "NO_CHANGE"):
+        outcome = "caution" if b.files_skipped else "ok"
+    elif b.status in ("NOT_SET", "NO_LOG", "NO_RUN", "UNKNOWN"):
+        outcome = "warn"
+    else:
+        outcome = "bad"
+    age = "warn" if b.when is None else "bad" if c.backup_late else "ok"
+    return worst(outcome, age)
 
 
 def _ko_time(text: str) -> str:

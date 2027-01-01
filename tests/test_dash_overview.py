@@ -55,7 +55,7 @@ def test_normal_screen():
     line = "".join(overview.summary_html(c, fs))
     assert "<span class='ok'>✓ 정상</span>" in line and "발견된 문제 없음" in line
     assert "표시할 문제가 없습니다" in "".join(overview.problems_html(fs))
-    strip = "".join(overview.strip_html([_summary(_days())], NOW.date()))
+    strip = "".join(overview.strip_html(_checks(), [_summary(_days())], NOW.date()))
     assert strip.count("day ok") == 4 and "J0 ✓" in strip and ">J0+90<" in strip
 
 
@@ -66,7 +66,7 @@ def test_a_missing_date_screen():
     assert overview.summary_status(fs) == "bad"
     table = "".join(overview.problems_html(fs))
     assert "<span class='bad'>✗ 문제</span>" in table and "이탈 2027-01-03" in table and "이 날짜 기록 없음" in table
-    strip = "".join(overview.strip_html([_summary(days)], NOW.date()))
+    strip = "".join(overview.strip_html(_checks(devs=ops.deviations(_summary(days), NOW.date())), [_summary(days)], NOW.date()))
     assert "title='2027-01-03: 기록 없음'>·</span>" in strip
 
 
@@ -74,9 +74,9 @@ def test_a_hash_mismatch_screen():
     days = _days("2027-01-04")
     c = _checks(devs=ops.deviations(_summary(days), NOW.date()))
     fs = overview.findings(c, NOW)
-    assert [f.item for f in fs] == ["이탈 2027-01-04"] and fs[0].value == "hash problems"
-    strip = "".join(overview.strip_html([_summary(days)], NOW.date()))
-    assert "title='2027-01-04: hash problems'>✗</span>" in strip
+    assert [f.item for f in fs] == ["이탈 2027-01-04"] and fs[0].value == "해시 불일치"
+    strip = "".join(overview.strip_html(_checks(devs=ops.deviations(_summary(days), NOW.date())), [_summary(days)], NOW.date()))
+    assert "title='2027-01-04: 해시 불일치'>✗</span>" in strip
 
 
 def test_a_no_data_screen():
@@ -108,10 +108,10 @@ def test_every_status_is_a_symbol_and_a_word():
 
 
 def test_the_strip_marks_j0_and_j0_90_and_leaves_the_future_blank():
-    strip = "".join(overview.strip_html([_summary(_days())], NOW.date()))
+    strip = "".join(overview.strip_html(_checks(), [_summary(_days())], NOW.date()))
     assert strip.count("class='day") == 91 and strip.count(" mark'") == 2
     assert strip.count("day none") == 91 - 4 and "title='2027-04-02: 아직'>J0+90</span>" in strip
-    assert "study가 아직 시작되지 않았습니다" in "".join(overview.strip_html([_summary([], start=False)], NOW.date()))
+    assert "study가 아직 시작되지 않았습니다" in "".join(overview.strip_html(_checks(started=False), [_summary([], start=False)], NOW.date()))
 
 
 def test_times_are_kst():
@@ -151,6 +151,66 @@ def test_the_page_check_command(tmp_path, capsys):
                             "--no-tasks"])
     out = capsys.readouterr().out
     assert code == 0 and out.strip().endswith("page check: ok")
+
+
+def test_a_known_backup_failure_stays_a_problem():
+    late = NOW - timedelta(hours=20)
+    assert ops.status_of_backup(_checks(backup=ops.Backup(late, "UNKNOWN"))) == "bad"  # unknown outcome, late
+    assert ops.status_of_backup(_checks(backup=ops.Backup(None, "PUSH_FAILED"))) == "bad"  # failed, time unread
+    assert ops.status_of_backup(_checks(backup=ops.Backup(None, "CONFIRMED"))) == "warn"
+    assert ops.status_of_backup(_checks(backup=ops.Backup(late, "CONFIRMED", True))) == "bad"
+    fs = overview.findings(_checks(backup=ops.Backup(late, "UNKNOWN")), NOW)
+    assert overview.summary_status(fs) == "bad"
+
+
+def test_an_unreadable_next_run_is_not_ok():
+    t = ops.Task("MoneyLab LT-FWD-02 daily", "2027-01-05 오전 10:10:01", "OK", True, dash.UNSHOWN)
+    assert ops.status_of_task(t) == "warn"
+    assert overview.summary_status(overview.findings(_checks(tasks=[t]), NOW)) == "caution"
+
+
+def test_the_strip_shows_request_problems_as_the_problem_table_does():
+    days = _days()
+    reqs = [{"date": "2027-01-03", "total": 41, "not_ok": 0, "unanswered": 0, "malformed": 0}]
+    c = _checks(devs=ops.deviations(_summary(days), NOW.date(), reqs))
+    assert [f.item for f in overview.findings(c, NOW)] == ["이탈 2027-01-03"]
+    strip = "".join(overview.strip_html(c, [_summary(days)], NOW.date()))
+    assert "title='2027-01-03: 하루 요청 한도 초과 (41 / 40)'>✗</span>" in strip and strip.count("✓</span>") == 3
+
+
+def test_before_the_study_the_trials_integrity_problems_count(tmp_path):
+    trial = {"mode": "trial", "start": None, "start_problem": None, "commit_problems": ["x"], "mirror_problems": [],
+             "days": [dash.Day("2026-12-30", why_not=["hash problems", "its commit has problems"]),
+                      dash.Day("2026-12-31", why_not=["no valid 00:59 snapshot of the date in its commit"])]}
+    study = {"mode": "study", "start": None, "start_problem": None, "days": []}
+    c = ops.collect_checks("LT-FWD-02", dash.LT2, [trial, study], tmp_path, None, None, NOW)
+    devs = c.devs
+    assert not c.study_started and not c.start_unreadable
+    assert devs == [("trial —", "커밋 표시 문제 1건 (상세 기록 참고)"), ("trial 2026-12-30", "hash problems")]
+    fs = overview.findings(_checks(started=False, devs=devs), NOW)
+    assert overview.summary_status(fs) == "bad" and fs[-1].value == "해시 불일치"
+
+
+def test_an_unreadable_start_record_is_not_shown_as_not_started():
+    c = ops.Checks("LT-FWD-02", NOW.date(), [], [], ops.Backup(None, "NOT_SET"), False, True, [("—", "lost")], True)
+    strip = "".join(overview.strip_html(c, [_summary([], start=False)], NOW.date()))
+    assert "시작 기록을 읽을 수 없어 J0를 모릅니다" in strip and "아직 시작되지 않았습니다" not in strip
+
+
+def test_reasons_are_korean_in_the_new_parts():
+    assert overview.ko_reasons("hash problems; mirror: missing copy (required in study mode); odd") == \
+        "해시 불일치; 미러: 사본 없음 (study 모드 필수); odd"
+
+
+def test_the_page_check_reads_what_the_server_reads(monkeypatch):
+    monkeypatch.delenv("MONEYLAB_STATE_DIR", raising=False)
+    import argparse
+    p = argparse.ArgumentParser()
+    app.add_source_args(p)
+    args = p.parse_args(["--no-tasks", "--code-commit", "a" * 40])
+    src = app.source_of(args)
+    assert src.state is not None and str(src.state).replace("\\", "/").endswith("MoneyLab-state")
+    assert src.code_commit == "a" * 40 and src.tasks is None
 
 
 @pytest.mark.parametrize("label,want", [("interim J0 + 90", "중간 보고 J0 + 90"),

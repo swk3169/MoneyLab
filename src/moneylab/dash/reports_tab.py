@@ -152,7 +152,7 @@ def _j0(start: dict[str, Any] | None, spec: dash.Spec) -> tuple[datetime | None,
     r, j0 = dash._parse_utc(start.get("r_day")), dash._parse_utc(start.get("j0"))
     if r is None or j0 is None or r != r.replace(hour=0, minute=0, second=0, microsecond=0) \
             or j0 != r + timedelta(days=1):
-        return None, "시작 기록의 R과 J0가 기록기 달력과 다름(J0 = R + 1일, 00:00 UTC)"
+        return None, "시작 기록의 R과 J0가 기록기 달력과 다름(J0 = R + 1일, 09:00 KST)"
     return j0, None
 
 
@@ -193,7 +193,7 @@ def study_reports(data: Path, spec: dash.Spec, now: datetime) -> dict[str, Any]:
 def reports_html(data: Path, now: datetime) -> list[str]:
     e = dash._e
     parts = ["<h1>판정 리포트</h1><p class='muted'>기록기가 쓴 study 모드 리포트 파일을 그대로 보여 줍니다. 이 화면은 "
-             "아무것도 계산하지 않습니다. 성과 값은 각 study 자신의 리포트에서만, 중간 보고는 그 날짜(J0 + t, 01:05 UTC) "
+             "아무것도 계산하지 않습니다. 성과 값은 각 study 자신의 리포트에서만, 중간 보고는 그 날짜(J0 + t일 10:05 KST) "
              "이후에만 나옵니다. trial 리포트는 파일 이름만 보입니다. 리포트 안의 값과 항목 이름은 원문(영어) "
              "그대로입니다.</p>"]
     for spec in (dash.LT1, dash.LT2):
@@ -206,7 +206,7 @@ def reports_html(data: Path, now: datetime) -> list[str]:
         else:
             sched = ", ".join(f"J0 + {t} = {(r['j0'] + timedelta(days=t)).isoformat()}" for t in ops.INTERIM_DAYS)
             end = (r["j0"] + timedelta(days=ops.PERIOD_DAYS)).isoformat()
-            parts.append(f"<p class='muted'>중간 보고: {e(sched)}; 최종 보고는 J0 + {ops.PERIOD_DAYS} = {e(end)} 이후.</p>")
+            parts.append(f"<p class='muted'>중간 보고: {e(sched)}; 최종 보고는 J0 + {ops.PERIOD_DAYS} = {e(end)} 이후(날짜는 UTC, 각 날짜 10:05 KST부터 표시).</p>")
         if not r["reports"]:
             parts.append("<p class='muted'>아직 리포트가 없습니다.</p>")
         for item in r["reports"]:
@@ -219,7 +219,7 @@ def reports_html(data: Path, now: datetime) -> list[str]:
             cutoff = dash._parse_utc(doc.get("input_cutoff_utc"))
             parts.append(f"<p class='muted'>SHA-256 {e(item['sha256'] or dash.UNSHOWN)}; 코드 커밋 "
                          f"{e(dash._fmt(doc.get('code_commit'), dash._HEX, 40))}; 입력 마감 "
-                         f"{e(ops.kst(cutoff) if cutoff else _text(doc.get('input_cutoff_utc')))}; 시작 라벨 "
+                         f"{e(ops.kst(cutoff) if cutoff else '읽을 수 없음(원문: ' + _text(doc.get('input_cutoff_utc')) + ')')}; 시작 라벨 "
                          f"{e(_text(doc.get('start_label')))}</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
             keys = [k for k in FIRST if k in doc] + [k for k in doc if k not in FIRST and k not in SKIPPED]
             rest = []

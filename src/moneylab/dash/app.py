@@ -125,7 +125,7 @@ def _study_top(study_id: str, c: ops.Checks, summaries: list[dict[str, Any]], no
     """The top of a study tab: summary line, problem table, record-date strip, then the checks."""
     fs = overview.findings(c, now)
     return ([f"<h1>{dash._e(study_id)} 운영</h1><p class='muted'>{note}</p>"] + overview.summary_html(c, fs)
-            + overview.problems_html(fs) + overview.strip_html(summaries, c.today) + ops.checks_html(c, now))
+            + overview.problems_html(fs) + overview.strip_html(c, summaries, c.today) + ops.checks_html(c, now))
 
 
 def _details(parts: list[str]) -> list[str]:
@@ -234,8 +234,8 @@ def url_of(server: ThreadingHTTPServer, key: str, tab: str = TABS[0][0]) -> str:
     return f"http://{HOST}:{server.server_address[1]}/{tab}?{KEY_PARAM}={key}"
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m moneylab.dash.app", description=__doc__.splitlines()[0])
+def add_source_args(p: argparse.ArgumentParser) -> None:
+    """The options that say where the page reads from (shared with moneylab.dash.page_check)."""
     p.add_argument("--data-dir", type=Path, default=Path(os.environ.get("MONEYLAB_DATA_DIR", "C:/MoneyLab/data")))
     p.add_argument("--mirror", type=Path, default=Path(os.environ.get("MONEYLAB_LT_FWD_HASH_MIRROR",
                                                                       "C:/MoneyLab-mirror")))
@@ -246,12 +246,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MONEYLAB_STATE_DIR", "C:/MoneyLab-state")),
                    help="where the hash backup logs are (read only; default: $MONEYLAB_STATE_DIR or C:/MoneyLab-state)")
     p.add_argument("--no-tasks", action="store_true", help="do not read the scheduled task list")
+
+
+def source_of(args: argparse.Namespace) -> Source:
+    return Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror, state=args.state_dir,
+                  tasks=None if args.no_tasks else ops.run_schtasks)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m moneylab.dash.app", description=__doc__.splitlines()[0])
+    add_source_args(p)
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: chosen by the system)")
     p.add_argument("--open", action="store_true", help="open the page in the default browser")
     args = p.parse_args(argv)
-    src = Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror, state=args.state_dir,
-                 tasks=None if args.no_tasks else ops.run_schtasks)
-    server, key = make_server(src, args.port)
+    server, key = make_server(source_of(args), args.port)
     url = url_of(server, key)
     print(f"MoneyLab operations page (read-only, 127.0.0.1 only): {url}\nStop with Ctrl+C.", flush=True)
     if args.open:

@@ -60,8 +60,48 @@ def findings(c: ops.Checks, now: datetime) -> list[Finding]:
             (f", {ops._age(now, b.when)}" if b.when else "")
         out.append(Finding(st, "해시 백업", value))
     for d, reasons in c.devs:
-        out.append(Finding("bad", f"이탈 {d}", reasons))
+        out.append(Finding("bad", f"이탈 {d}", ko_reasons(reasons)))
     return sorted(out, key=lambda f: _RANK[f.status])
+
+
+# the DASH-01 reasons as shown in the Korean parts (the folded detail tables keep the English); unknown ones as
+# written
+REASON_KO = {
+    "no committed daily run": "커밋된 일일 실행 없음",
+    "more than one committed daily run": "커밋된 일일 실행이 둘 이상",
+    "a committed run not made by the cited commit": "인용 커밋이 아닌 코드로 만든 실행이 있음",
+    "hash problems": "해시 불일치",
+    "no hash file": "해시 파일 없음",
+    "mirror journal or publication intent problems": "미러 기록·공개 의도 문제",
+    "no start record": "시작 기록 없음",
+    "its commit has problems": "커밋에 문제 있음",
+    "published after the record date": "기록일 뒤에 공개됨",
+    "not made by the cited commit": "인용 커밋으로 만든 실행이 아님",
+    "recovered": "복구된 실행",
+    "no valid 00:59 snapshot of the date in its commit": "커밋에 그날 00:59 유효 스냅샷 없음",
+    "no complete day pull of the date among its inputs": "입력에 그날 일봉 완전 수집 없음",
+    "no complete hour pull of the date among its inputs": "입력에 그날 시간봉 완전 수집 없음",
+    "G1 not recorded for both candidates": "두 후보 모두의 G1 기록 없음",
+    "G1 not recorded": "G1 기록 없음",
+}
+_MIRROR_KO = {"differs": "다름", "only in mirror": "미러에만 있음", "missing copy": "사본 없음", "no mirror": "미러 없음"}
+
+
+def ko_reason(r: str) -> str:
+    if r in REASON_KO:
+        return REASON_KO[r]
+    if r.startswith("mirror: "):
+        rest = r[len("mirror: "):]
+        req = rest.endswith(" (required in study mode)")
+        rest = rest.removesuffix(" (required in study mode)")
+        return f"미러: {_MIRROR_KO.get(rest, rest)}" + (" (study 모드 필수)" if req else "")
+    if r.startswith("cells missing or without decision / fill records: "):
+        return "결정·체결 기록이 없는 셀: " + r.split(": ", 1)[1]
+    return r
+
+
+def ko_reasons(text: str) -> str:
+    return "; ".join(ko_reason(r) for r in text.split("; "))
 
 
 def summary_status(fs: list[Finding]) -> str:
@@ -76,7 +116,7 @@ def summary_html(c: ops.Checks, fs: list[Finding]) -> list[str]:
     counts = {k: sum(1 for f in fs if f.status == k) for k in _RANK}
     detail = ", ".join(f"{ops.STATUS[k][1]} {n}건" for k, n in counts.items() if n) or "발견된 문제 없음"
     if not c.study_started:
-        detail += " (study 시작 전: trial 점검만)"
+        detail += " (study 시작 전: 예약 작업, 해시 백업, trial 해시·미러·커밋 표시 점검)"
     return [f"<p class='summary'><b>{e(c.study_id)}</b> {ops.badge(st)} — {e(detail)}</p>"]
 
 
@@ -94,15 +134,19 @@ def problems_html(fs: list[Finding]) -> list[str]:
     return parts
 
 
-def strip_html(summaries: list[dict[str, Any]], today: date) -> list[str]:
-    """The study's record dates from J0 (study mode only)."""
+def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> list[str]:
+    """The study's record dates from J0 (study mode only). A date is ✗ exactly when the deviation list (the
+    problem table) has it, with the same reasons."""
     e = dash._e
     study = [s for s in summaries if s["mode"] == "study"]
     parts = ["<h2>기록일 흐름 (UTC 날짜, study 모드)</h2>"]
     j0 = ops._j0(study[0]) if study else None
     if j0 is None:
+        if c.start_unreadable:
+            return parts + [f"<p>{ops.badge('bad', 'study 기록은 있지만 시작 기록을 읽을 수 없어 J0를 모릅니다.')}</p>"]
         return parts + ["<p class='muted'>study가 아직 시작되지 않았습니다.</p>"]
     days = {d.date: d for d in study[0].get("days", [])}
+    devs = dict(c.devs) if c.study_started else {}
     last = min(max(today, j0 + timedelta(days=90)), j0 + timedelta(days=min(STRIP_MAX, ops.PERIOD_DAYS) - 1))
     cells = []
     d = j0
@@ -110,8 +154,8 @@ def strip_html(summaries: list[dict[str, Any]], today: date) -> list[str]:
         k = d.isoformat()
         day = days.get(k)
         if day is not None:
-            st, sym = ("bad", "✗") if day.why_not else ("ok", "✓")
-            title = "; ".join(day.why_not) if day.why_not else "점검 정상"
+            st, sym = ("bad", "✗") if k in devs else ("ok", "✓")
+            title = ko_reasons(devs[k]) if k in devs else "점검 정상"
         elif d < today:
             st, sym, title = "bad", "·", "기록 없음"
         else:
