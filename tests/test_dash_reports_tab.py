@@ -229,7 +229,7 @@ def test_the_output_is_bounded_whatever_the_shape(tmp_path, change):
     _start(data)
     _report(data, NAME90, _interim(**change))
     lt2 = _lt2(_html(data, AFTER))
-    assert "(more not shown)" in lt2 and len(lt2) < 3_000_000
+    assert ("(more not shown)" in lt2 or "more fields not shown" in lt2) and len(lt2) < 3_000_000
 
 
 def test_every_cell_field_is_shown_as_written(tmp_path):
@@ -278,4 +278,33 @@ def test_many_report_files_and_trial_names_are_bounded(tmp_path):
         _report(data, f"interim_090_20270402T0300{i:02d}Z.json", _interim(), mode="trial")
     lt2 = _lt2(_html(data, AFTER))
     assert lt2.count("interim report J0 + 90:") == reports_tab.MAX_REPORTS
-    assert "20 more report files not shown" in lt2 and " and 10 more</p>" in lt2
+    assert "20 more files in the report folder not read" in lt2 and " and 10 more</p>" in lt2
+
+
+
+# --- review 3 ----------------------------------------------------------------------------------------------------
+
+def test_long_fields_before_grades_do_not_hide_the_grades(tmp_path):
+    """Review 3 MAJOR: each field has its own budget and the conclusions come first (keys are written sorted)."""
+    data = tmp_path / "data"
+    _start(data, dash.LT1, "2026-12-28")
+    missing = [{"record_date": f"d{i}", "fields": {f"f{j}": {"daily": 1, "final": 2} for j in range(5)}}
+               for i in range(250)]
+    doc = {"schema": dash.LT1.schema, "study": "LT-FWD-01", "mode": "study", "kind": "final", "start_label": "STUDY",
+           "daily_vs_final_ledger": {"A": missing}, "g3": {"A": [{"pair": i, "x": [1, 2, 3]} for i in range(2000)]},
+           "grades": {"A": {"P1": "MET", "grade": "REJECT"}}, "promotion_order": []}
+    _report(data, "final_20271229T030000Z.json", json.dumps(doc, sort_keys=True), dash.LT1)
+    lt1 = _html(data, datetime(2027, 12, 29, 5, tzinfo=UTC)).split("<h2>LT-FWD-02</h2>")[0]
+    assert "<b>grade</b>: REJECT" in lt1 and "(more not shown)" in lt1
+    assert lt1.index("<b>grades</b>") < lt1.index("<b>daily_vs_final_ledger</b>")
+
+
+def test_unexpected_files_do_not_displace_reports(tmp_path):
+    """Review 3 MINOR: report names are read first; only the first ten files are read."""
+    data = tmp_path / "data"
+    _start(data)
+    for i in range(15):
+        _report(data, f"aaa_junk_{i:02d}.json", "{}")
+    _report(data, NAME90, _interim())
+    lt2 = _lt2(_html(data, AFTER))
+    assert f"interim report J0 + 90: {NAME90}" in lt2 and "6 more files in the report folder not read" in lt2

@@ -12,7 +12,8 @@ A report is shown only when it reads as the recorder's report: the study's schem
 and point its file name says. Each shows its file SHA-256, the code commit and input cutoff it names, and:
 - a summary table of selected metrics per cell, then every field of every cell as written;
 - every other field as written (operational review G1 - G4, grades, P1 - P4, promotion order, ...);
-all in bounded nested lists (separate budgets for the other fields, the table and the cell fields); the input pull list and the decision list are
+all in bounded nested lists (a budget for each other field, the conclusions first, and separate ones for the
+table and the cell fields); the input pull list and the decision list are
 counted, not listed. Numbers are shown as the JSON gives them (not rounded).
 """
 from __future__ import annotations
@@ -31,7 +32,11 @@ COUNTED = ("inputs", "decisions")  # long lists: their length only
 SKIPPED = ("cells", "schema", "study", "mode", "kind", "t", "code_commit", "input_cutoff_utc", "label", "start_label")
 # Output budgets per report, in entries (table rows, list items). Separate budgets, so the cells of a real final
 # report (up to 126 cells of about 40 entries each) cannot crowd out its conclusions, which come first.
-MAX_LEAVES = 1000  # every field other than the cells (grades, P1 - P4, operational review, ...)
+MAX_FIELD = 400  # each field other than the cells, separately (so no field can crowd out another)
+MAX_FIELDS = 60  # fields other than the cells per report
+# the conclusions first (the recorders write keys sorted, which would put long lists such as
+# daily_vs_final_ledger and g3 before grades), then the rest in the report's order
+FIRST = ("grades", "promotion_order", "g4", "g2", "risk_confirmation_at_final", "operational_review", "declaration")
 MAX_CELL_ROWS = 300  # rows of the summary table
 MAX_CELL_ENTRIES = 8000  # every field of every cell
 MAX_REPORTS = 10  # report files per study (the recorders write at most four: three interim, one final)
@@ -160,7 +165,9 @@ def study_reports(data: Path, spec: dash.Spec, now: datetime) -> dict[str, Any]:
     j0, start_why = _j0(start, spec)
     out: dict[str, Any] = {"j0": j0.date() if j0 else None, "start_why": start_why if start else None,
                            "reports": [], "trial": []}
-    for p in dash._files(study / "reports", "*"):
+    files = sorted(dash._files(study / "reports", "*"), key=lambda f: (_kind(f.name) is None, f.name))
+    out["omitted"] = max(0, len(files) - MAX_REPORTS)  # report names first; only these are read
+    for p in files[:MAX_REPORTS]:
         kind = _kind(p.name)
         item: dict[str, Any] = {"name": p.name if kind else "(unexpected file name)", "shown": False, "why": None}
         if kind is None:
@@ -202,7 +209,7 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                          f"{e(end)}.</p>")
         if not r["reports"]:
             parts.append("<p class='muted'>No report yet.</p>")
-        for item in r["reports"][:MAX_REPORTS]:
+        for item in r["reports"]:
             if not item["shown"]:
                 parts.append(f"<h3>{e(item['name'])}</h3><p class='bad'>Not shown: {e(item['why'])}.</p>")
                 continue
@@ -213,25 +220,23 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                          f"{e(dash._fmt(doc.get('code_commit'), dash._HEX, 40))}; input cutoff "
                          f"{e(_text(doc.get('input_cutoff_utc')))}; start label {e(_text(doc.get('start_label')))}"
                          f"</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
-            budget = [MAX_LEAVES]
+            keys = [k for k in FIRST if k in doc] + [k for k in doc if k not in FIRST and k not in SKIPPED]
             rest = []
-            for k, v in doc.items():
-                if k in SKIPPED:
-                    continue
-                if budget[0] <= 0:
-                    rest.append(MORE)
+            for i, k in enumerate(keys):
+                v = doc[k]
+                if i >= MAX_FIELDS:
+                    rest.append(f"<li class='muted'>({len(keys) - MAX_FIELDS} more fields not shown)</li>")
                     break
-                budget[0] -= 1
                 if k in COUNTED and isinstance(v, list):
                     rest.append(f"<li><b>{e(k)}</b>: {len(v)} entries</li>")
                 else:
-                    rest.append(f"<li><b>{e(_text(k))}</b>: {_tree(v, budget, 1)}</li>")
+                    rest.append(f"<li><b>{e(_text(k))}</b>: {_tree(v, [MAX_FIELD], 1)}</li>")
             if rest:  # the conclusions and reviews first, then the cells
                 parts.append("<ul>" + "".join(rest) + "</ul>")
             parts += _cells_html(doc.get("cells"))
-        if len(r["reports"]) > MAX_REPORTS:
-            parts.append(f"<p class='bad'>{len(r['reports']) - MAX_REPORTS} more report files not shown (the recorders "
-                         "write at most four).</p>")
+        if r["omitted"]:
+            parts.append(f"<p class='bad'>{r['omitted']} more files in the report folder not read (the recorders "
+                         "write at most four reports).</p>")
         if r["trial"]:
             more = len(r["trial"]) - MAX_TRIAL_NAMES
             parts.append("<p class='muted'>Trial report files (not shown): "
