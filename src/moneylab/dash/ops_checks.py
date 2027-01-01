@@ -40,6 +40,8 @@ RECORD_LATE = timedelta(hours=26)  # one daily run a day
 BACKUP_LATE = timedelta(hours=14)  # two backup runs a day (LT-FWD-01 10:40 / 20:00, LT-FWD-02 00:40 / 13:10 KST)
 LOG_TAIL = 64 * 1024  # only the end of the backup log is read
 DEVIATIONS_SHOWN = 30
+ALL_DATES = 100_000  # lt_fwd_dash.lt2_requests(last=...) for every request date
+LOCK_SKIP = "another backup run holds the lock; skipped"  # lt_fwd_hash_backup.main (Busy)
 TaskReader = Callable[[], str | None]  # run_schtasks, or a stand-in in tests
 
 # schtasks result codes (Windows SCHED_S_* / SCHED_E_*): the common ones get a name, the rest show as numbers
@@ -108,7 +110,8 @@ def parse_tasks(text: str | None, study_id: str) -> list[Task] | None:
         except ValueError:
             code = None
         result = dash.UNSHOWN if code is None else _RESULTS.get(code, f"{code} (0x{code & 0xFFFFFFFF:X})")
-        out.append(Task(name, _time_text(row[5]), result, code == 0, _time_text(row[2])))
+        last = "never" if code == 0x41303 else _time_text(row[5])  # not run yet, whatever date the locale shows
+        out.append(Task(name, last, result, code == 0, _time_text(row[2])))
     return sorted(out, key=lambda t: t.name)
 
 
@@ -131,6 +134,7 @@ def local_time(text: str) -> datetime | None:
 class Backup:
     when: datetime | None  # the last run's start (the log writes local time, KST)
     status: str  # CONFIRMED / NO_CHANGE / NOT_CONFIRMED / PUSH_FAILED / FAILED / STOP / SKIPPED / UNKNOWN / ...
+    files_skipped: bool = False  # the run left some files out (the tool's "; skipped" notes)
 
 
 def _read_tail(path: Path) -> str | None:
@@ -167,11 +171,10 @@ def last_backup(log: Path | None) -> Backup:
         except ValueError:
             when = None
     body = [ln.strip() for ln in block]
-    joined = "\n".join(body)
-    if "STOP:" in joined:
+    if "STOP:" in body[0] or any(ln.startswith("STOP:") for ln in body):
         status = "STOP"
-    elif "skipped" in joined:
-        status = "SKIPPED"
+    elif body[0].endswith("another backup run is active; skipped") or LOCK_SKIP in body:
+        status = "SKIPPED"  # the whole run (the .cmd's or the tool's lock); file-level "; skipped" notes are not
     elif any(ln in ("ls-remote failed", "bad plan") for ln in body):
         status = "FAILED"
     elif any(ln.startswith("push exit ") and ln != "push exit 0" for ln in body):
@@ -184,7 +187,10 @@ def last_backup(log: Path | None) -> Backup:
         status = "NOT_CONFIRMED"
     else:
         status = "UNKNOWN"
-    return Backup(when, status)
+    # the tool notes files it left out ("<path>: ...; skipped") and still plans and pushes the rest
+    files_skipped = status not in ("STOP", "SKIPPED") and any(ln.endswith("skipped") and ln != LOCK_SKIP
+                                                               for ln in body[1:])
+    return Backup(when, status, files_skipped)
 
 
 def _is_confirm(line: str) -> bool:
@@ -197,10 +203,12 @@ def _is_confirm(line: str) -> bool:
 # --- records, reports, deviations ----------------------------------------------------------------------------------
 
 def last_run(data: Path, spec: dash.Spec, mode: str) -> tuple[str, datetime] | None:
-    """The newest run record of a mode (its record date and run_utc), from the latest record dates down."""
+    """The newest daily run record of a mode (its record date and run_utc), from the latest record dates down.
+    Risk confirmation runs do not count (the DASH-01 kind rule: no kind = daily)."""
     records = data / "processed" / spec.study_dirs[mode] / "records"
     for d in reversed([p for p in dash._dirs(records) if dash._is_date(p.name)]):
-        times = [t for f in dash._files(d, "run_*.json") if (t := dash._parse_utc((dash._doc(f) or {}).get("run_utc")))]
+        docs = [dash._doc(f) or {} for f in dash._files(d, "run_*.json")]
+        times = [t for doc in docs if doc.get("kind", "daily") == "daily" and (t := dash._parse_utc(doc.get("run_utc")))]
         if times:
             return d.name, max(times)
     return None
@@ -243,7 +251,8 @@ def deviations(summary: dict[str, Any], today: date, reqs: list[dict[str, Any]] 
     dated: dict[str, list[str]] = {}
     if j0 is not None:
         d = j0
-        while d < today:  # a date before today with no record (today's run may not have happened yet)
+        end = min(today, j0 + timedelta(days=PERIOD_DAYS))  # record dates are J0 .. J0 + 364
+        while d < end:  # a date before today with no record (today's run may not have happened yet)
             if d.isoformat() not in days:
                 dated.setdefault(d.isoformat(), []).append("no record for this date")
             d += timedelta(days=1)
@@ -328,10 +337,11 @@ def checks_html(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any]],
     log = state_dir / STATE_SUBDIR[study_id] / "logs" / "hash_backup.log" if state_dir is not None else None
     b = last_backup(log)
     late = b.when is not None and now - b.when > BACKUP_LATE
-    ok = b.status in ("CONFIRMED", "NO_CHANGE") and not late
+    ok = b.status in ("CONFIRMED", "NO_CHANGE") and not late and not b.files_skipped
+    outcome = b.status + (", some files skipped (see the log)" if b.files_skipped else "")
     when = b.when.strftime("%Y-%m-%d %H:%M KST") if b.when else "—"
     parts.append("<h3>Hash backup (last run in its log)</h3><table><tr><th>last run</th><th>outcome</th>"
-                 f"<th>since then</th></tr><tr><td>{e(when)}</td><td class='{'ok' if ok else 'bad'}'>{e(b.status)}"
+                 f"<th>since then</th></tr><tr><td>{e(when)}</td><td class='{'ok' if ok else 'bad'}'>{e(outcome)}"
                  f"</td><td class='{'bad' if late else 'ok'}'>{e(_age(now, b.when))}</td></tr></table>")
 
     parts.append("<h3>Deviations (study mode, from J0; the checks above and below)</h3>")

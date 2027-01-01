@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -235,3 +235,80 @@ def test_main_has_state_dir_and_no_tasks_options(capsys):
         app.main(["--help"])
     out = capsys.readouterr().out
     assert "--state-dir" in out and "--no-tasks" in out
+
+
+# --- review 1 ----------------------------------------------------------------------------------------------------
+
+SEL = f"selected 6 files, 2 new, 0 intents without a marker yet; plan: push {SHA}\n"
+
+
+@pytest.mark.parametrize("tail,status", [
+    (f"push exit 0\nconfirmed {SHA}\n", "CONFIRMED"), ("push exit 1\n", "PUSH_FAILED"), ("", "NOT_CONFIRMED")])
+def test_files_left_out_are_not_a_skipped_run(tmp_path, tail, status):
+    """Review 1 MAJOR 1: the tool's per-file '; skipped' notes (exit 3) still plan and push the rest."""
+    body = SEL + "lt_fwd_01/hashes/2027-01-01/x.json: unexpected entry; skipped\n" + tail
+    b = ops.last_backup(_log(tmp_path, RUN, body))
+    assert (b.status, b.files_skipped) == (status, True)
+    b = ops.last_backup(_log(tmp_path, RUN, SEL, f"push exit 0\nconfirmed {SHA}\n"))
+    assert (b.status, b.files_skipped) == ("CONFIRMED", False)
+
+
+def test_a_run_with_files_left_out_is_flagged_on_the_page(tmp_path):
+    data = tmp_path / "data"
+    state = tmp_path / "state"
+    p = state / "lt_fwd_02/logs/hash_backup.log"
+    p.parent.mkdir(parents=True)
+    p.write_text(RUN + SEL + "a/b.json: unexpected entry; skipped\npush exit 0\nconfirmed " + SHA + "\n",
+                 encoding="utf-8")
+    src = app.Source(data, None, dash.DEFAULT_CODE, None, state=state)
+    sec = _page_checks(app.page("lt2", src, "KEY", now=datetime(2027, 1, 1, 5, tzinfo=UTC)))
+    assert "<td class='bad'>CONFIRMED, some files skipped (see the log)</td>" in sec and "b.json" not in sec
+
+
+def test_an_english_never_run_time_reads_never():
+    """Review 1 MINOR 1: the result code decides, whatever date format the locale shows."""
+    text = "\n".join([HEADER, _row("MoneyLab LT-FWD-02 weekly", "11/30/1999 12:00:00 AM", "267011",
+                                   "1/4/2027 12:35:00 PM")])
+    (t,) = ops.parse_tasks(text, "LT-FWD-02")
+    assert (t.last_run, t.result, t.next_run) == ("never", "NOT_RUN_YET", "1/4/2027 12:35:00 PM")
+
+
+def test_a_risk_confirmation_does_not_count_as_the_last_daily_run(tmp_path):
+    """Review 1 MINOR 2."""
+    data = tmp_path / "data"
+    _run_file(data, "2027-01-03", "2027-01-03T02:20:04.000000Z")
+    p = data / "processed/lt_fwd_02/records/2027-01-03/run_2.json"
+    p.write_text(json.dumps({"run_utc": "2027-01-03T09:00:00Z", "kind": "risk_confirmation"}), encoding="utf-8")
+    assert ops.last_run(data, dash.LT2, "study") == ("2027-01-03", datetime(2027, 1, 3, 2, 20, 4, tzinfo=UTC))
+
+
+def test_no_missing_record_after_the_recording_period():
+    """Review 1 MAJOR 3: record dates are J0 .. J0 + 364."""
+    j0 = date(2027, 1, 2)
+    days = [dash.Day((j0 + timedelta(days=i)).isoformat()) for i in range(ops.PERIOD_DAYS)]
+    assert ops.deviations(_summary(days), j0 + timedelta(days=ops.PERIOD_DAYS + 30)) == []
+    assert ops.deviations(_summary(days[:-1]), j0 + timedelta(days=ops.PERIOD_DAYS + 30)) == \
+        [((j0 + timedelta(days=ops.PERIOD_DAYS - 1)).isoformat(), "no record for this date")]
+
+
+def test_old_request_problems_stay_in_the_deviations(tmp_path):
+    """Review 1 MAJOR 2: the deviations read every request date; the request table keeps its 14-date window."""
+    data = tmp_path / "data"
+    st = data / "processed/lt_fwd_02/start.json"
+    st.parent.mkdir(parents=True)
+    st.write_text(json.dumps({"label": "STUDY", "r_day": "2027-01-01T00:00:00Z", "j0": "2027-01-02T00:00:00Z",
+                              "code_commit": "b87234a4f16aea13cc75cdf8f13f461259c599f6"}), encoding="utf-8")
+    base = data / "raw/upbit/lt_fwd_02_requests"
+    for i in range(20):
+        d = date(2027, 1, 2) + timedelta(days=i)
+        (base / d.isoformat()).mkdir(parents=True)
+        n = 41 if i == 0 else 1
+        for k in range(n):
+            stamp = f"{d.strftime('%Y%m%d')}T0220{k:02d}000000Z"
+            (base / d.isoformat() / f"req_{stamp}_daily.json").write_text("{}", encoding="utf-8")
+            (base / d.isoformat() / f"res_{stamp}_daily.json").write_text('{"status_code": 200}', encoding="utf-8")
+    src = app.Source(data, None, dash.DEFAULT_CODE, None)
+    body = app.page("lt2", src, "KEY", now=datetime(2027, 1, 22, 5, tzinfo=UTC))
+    assert "requests over the daily budget (41 of 40)" in _page_checks(body)
+    table = body.split("LT-FWD-02 requests", 1)[1]
+    assert "2027-01-02" not in table and "2027-01-21" in table and "2027-01-08" in table

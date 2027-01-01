@@ -99,11 +99,12 @@ def page(tab: str, src: Source, key: str, *, now: datetime) -> str:
     else:
         parts.append("<h1>LT-FWD-02 operations</h1><p class='muted'>Runs must be made by the commit their start "
                      "record names. Readiness is not counted on this page.</p>")
-        lt2, reqs = src.lt2(), dash.lt2_requests(src.data)
+        # every request date for the deviations; the request table keeps its window of the latest dates
+        lt2, reqs = src.lt2(), dash.lt2_requests(src.data, last=ops.ALL_DATES)
         parts += ops.checks_html("LT-FWD-02", dash.LT2, lt2, src.data, src.tasks_text(), src.state, now, reqs)
         for s in lt2:
             parts += dash._study_html(s, s.get("code_commit") or "", dash.LT2)
-        parts += dash._requests_html(reqs)
+        parts += dash._requests_html(reqs[-dash.LT2_REQUEST_DAYS:])
     parts.append("</body></html>")
     return "\n".join(parts)
 
