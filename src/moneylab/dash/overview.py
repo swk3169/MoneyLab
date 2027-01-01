@@ -106,7 +106,7 @@ def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> l
     study = [s for s in summaries if s["mode"] == "study"]
     parts = ["<h2>기록일 흐름 (UTC 날짜, study 모드)</h2>"]
     j0 = ops._j0(study[0]) if study else None
-    if j0 is None:
+    if j0 is None or c.start_unreadable:
         if c.start_unreadable:
             return parts + [f"<p>{ops.badge('bad', '시작 기록을 읽을 수 없어 J0를 모릅니다(study 기록은 있음).')}</p>"]
         return parts + ["<p class='muted'>study가 아직 시작되지 않았습니다.</p>"]

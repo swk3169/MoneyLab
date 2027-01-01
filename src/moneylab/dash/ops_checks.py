@@ -226,6 +226,22 @@ def _j0(summary: dict[str, Any]) -> date | None:
         return None
 
 
+def _j0_as_written_ok(data: Path, spec: dash.Spec, j0: date | None) -> bool:
+    """The study start record's j0 as written is a valid UTC timestamp at 00:00 of the date DASH-01 read."""
+    doc = dash._doc(data / "processed" / spec.study_dirs["study"] / "start.json")
+    t = dash._parse_utc(doc.get("j0")) if isinstance(doc, dict) else None
+    return t is not None and j0 is not None and t.date() == j0 and (t.hour, t.minute, t.second) == (0, 0, 0)
+
+
+def local_zone_label(now: datetime | None = None) -> str:
+    """The scheduled-task times are this PC's local time; say so when it is not KST."""
+    off = (now or datetime.now(UTC)).astimezone().utcoffset()
+    if off == timedelta(hours=9):
+        return "이 PC의 시간, KST"
+    hours = (off or timedelta()).total_seconds() / 3600
+    return f"이 PC의 시간 UTC{hours:+g}, KST 아님"
+
+
 def next_report(summary: dict[str, Any], today: date) -> tuple[str, date] | None:
     """The next interim report (J0 + 90 / 180 / 270) or the end of the period (J0 + 365) on or after today."""
     j0 = _j0(summary)
@@ -341,8 +357,9 @@ def collect_checks(study_id: str, spec: dash.Spec, summaries: list[dict[str, Any
     b = last_backup(log)
     study = [s for s in summaries if s["mode"] == "study"]
     started = bool(study) and (study[0].get("start") is not None or bool(study[0].get("start_problem")))
-    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 does not
-    j0_unknown = started and _j0(study[0]) is None
+    # J0 unknown: the start record is lost or unreadable, or it reads but its J0 is not a whole UTC timestamp
+    # (DASH-01 keeps only the date part of the timestamp, so read the J0 as written)
+    j0_unknown = started and (_j0(study[0]) is None or not _j0_as_written_ok(data, spec, _j0(study[0])))
     if started:
         devs = deviations(study[0], today, reqs)
         if j0_unknown and not study[0].get("start_problem"):
@@ -386,7 +403,7 @@ def checks_html(c: Checks, now: datetime) -> list[str]:
     e = dash._e
     parts = [f"<h2>{e(c.study_id)} 점검 항목</h2>"]
 
-    parts.append("<h3>예약 작업 (이 PC의 시간, KST)</h3>")
+    parts.append(f"<h3>예약 작업 ({e(local_zone_label(now))})</h3>")
     if c.tasks is None:
         parts.append("<p class='warn'>? 확인 못 함: schtasks가 응답하지 않았습니다.</p>")
     elif not c.tasks:

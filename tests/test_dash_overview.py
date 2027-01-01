@@ -262,3 +262,35 @@ def test_the_page_check_reads_what_the_server_reads(monkeypatch):
                                         ("end of period J0 + 365", "기간 끝 J0 + 365")])
 def test_report_labels_are_korean(label, want):
     assert ops._report_ko(label) == want
+
+
+@pytest.mark.parametrize("j0,bad", [("2027-01-02T00:00:00Z", False), ("2027-01-02T99:99:99Z", True),
+                                    ("2027-01-02T05:00:00Z", True), ("2027-01-02", True)])
+def test_the_j0_is_read_as_written_in_the_start_record(tmp_path, j0, bad):
+    import json
+    data = tmp_path / "data"
+    st = data / "processed/lt_fwd_02/start.json"
+    st.parent.mkdir(parents=True)
+    st.write_text(json.dumps({"label": "STUDY", "r_day": "2027-01-01T00:00:00Z", "j0": j0,
+                              "code_commit": "b87234a4f16aea13cc75cdf8f13f461259c599f6"}), encoding="utf-8")
+    src = app.Source(data, None, dash.DEFAULT_CODE, None)
+    body = app.page("lt2", src, "KEY", now=NOW)
+    summary = body.split("<p class='summary'>", 1)[1].split("</p>", 1)[0]
+    assert ("J0를 모릅니다" in body) is bad and ("시작 기록의 J0를 읽을 수 없음" in body) is bad
+    assert "<span class='bad'>✗ 문제</span>" in summary  # bad J0, or dates 01-02 .. 01-04 without a record
+
+
+def _on_zone(hours: int) -> datetime:
+    from datetime import timezone
+
+    class OnZone(datetime):
+        def astimezone(self, tz=None):  # type: ignore[override]
+            return datetime.astimezone(self, tz or timezone(timedelta(hours=hours)))
+
+    return OnZone(2027, 1, 5, tzinfo=UTC)
+
+
+def test_the_task_times_say_when_the_pc_is_not_on_kst():
+    assert ops.local_zone_label(_on_zone(9)) == "이 PC의 시간, KST"
+    assert ops.local_zone_label(_on_zone(-5)) == "이 PC의 시간 UTC-5, KST 아님"
+    assert "예약 작업 (이 PC의 시간 UTC-5, KST 아님)" in "".join(ops.checks_html(_checks(), _on_zone(-5)))
