@@ -38,7 +38,8 @@ def _cell(key: str) -> dict:
 
 
 def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema,
-              confirmation_code: str | None = None, break_check: bool = False) -> dict[str, str]:
+              confirmation_code: str | None = None, break_check: bool = False, micro: bool = True
+              ) -> dict[str, str]:
     """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC)."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T02:20:04.000000Z"
@@ -48,7 +49,7 @@ def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.s
     listed.append((snap, _w(data / snap, json.dumps({"valid": True, "parsed": {"best_ask": SECRET}}))))
     inputs = []
     for i, interval in enumerate(("day", "hour")):
-        rel = f"raw/upbit/lt_fwd_02_candles/{interval}_KRW-BTC_{ymd}T02200{i}000000Z/pull.json"
+        rel = f"raw/upbit/lt_fwd_02_candles/{interval}_KRW-BTC_{ymd}T02200{i}{'000000' if micro else ''}Z/pull.json"
         sha = _w(data / rel, json.dumps({"status": "complete", "interval": interval, "market": "KRW-BTC"}))
         listed.append((rel, sha))
         inputs.append({"dir": rel.split("/")[3], "interval": interval, "candles": 8, "pull_json_sha256": sha})
@@ -217,6 +218,45 @@ def test_the_request_journal_is_counted_per_utc_date(data):
                        "unanswered": 0, "malformed": 0}
     assert reqs[1]["kinds"] == {"snapshot": 1, "daily": 2, "?": 1} and reqs[1]["total"] == 4
     assert reqs[1]["not_ok"] == 1 and reqs[1]["unanswered"] == 1 and reqs[1]["malformed"] == 0
+
+
+def test_request_files_in_a_folder_below_the_date_count_as_the_recorder_counts_them(data):
+    """PR #93 Codex review 3 MINOR 2: the recorder's budget walks the date folder (lt_fwd_02_recorder._files)."""
+    ok = {"status_code": 200, "rate_limited": None, "transport_error": None}
+    _req(data, "2026-12-30", "20261230T005912000000Z", "snapshot", ok)
+    _req(data, "2026-12-30/nested", "20261230T022003000000Z", "daily", None)  # sent, no response record
+    (r,) = dash.lt2_requests(data)
+    assert r["kinds"] == {"snapshot": 1, "daily": 1} and r["total"] == 2 and r["unanswered"] == 1
+    budget = rec.RequestBudget(rec.Roots(data / "raw", data / "processed", "trial"), utcnow=lambda: datetime.now(UTC))
+    assert sum(budget.used(datetime(2026, 12, 30, 12, tzinfo=UTC)).values()) == r["total"]
+
+
+
+def test_a_request_is_answered_only_by_the_response_in_its_own_folder(data):
+    """DASH-APP review 1: the same request name in two folders with one response is one unanswered request."""
+    ok = {"status_code": 200, "rate_limited": None, "transport_error": None}
+    _req(data, "2026-12-30", "20261230T022003000000Z", "daily", ok)
+    _req(data, "2026-12-30/nested", "20261230T022003000000Z", "daily", None)
+    (r,) = dash.lt2_requests(data)
+    assert r["total"] == 2 and r["unanswered"] == 1 and r["malformed"] == 0
+
+@pytest.mark.parametrize("name", ["day_KRW-BTC_20261230T022003496871Z", "hour_KRW-BTC_20261230T022003Z",
+                                  "day_KRW-BTC_20261230T0220034968Z", "day_KRW-BTC_20261230T022003", "week_KRW-BTC_20261230T022003Z",
+                                  "day_KRW-ETH_20261230T022003Z"])
+def test_pull_folder_names_are_read_as_the_recorders_read_them(name):
+    """PR #93 Codex review 3 MINOR 1: both recorders accept candle_store names with or without microseconds."""
+    from moneylab.providers.upbit import lt_fwd_recorder as rec1
+    want = rec._PULL_DIR.match(name) is not None
+    assert want == (rec1._PULL_DIR.match(name) is not None)
+    assert (dash._PULL_DIR.fullmatch(name) is not None) == want
+
+
+def test_a_pull_named_without_microseconds_is_a_pull_of_the_date(data):
+    make_day2(data, "2026-12-30", micro=False)
+    (day,) = _collect(data)["days"]
+    assert day.why_not == [], day.why_not
+    assert sorted(day.pulls) == ["day:complete", "hour:complete"]
+    assert not [w for w in day.why_not if "pull" in w], day.why_not
 
 
 def test_a_malformed_request_name_counts_as_unanswered_and_unexpected(data):
