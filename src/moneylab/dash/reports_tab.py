@@ -12,7 +12,7 @@ A report is shown only when it reads as the recorder's report: the study's schem
 and point its file name says. Each shows its file SHA-256, the code commit and input cutoff it names, and:
 - a summary table of selected metrics per cell, then every field of every cell as written;
 - every other field as written (operational review G1 - G4, grades, P1 - P4, promotion order, ...);
-all in bounded nested lists sharing one budget per report; the input pull list and the decision list are
+all in bounded nested lists (separate budgets for the other fields, the table and the cell fields); the input pull list and the decision list are
 counted, not listed. Numbers are shown as the JSON gives them (not rounded).
 """
 from __future__ import annotations
@@ -29,7 +29,13 @@ CELL_COLUMNS = (("n_returns", "returns"), ("annualized_net_log_return", "annuali
                 ("mean_weight", "mean weight"), ("max_weight", "max weight"), ("trades", "trades"))
 COUNTED = ("inputs", "decisions")  # long lists: their length only
 SKIPPED = ("cells", "schema", "study", "mode", "kind", "t", "code_commit", "input_cutoff_utc", "label", "start_label")
-MAX_LEAVES = 400  # entries (table rows, list items) per report, shared by every part of it
+# Output budgets per report, in entries (table rows, list items). Separate budgets, so the cells of a real final
+# report (up to 126 cells of about 40 entries each) cannot crowd out its conclusions, which come first.
+MAX_LEAVES = 1000  # every field other than the cells (grades, P1 - P4, operational review, ...)
+MAX_CELL_ROWS = 300  # rows of the summary table
+MAX_CELL_ENTRIES = 8000  # every field of every cell
+MAX_REPORTS = 10  # report files per study (the recorders write at most four: three interim, one final)
+MAX_TRIAL_NAMES = 20
 MAX_DEPTH = 5
 MAX_TEXT = 160
 # the start record the recorders accept (load_start): the study, mode "study" and the frozen preregistration
@@ -94,18 +100,19 @@ def _why_not(doc: dict[str, Any] | None, spec: dash.Spec, kind: tuple[str, int |
         return "unreadable"
     if doc.get("schema") != spec.schema or doc.get("study") != spec.study_id:
         return "not this study's recorder schema"
-    if doc.get("mode") != "study":
-        return "not a study-mode report"
+    if doc.get("mode") != "study" or doc.get("start_label") != "STUDY":
+        return "not a study-mode report (mode and start label)"
     if doc.get("kind") != kind[0] or (kind[0] == "interim" and doc.get("t") != kind[1]):
         return "its kind or point differs from its file name"
     return None
 
 
-def _cells_html(cells: Any, budget: list[int]) -> list[str]:
-    """A summary table of selected metrics per cell, then every field of every cell as written (same budget)."""
+def _cells_html(cells: Any) -> list[str]:
+    """A summary table of selected metrics per cell, then every field of every cell as written (own budgets)."""
     e = dash._e
     if not isinstance(cells, dict) or not cells:
         return []
+    budget = [MAX_CELL_ROWS]
     parts = ["<p class='muted'>Selected metrics per cell (every field of every cell follows the table):</p>",
              "<table><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
     for name, m in cells.items():
@@ -124,7 +131,8 @@ def _cells_html(cells: Any, budget: list[int]) -> list[str]:
         parts.append(f"<tr><td>{e(_text(name))}</td>" + "".join(f"<td>{e(_num(m.get(k)))}</td>"
                                                                for k, _h in CELL_COLUMNS) + "</tr>")
     parts.append("</table>")
-    parts.append("<details><summary>Every field of every cell</summary>" + _tree(cells, budget, 1) + "</details>")
+    parts.append("<details><summary>Every field of every cell</summary>" + _tree(cells, [MAX_CELL_ENTRIES], 1)
+                 + "</details>")
     return parts
 
 
@@ -194,7 +202,7 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                          f"{e(end)}.</p>")
         if not r["reports"]:
             parts.append("<p class='muted'>No report yet.</p>")
-        for item in r["reports"]:
+        for item in r["reports"][:MAX_REPORTS]:
             if not item["shown"]:
                 parts.append(f"<h3>{e(item['name'])}</h3><p class='bad'>Not shown: {e(item['why'])}.</p>")
                 continue
@@ -206,7 +214,6 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                          f"{e(_text(doc.get('input_cutoff_utc')))}; start label {e(_text(doc.get('start_label')))}"
                          f"</p><p><b>{e(_text(doc.get('label', '')))}</b></p>")
             budget = [MAX_LEAVES]
-            parts += _cells_html(doc.get("cells"), budget)
             rest = []
             for k, v in doc.items():
                 if k in SKIPPED:
@@ -219,9 +226,15 @@ def reports_html(data: Path, now: datetime) -> list[str]:
                     rest.append(f"<li><b>{e(k)}</b>: {len(v)} entries</li>")
                 else:
                     rest.append(f"<li><b>{e(_text(k))}</b>: {_tree(v, budget, 1)}</li>")
-            if rest:
+            if rest:  # the conclusions and reviews first, then the cells
                 parts.append("<ul>" + "".join(rest) + "</ul>")
+            parts += _cells_html(doc.get("cells"))
+        if len(r["reports"]) > MAX_REPORTS:
+            parts.append(f"<p class='bad'>{len(r['reports']) - MAX_REPORTS} more report files not shown (the recorders "
+                         "write at most four).</p>")
         if r["trial"]:
-            parts.append("<p class='muted'>Trial report files (not shown): " + ", ".join(e(n) for n in r["trial"])
-                         + "</p>")
+            more = len(r["trial"]) - MAX_TRIAL_NAMES
+            parts.append("<p class='muted'>Trial report files (not shown): "
+                         + ", ".join(e(n) for n in r["trial"][:MAX_TRIAL_NAMES])
+                         + (f" and {more} more" if more > 0 else "") + "</p>")
     return parts

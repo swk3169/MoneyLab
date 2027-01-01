@@ -100,7 +100,9 @@ def test_an_interim_report_is_shown_as_written_from_its_date_on(tmp_path):
 @pytest.mark.parametrize("change,why", [
     ({"schema": "moneylab.lt_fwd_01.recorder/1"}, "not this study&#x27;s recorder schema"),
     ({"study": "LT-FWD-01"}, "not this study&#x27;s recorder schema"),
-    ({"mode": "trial"}, "not a study-mode report"),
+    ({"mode": "trial"}, "not a study-mode report (mode and start label)"),
+    ({"start_label": "DRY_RUN"}, "not a study-mode report (mode and start label)"),
+    ({"start_label": None}, "not a study-mode report (mode and start label)"),
     ({"t": 180}, "its kind or point differs from its file name"),
     ({"kind": "final"}, "its kind or point differs from its file name")])
 def test_a_report_that_does_not_read_as_the_recorders_is_not_shown(tmp_path, change, why):
@@ -132,6 +134,7 @@ def test_the_final_report_is_shown_only_after_the_period(tmp_path):
     data = tmp_path / "data"
     _start(data, dash.LT1, "2026-12-28")
     doc = {"schema": dash.LT1.schema, "study": "LT-FWD-01", "mode": "study", "kind": "final", "code_commit": SHA40,
+           "start_label": "STUDY",
            "input_cutoff_utc": "2027-12-29T02:00:00Z", "grades": {"A": {"P1": "MET", "grade": "G-A"}},
            "promotion_order": ["A", "B"], "cells": {"A/E0": {"n_returns": 364, "daily_mdd": 0.2}}}
     _report(data, "final_20271229T030000Z.json", doc, dash.LT1)
@@ -209,7 +212,8 @@ def test_reports_are_shown_from_the_time_the_recorder_may_write_them(tmp_path):
     _report(data, NAME90, _interim())
     assert "0.123456789" not in _lt2(_html(data, datetime(2027, 4, 2, 1, 4, 59, tzinfo=UTC)))
     assert "0.123456789" in _lt2(_html(data, datetime(2027, 4, 2, 1, 5, tzinfo=UTC)))
-    final = {"schema": dash.LT2.schema, "study": "LT-FWD-02", "mode": "study", "kind": "final", "grades": {"x": "G"}}
+    final = {"schema": dash.LT2.schema, "study": "LT-FWD-02", "mode": "study", "kind": "final", "grades": {"x": "G"},
+             "start_label": "STUDY"}
     _report(data, "final_20280102T020000Z.json", final)
     assert "<b>x</b>: G" not in _lt2(_html(data, datetime(2028, 1, 2, 1, 4, 59, tzinfo=UTC)))
     assert "<b>x</b>: G" in _lt2(_html(data, datetime(2028, 1, 2, 1, 5, tzinfo=UTC)))
@@ -225,7 +229,7 @@ def test_the_output_is_bounded_whatever_the_shape(tmp_path, change):
     _start(data)
     _report(data, NAME90, _interim(**change))
     lt2 = _lt2(_html(data, AFTER))
-    assert "(more not shown)" in lt2 and len(lt2) < 300_000
+    assert "(more not shown)" in lt2 and len(lt2) < 3_000_000
 
 
 def test_every_cell_field_is_shown_as_written(tmp_path):
@@ -241,3 +245,37 @@ def test_every_cell_field_is_shown_as_written(tmp_path):
 def test_prereg_hashes_equal_the_study_code():
     from moneylab.backtest import lt_fwd, lt_fwd_ddc
     assert reports_tab.PREREG_SHA256 == {"LT-FWD-01": lt_fwd.PREREG_SHA256, "LT-FWD-02": lt_fwd_ddc.PREREG_SHA256}
+
+
+
+# --- review 2 ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("spec,cells", [(dash.LT1, 90 + 36), (dash.LT2, 72 + 24)])
+def test_a_real_sized_final_report_shows_its_conclusions(tmp_path, spec, cells):
+    """Review 2 MAJOR: the cells of a real final report do not crowd out grades and promotion order."""
+    data = tmp_path / "data"
+    _start(data, spec, "2026-12-28")
+    metric = {f"m{i}": 0.5 for i in range(25)} | {"monthly_log_returns": {f"2027-{m:02d}": 0.01 for m in range(1, 13)},
+                                                  "cell": {"strategy": "s", "scenario": "E0", "fee_bps": 5}}
+    doc = {"schema": spec.schema, "study": spec.study_id, "mode": "study", "kind": "final", "start_label": "STUDY",
+           "cells": {f"C{i:03d}/E{i % 3}": dict(metric) for i in range(cells)},
+           "grades": {"A": {"P1": "MET", "P4": "NOT_MET", "grade": "REJECT"}}, "promotion_order": ["none"],
+           "operational_review": {"g2": {"status": "PASS"}}}
+    _report(data, "final_20271229T030000Z.json", doc, spec)
+    body = _html(data, datetime(2027, 12, 29, 5, tzinfo=UTC))
+    part = body.split("<h2>LT-FWD-02</h2>")[0 if spec is dash.LT1 else 1]
+    assert "<b>P4</b>: NOT_MET" in part and "<b>promotion_order</b>" in part and "<b>status</b>: PASS" in part
+    assert f"C{cells - 1:03d}/E{(cells - 1) % 3}" in part  # the last cell still in the table
+    assert part.index("<b>grades</b>") < part.index("Selected metrics per cell")
+
+
+def test_many_report_files_and_trial_names_are_bounded(tmp_path):
+    """Review 2 NOTE: a page-wide bound on report files and trial names."""
+    data = tmp_path / "data"
+    _start(data)
+    for i in range(30):
+        _report(data, f"interim_090_20270402T0300{i:02d}Z.json", _interim())
+        _report(data, f"interim_090_20270402T0300{i:02d}Z.json", _interim(), mode="trial")
+    lt2 = _lt2(_html(data, AFTER))
+    assert lt2.count("interim report J0 + 90:") == reports_tab.MAX_REPORTS
+    assert "20 more report files not shown" in lt2 and " and 10 more</p>" in lt2
