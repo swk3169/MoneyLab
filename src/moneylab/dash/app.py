@@ -9,12 +9,16 @@ time with the static page's reading functions, which open files for reading only
 - Binds only to 127.0.0.1 (no option to change it). The port is chosen by the system unless --port is given.
 - At start it makes a random access key (`secrets`) and prints the page URL with the key. A request without the
   key, with another key, or for another host name is refused (403); the key is compared in constant time.
+- Each tab starts with the operations checks of `moneylab.dash.ops_checks` (scheduled task results, time since the
+  last record, the last hash backup run, the next report date, deviations). Reading the task list runs
+  `schtasks /query` (a query; --no-tasks skips it); the backup log under --state-dir is only read.
 - Only GET is served (other methods: 405). Responses are not cached and send no referrer.
 - Logs show only the method, the tab and the status code, never the key or other request text.
 - `-B` keeps Python from writing bytecode files (tools/dash_app.cmd sets PYTHONDONTWRITEBYTECODE instead).
 
     python -B -m moneylab.dash.app [--data-dir C:/MoneyLab/data] [--mirror C:/MoneyLab-mirror]
-                                   [--code-commit <sha>] [--lt2-mirror DIR] [--port N] [--open]
+                                   [--code-commit <sha>] [--lt2-mirror DIR] [--state-dir DIR] [--no-tasks]
+                                   [--port N] [--open]
 """
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from moneylab.dash import lt_fwd_dash as dash
+from moneylab.dash import ops_checks as ops
 
 HOST = "127.0.0.1"
 TABS = (("lt1", "LT-FWD-01"), ("lt2", "LT-FWD-02"))
@@ -55,8 +60,15 @@ _STYLE = ("<style>body{font-family:system-ui,sans-serif;margin:24px;color:#1f232
 class Source:
     """Where the pages read from (the same defaults as the static page)."""
 
-    def __init__(self, data: Path, mirror: Path | None, code_commit: str, lt2_mirror: Path | None):
+    def __init__(self, data: Path, mirror: Path | None, code_commit: str, lt2_mirror: Path | None, *,
+                 state: Path | None = None, tasks: ops.TaskReader | None = None):
+        """state: the folder of the studies' task files and logs (read only, for the hash backup log); tasks: reads
+        the scheduled task list (ops.run_schtasks); None = not read."""
         self.data, self.mirror, self.code_commit, self.lt2_mirror = data, mirror, code_commit, lt2_mirror
+        self.state, self.tasks = state, tasks
+
+    def tasks_text(self) -> str | None:
+        return self.tasks() if self.tasks is not None else None
 
     def _dir(self, p: Path | None) -> Path | None:
         return p if p is not None and p.is_dir() else None
@@ -80,14 +92,19 @@ def page(tab: str, src: Source, key: str, *, now: datetime) -> str:
     if tab == "lt1":
         parts.append(f"<h1>LT-FWD-01 operations</h1><p class='muted'>Cited implementation commit "
                      f"{dash._e(src.code_commit[:12])}.</p>")
-        for s in src.lt1():
+        lt1 = src.lt1()
+        parts += ops.checks_html("LT-FWD-01", dash.LT1, lt1, src.data, src.tasks_text(), src.state, now)
+        for s in lt1:
             parts += dash._study_html(s, src.code_commit, dash.LT1)
     else:
         parts.append("<h1>LT-FWD-02 operations</h1><p class='muted'>Runs must be made by the commit their start "
                      "record names. Readiness is not counted on this page.</p>")
-        for s in src.lt2():
+        # every request date for the deviations; the request table keeps its window of the latest dates
+        lt2, reqs = src.lt2(), dash.lt2_requests(src.data, last=ops.ALL_DATES)
+        parts += ops.checks_html("LT-FWD-02", dash.LT2, lt2, src.data, src.tasks_text(), src.state, now, reqs)
+        for s in lt2:
             parts += dash._study_html(s, s.get("code_commit") or "", dash.LT2)
-        parts += dash._requests_html(dash.lt2_requests(src.data))
+        parts += dash._requests_html(reqs[-dash.LT2_REQUEST_DAYS:])
     parts.append("</body></html>")
     return "\n".join(parts)
 
@@ -202,10 +219,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     lt2_env = os.environ.get("MONEYLAB_LT_FWD2_HASH_MIRROR")
     p.add_argument("--lt2-mirror", type=Path, default=Path(lt2_env) if lt2_env else None,
                    help="the LT-FWD-02 hash mirror (default: $MONEYLAB_LT_FWD2_HASH_MIRROR; none = not set)")
+    p.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MONEYLAB_STATE_DIR", "C:/MoneyLab-state")),
+                   help="where the hash backup logs are (read only; default: $MONEYLAB_STATE_DIR or C:/MoneyLab-state)")
+    p.add_argument("--no-tasks", action="store_true", help="do not read the scheduled task list")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: chosen by the system)")
     p.add_argument("--open", action="store_true", help="open the page in the default browser")
     args = p.parse_args(argv)
-    server, key = make_server(Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror), args.port)
+    src = Source(args.data_dir, args.mirror, args.code_commit, args.lt2_mirror, state=args.state_dir,
+                 tasks=None if args.no_tasks else ops.run_schtasks)
+    server, key = make_server(src, args.port)
     url = url_of(server, key)
     print(f"MoneyLab operations page (read-only, 127.0.0.1 only): {url}\nStop with Ctrl+C.", flush=True)
     if args.open:
