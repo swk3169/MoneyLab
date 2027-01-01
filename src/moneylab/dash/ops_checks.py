@@ -97,22 +97,26 @@ def parse_tasks(text: str | None, study_id: str) -> list[Task] | None:
     rows = list(csv.reader(io.StringIO(text)))
     if not rows or len(rows[0]) < 7:
         return None
-    header, out, seen = rows[0], [], set()
+    header, out = rows[0], dict[str, Task]()
     for row in rows[1:]:
         if len(row) < 7 or row[:7] == header[:7]:
             continue  # short rows and repeated headers
         name = row[1].lstrip("\\")
-        if not (name == prefix or name.startswith(prefix + " ")) or name in seen or len(name) > 80:
+        if not (name == prefix or name.startswith(prefix + " ")) or len(name) > 80:
             continue
-        seen.add(name)  # one row per trigger: the first one carries the task's last result
+        if name in out:  # one row per trigger: keep the first row's result, and the earliest readable next run
+            nxt, cur = local_time(_time_text(row[2])), local_time(out[name].next_run)
+            if nxt is not None and (cur is None or nxt < cur):
+                out[name].next_run = _time_text(row[2])
+            continue
         try:
             code = int(row[6].strip())
         except ValueError:
             code = None
         result = dash.UNSHOWN if code is None else _RESULTS.get(code, f"{code} (0x{code & 0xFFFFFFFF:X})")
         last = "never" if code == 0x41303 else _time_text(row[5])  # not run yet, whatever date the locale shows
-        out.append(Task(name, last, result, code == 0, _time_text(row[2])))
-    return sorted(out, key=lambda t: t.name)
+        out[name] = Task(name, last, result, code == 0, _time_text(row[2]))
+    return sorted(out.values(), key=lambda t: t.name)
 
 
 def local_time(text: str) -> datetime | None:
@@ -175,12 +179,12 @@ def last_backup(log: Path | None) -> Backup:
         status = "STOP"
     elif body[0].endswith("another backup run is active; skipped") or LOCK_SKIP in body:
         status = "SKIPPED"  # the whole run (the .cmd's or the tool's lock); file-level "; skipped" notes are not
+    elif any(_is_confirm(ln) for ln in body):
+        status = "CONFIRMED"  # the remote was checked; the .cmd confirms whatever git's push exit code was
     elif any(ln in ("ls-remote failed", "bad plan") for ln in body):
         status = "FAILED"
     elif any(ln.startswith("push exit ") and ln != "push exit 0" for ln in body):
         status = "PUSH_FAILED"
-    elif any(_is_confirm(ln) for ln in body):
-        status = "CONFIRMED"
     elif any(ln.endswith("plan: none") for ln in body):
         status = "NO_CHANGE"
     elif any(re.search(r"plan: push [0-9a-f]{40}$", ln) for ln in body):

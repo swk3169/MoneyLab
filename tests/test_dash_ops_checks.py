@@ -312,3 +312,22 @@ def test_old_request_problems_stay_in_the_deviations(tmp_path):
     assert "requests over the daily budget (41 of 40)" in _page_checks(body)
     table = body.split("LT-FWD-02 requests", 1)[1]
     assert "2027-01-02" not in table and "2027-01-21" in table and "2027-01-08" in table
+
+
+
+# --- review 2 ----------------------------------------------------------------------------------------------------
+
+def test_a_confirmed_push_is_confirmed_whatever_the_push_exit_code(tmp_path):
+    """Review 2 MAJOR: the .cmd runs ls-remote and confirm after any push exit code."""
+    b = ops.last_backup(_log(tmp_path, RUN, SEL, f"push exit 1\nconfirmed {SHA}\n"))
+    assert b.status == "CONFIRMED"
+
+
+def test_the_earliest_next_run_of_several_triggers_is_shown():
+    """Review 2 MINOR: the first trigger row keeps the result; the next run is the earliest readable one."""
+    text = "\n".join([HEADER,
+                      _row("MoneyLab LT-FWD-01 hash backup", "2027-01-01 오전 10:40:01", "0", "2027-01-02 오전 10:40:00"),
+                      _row("MoneyLab LT-FWD-01 hash backup", "2027-01-01 오전 10:40:01", "1", "2027-01-01 오후 8:00:00"),
+                      _row("MoneyLab LT-FWD-01 hash backup", "x", "2", "N/A")])
+    (t,) = ops.parse_tasks(text, "LT-FWD-01")
+    assert (t.result, t.next_run) == ("OK", "2027-01-01 오후 8:00:00")
