@@ -92,4 +92,4 @@ SOURCE_REFERENCE: 공개 X 아티클(wood @woodxbt, "How to Build a Motion Desig
 - Claude (@claudeai). 직소 퍼즐 비교 게시물, 2026-12-21(아티클 안 인용으로 확인). https://x.com/claudeai/status/2135097195284324682
 - 저장소: `src/moneylab/dash/app.py`, `src/moneylab/dash/ops_checks.py`, `src/moneylab/dash/lt_fwd_dash.py`(main 897a2b3), `src/moneylab/dash/reports_tab.py`(agent/dash-app-3), `docs/context/ML-CTX-016.md`, `docs/context/ML-CTX-022.md`
 
-추기(2027-01-01): 이 스냅샷 뒤에 PR #119(main 3a69aee, 2027-01-01)가 6절 후보 1–6과 9를 구현했고, 7–8은 채택되지 않은 채 남아 있다.
+추기(2027-01-01): 이 스냅샷(main 897a2b3 기준) 뒤에 PR #119(main 3a69aee, 2027-01-01)가 6절 후보 1–5와 9를 구현하고 6은 일부(성과 단어와 생성 시간 점검, 기준 HTML 비교와 행 수 상한 점검은 없음)만 구현했으며, 7–8은 채택되지 않은 채 남아 있다.
