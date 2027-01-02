@@ -437,6 +437,22 @@ def test_the_earliest_next_run_of_a_multi_trigger_task_in_english_and_24_hour_fo
         assert ops.local_time(bad) is None, bad
 
 
+
+def test_the_earliest_next_run_is_kept_in_either_row_order():
+    """PR #121 review NOTE: the earliest next run wins whether its trigger row comes first or last, and a later or
+    unreadable row after it does not replace it; the first row's result is kept."""
+    forms = (("2027-01-02 오후 8:00:00", "2027-01-02 오전 10:10:00"),
+             ("1/2/2027 8:00:00 PM", "1/2/2027 10:10:00 AM"),
+             ("12/31/2027 9:00:00 AM", "1/2/2027 12:30:00 PM"),
+             ("2027-01-02 20:00:00", "2027-01-02 10:10:00"))
+    for later, earlier in forms:
+        for order in ((later, earlier), (earlier, later), (earlier, "N/A", later), ("N/A", later, earlier)):
+            rows = [_row("MoneyLab LT-FWD-01 daily", "2027-01-01 오전 10:10:01", str(i), nxt)
+                    for i, nxt in enumerate(order)]
+            (t,) = ops.parse_tasks("\n".join([HEADER, *rows]), "LT-FWD-01")
+            assert t.next_run == earlier, order
+            assert t.result == "OK", order  # the first row's result (code 0)
+
 def test_a_time_at_the_end_of_the_calendar_is_unreadable_not_an_error():
     """PR #119 round 6 MINOR: a valid UTC time whose KST date does not exist."""
     assert ops.kst(datetime(9999, 12, 31, 15, 0, tzinfo=UTC)) == "읽을 수 없음(달력 범위 밖)"
