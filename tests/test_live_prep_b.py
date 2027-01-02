@@ -457,7 +457,7 @@ def test_halt_record_failure_stops_the_run_but_the_cancel_went_out(env: Env, mon
     real_write = j._write
 
     def failing(path: Path, data: bytes) -> None:
-        if "_HALT" in path.name or "_RUN_STARTED" in path.name:
+        if b'"type": "HALT"' in data or b'"type": "RUN_STARTED"' in data:
             raise OSError("disk full")
         real_write(path, data)
 
@@ -510,9 +510,9 @@ def test_damaged_journal_refuses_to_start(tmp_path: Path, damage: str) -> None:
     e.runner.close()
     rd = e.journal().records_dir
     if damage == "garbage":
-        (rd / "000002_RUN_STARTED.json").write_bytes(b"{not json")
+        (rd / "000002.json").write_bytes(b"{not json")
     elif damage == "gap":
-        os.rename(rd / "000003_RUN_CLEAN_EXIT.json", rd / "000009_RUN_CLEAN_EXIT.json")
+        os.rename(rd / "000003.json", rd / "000009.json")
     else:
         (rd / "notes.txt").write_text("x", encoding="utf-8")
     with pytest.raises(StartRefused, match="unreadable"):
@@ -564,6 +564,14 @@ candidate = "B"
 market = "KRW-BTC"
 start_cash_krw = "300000"
 journal_id = "j1"
+[approval.limits]
+max_order_krw = "200000"
+max_daily_krw = "300000"
+max_position_weight = "0.6"
+max_capital_krw = "300000"
+max_orders_per_day = 4
+daily_loss_stop = "-0.05"
+mdd_stop = "0.2"
 [fee]
 rate = "0.0005"
 confirmed_at = "2027-01-01"
@@ -573,14 +581,18 @@ slippage = "0.001"
 """
 
 
-def _dry_inputs(tmp: Path) -> list[str]:
+def _dry_inputs(tmp: Path, config: str = CONFIG, **acct_over: object) -> list[str]:
     dec = {"study": "LT-FWD-01", "candidate": "B", "market": "KRW-BTC", "record_date": "2027-01-05", "kind": "BUY",
            "target_weight": "0.5", "ref_price": "100000000", "price_time": T0.isoformat(), "state_version": 0}
-    acct = {"cash": "300000", "btc": "0", "state_version": 0, "mark_price": "100000000", "mark_time": T0.isoformat(),
-            "server_time": T0.isoformat()}
+    acct: dict[str, object] = {
+        "cash": "300000", "btc": "0", "reserved_buy": "0", "state_version": 0,
+        "day_usage": {"buy_confirmed_krw": "0", "buy_reserved_krw": "0", "orders": 0},
+        "day_start_equity": "300000", "peak_equity": "300000",
+        "mark_price": "100000000", "mark_time": T0.isoformat(), "server_time": T0.isoformat()}
+    acct.update(acct_over)
     (tmp / "d.json").write_text(json.dumps(dec), encoding="utf-8")
     (tmp / "a.json").write_text(json.dumps(acct), encoding="utf-8")
-    (tmp / "c.toml").write_text(CONFIG, encoding="utf-8")
+    (tmp / "c.toml").write_text(config, encoding="utf-8")
     return ["--decision", str(tmp / "d.json"), "--account", str(tmp / "a.json"), "--config", str(tmp / "c.toml"),
             "--now", T0.isoformat()]
 
@@ -605,6 +617,7 @@ def test_dry_run_writes_no_file_and_uses_no_network(tmp_path: Path, monkeypatch:
     assert out["live_readiness"]["status"] == "NOT_LIVE_READY"
     assert "live_adapter_not_implemented" in out["live_readiness"]["reasons"]
     if simulate:
+        assert out["simulation"]["simulated"] is True
         assert out["simulation"]["status"] == "terminal" and out["simulation"]["clean_exit"] is True
     assert sorted(p.name for p in tmp_path.rglob("*")) == before
 
@@ -637,3 +650,240 @@ def test_live_package_has_no_network_key_or_real_adapter() -> None:
         text = f.read_text(encoding="utf-8")
         assert "environ" not in text and "getenv" not in text, f"{f.name} reads the environment"
         assert "UpbitLiveAdapter" not in text.replace("`UpbitLiveAdapter`", "")
+
+
+# --- review 1 regressions ----------------------------------------------------------------------
+
+
+def test_first_initialisation_needs_a_fresh_dedicated_account(tmp_path: Path) -> None:
+    """R1 B1 (checklist 13): shared account refused; re-initialising another empty folder after trading fails."""
+    e = Env(tmp_path, dedicated=False)
+    with pytest.raises(StartRefused, match="dedicated"):
+        e.runner.start()
+    e2 = Env(tmp_path / "b")
+    e2.runner.start()
+    d = decision()
+    fill_on_query(e2, key_of(d), (Q, PRICE))
+    e2.runner.submit(d)
+    e2.runner.close()
+    again = LiveRunner(Journal(tmp_path / "b" / "other", "KRW-BTC"), e2.adapter,
+                       run_config(initialize=True, dedicated=True), e2.clock)
+    with pytest.raises(StartRefused, match="approved start"):
+        again.start()
+
+
+def test_lock_drops_a_stale_cache_and_one_sequence_number_has_one_record(tmp_path: Path) -> None:
+    """R1 B2: records read before the lock are re-read; two writers cannot both create record N."""
+    a, b = Journal(tmp_path, "KRW-BTC"), Journal(tmp_path, "KRW-BTC")
+    assert b.read() == []  # b caches an empty journal
+    a.acquire_lock("a")
+    a.append("JOURNAL_INIT", T0, journal_id="j", market="KRW-BTC", start_cash=D(1000))
+    a.release_lock("a")
+    b.acquire_lock("b")
+    assert [r.type for r in b.read()] == ["JOURNAL_INIT"]
+    c = Journal(tmp_path, "KRW-BTC")
+    c._records = []  # a stale writer that believes the journal is empty
+    with pytest.raises(JournalError):
+        c.append("JOURNAL_INIT", T0, journal_id="j", market="KRW-BTC", start_cash=D(1000))
+
+
+def test_terminal_fill_above_the_limit_trips(env: Env) -> None:
+    """R1 B3: a full fill on the first query is evaluated before the terminal confirmation."""
+    d = decision()
+    env.adapter.on_query = [lambda m: m.fill_rest(key_of(d), LIMIT + 1000)]
+    out = env.runner.submit(d)
+    assert out.order is not None and out.order.terminal
+    assert env.runner.kill.latched and "fill_outside_limit" in env.runner.kill.reasons
+
+
+def test_cancel_goes_out_when_the_journal_becomes_unreadable(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 B4: SUBMITTED cannot be written and the journal cannot be read: the accepted order is still cancelled."""
+    j = env.runner.journal
+    real_write = j._write
+    broken = {"on": False}
+
+    def write(path: Path, data: bytes) -> None:
+        if b'"type": "SUBMITTED"' in data or broken["on"]:
+            broken["on"] = True
+            raise OSError("storage gone")
+        real_write(path, data)
+
+    def read() -> list[object]:
+        if broken["on"]:
+            raise JournalError("storage gone")
+        return Journal.read(j)
+
+    monkeypatch.setattr(j, "_write", write)
+    monkeypatch.setattr(j, "read", read)
+    with pytest.raises(RunStopped):
+        env.runner.submit(decision())
+    assert ("cancel_strategy_orders", (key_of(decision()),)) in env.adapter.calls
+    assert env.adapter.open_orders() == []
+
+
+def test_recovery_never_cancels_an_unverified_order_id(env: Env) -> None:
+    """R1 B5: a recorded order id that points at another order is checked before any cancel."""
+    from moneylab.live.journal import INTENT, SUBMITTED
+    from moneylab.live.runner import intent_record
+
+    ext = env.adapter.add_external_order(None)
+    j = env.runner.journal
+    intent = _any_intent()
+    j.append(RESERVED, T0, key=intent.key, side="BUY", day="2027-01-05", worst_notional=intent.worst_notional,
+             worst_cost=intent.worst_cost, state_version=0)
+    j.append(INTENT, T0, **intent_record(intent))
+    j.append(SUBMITTED, T0, key=intent.key, order_id=ext)  # damaged: the id of a manual order
+    _crash(env)
+    r2 = env.new_runner()
+    r2.start()
+    assert r2.kill.latched
+    assert ("cancel", ext) not in env.adapter.calls
+    assert ext in [o.order_id for o in env.adapter.open_orders()]
+
+
+def test_replay_refuses_a_terminal_that_would_clear_unknown(tmp_path: Path) -> None:
+    """R1 B6: TERMINAL needs a terminal status and the confirmed order id; REJECTED never clears UNKNOWN."""
+    from moneylab.live.journal import INTENT, SUBMIT_UNKNOWN, TERMINAL
+    from moneylab.live.runner import intent_record
+
+    j = Journal(tmp_path, "KRW-BTC")
+    j.acquire_lock("r")
+    j.append("JOURNAL_INIT", T0, journal_id="j", market="KRW-BTC", start_cash=D(300000))
+    intent = _any_intent()
+    j.append(RESERVED, T0, key=intent.key, side="BUY", day="2027-01-05", worst_notional=intent.worst_notional,
+             worst_cost=intent.worst_cost, state_version=0)
+    j.append(INTENT, T0, **intent_record(intent))
+    j.append(SUBMIT_UNKNOWN, T0, key=intent.key, why="timeout")
+    for status, oid in (("UNKNOWN", ""), ("CANCELLED", ""), ("REJECTED", ""), ("FILLED", "x")):
+        with pytest.raises(JournalError):
+            j.append(TERMINAL, T0, key=intent.key, order_id=oid, status=status, filled=D(0), quote=D(0), fee=D(0))
+
+
+def test_reset_needs_the_lock_holder_and_replay_checks_the_run(env: Env) -> None:
+    """R1 B7."""
+    outsider = env.new_runner()
+    with pytest.raises(InputError, match="lock"):
+        outsider.reset("RESET")
+    with pytest.raises(JournalError):
+        env.runner.journal.append(HALT_RELEASED, T0, run_id="someone-else")
+
+
+def test_unanswered_submission_found_open_is_cancelled_at_once(env: Env) -> None:
+    """R1 M8: design 4.4 - found open while resolving UNKNOWN -> cancel, not normal monitoring."""
+    env.adapter.place_script = [TIMEOUT_ACCEPTED]
+    d = decision()
+    out = env.runner.submit(d)
+    assert out.order is not None and out.order.status == od.CANCELLED and out.order.filled == 0
+    assert ("cancel", env.adapter.order_id_for(key_of(d))) in env.adapter.calls
+    assert env.clock.slept <= env.runner.cfg.kill_poll_s
+
+
+def test_cancel_timeouts_trip_even_when_queries_succeed(tmp_path: Path) -> None:
+    """R1 M9: a cancel timeout is UNKNOWN (trips), and it is retried until terminal."""
+    e = Env(tmp_path, order_ttl_s=10)
+    e.runner.start()
+    e.adapter.cancel_script = ["timeout", "timeout"]
+    e.adapter.on_query = [lambda m: e.keep_mark_fresh() for _ in range(10)]
+    out = e.runner.submit(decision())
+    assert e.runner.kill.latched and "unresolved_unknown" in e.runner.kill.reasons
+    assert out.order is not None and out.order.status == od.CANCELLED  # retried until confirmed
+
+
+def test_restart_detects_a_cumulative_fill_that_went_down(tmp_path: Path) -> None:
+    """R1 M11: the last cumulative fill is journaled (FILL_UPDATE) and checked after a restart."""
+    from dataclasses import replace
+
+    e = Env(tmp_path, max_watch_polls=2)
+    e.runner.start()
+    d = decision()
+    k = key_of(d)
+    e.adapter.hold_cancels = True
+    e.adapter.on_query = [lambda m: m.fill(k, D("0.0010"), PRICE)]
+    e.adapter.query_script = ["ok", "error"]
+    e.runner.submit(d)
+    assert "FILL_UPDATE" in types(e)
+    oid = e.adapter.order_id_for(k)
+    o = e.adapter._orders[oid]
+    e.adapter._orders[oid] = replace(o, filled=D("0.0005"), quote=D("0.0005") * PRICE, fee=o.fee / 2)
+    _crash(e)
+    r2 = e.new_runner()
+    e.keep_mark_fresh()
+    r2.start()
+    assert r2.kill.latched and r2._state_error  # the later trip adds to the restored latch
+    assert e.journal().ledger().open_keys() == [k]  # not confirmed, not released
+
+
+def test_released_orders_fees_are_rechecked_at_start(env: Env) -> None:
+    """R1 M12."""
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    env.runner.submit(d)
+    assert env.runner.close()
+    env.adapter.trade_fee_skew = D("0.01")
+    r2 = env.new_runner()
+    r2.start()
+    assert r2.kill.latched and any("fee_mismatch" in r for r in r2.kill.reasons)
+
+
+def test_dedicated_balance_comparison_is_exact_under_low_precision() -> None:
+    """R1 M13."""
+    from decimal import localcontext
+
+    from moneylab.live.journal import Record
+
+    led = derive([Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"})])
+    with localcontext() as ctx:
+        ctx.prec = 6
+        r = reconcile(led, [], Balances(D("300001.000001"), D(0)), {}, D("0.0001"), True)
+    assert not r.ok
+
+
+def test_dry_run_uses_the_approved_limits_not_the_requested_ones(tmp_path: Path,
+                                                                capsys: pytest.CaptureFixture[str]) -> None:
+    """R1 M14."""
+    from moneylab.live import dry_run
+
+    wider = CONFIG.replace('[limits]\nmax_order_krw = "200000"', '[limits]\nmax_order_krw = "900000"')
+    wider = wider.replace('max_capital_krw = "300000"\nmax_orders_per_day = 4\ndaily_loss_stop = "-0.05"\n'
+                          'mdd_stop = "0.2"\n[run]', 'max_capital_krw = "300000"\nmax_orders_per_day = 4\n'
+                          'daily_loss_stop = "-0.05"\nmdd_stop = "0.2"\n[run]')
+    dry_run.main(_dry_inputs(tmp_path, wider))
+    out = json.loads(capsys.readouterr().out)
+    assert "owner_approval_missing" in out["live_readiness"]["reasons"]
+    assert "limit:max_order_krw" in out["live_readiness"]["details"]["owner_approval_missing"]
+
+
+def test_simulation_refuses_an_account_it_cannot_represent(tmp_path: Path,
+                                                           capsys: pytest.CaptureFixture[str]) -> None:
+    """R1 M15: no silent substitution of balance, version or market conditions."""
+    from moneylab.live import dry_run
+
+    dry_run.main(_dry_inputs(tmp_path, btc="0.001", peak_equity="400000") + ["--simulate"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["simulation"]["simulated"] is False
+    del_mark = _dry_inputs(tmp_path / ".." / tmp_path.name)  # same files, then drop the mark
+    acct = json.loads((tmp_path / "a.json").read_text(encoding="utf-8"))
+    acct.pop("mark_price")
+    acct.pop("mark_time")
+    (tmp_path / "a.json").write_text(json.dumps(acct), encoding="utf-8")
+    dry_run.main(del_mark + ["--simulate"])
+    out = json.loads(capsys.readouterr().out)
+    assert "mark_unavailable" in out["kill_reasons"]
+    assert out["simulation"]["status"] == "released_not_submitted"
+
+
+def test_dry_run_uses_the_given_day_usage(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """R1 M16: usage is a required input; an account at its daily limit fails the limit check."""
+    from moneylab.live import dry_run
+
+    dry_run.main(_dry_inputs(tmp_path, day_usage={"buy_confirmed_krw": "250000", "buy_reserved_krw": "0",
+                                                  "orders": 1}))
+    out = json.loads(capsys.readouterr().out)
+    assert "max_daily_krw" in out["limit_check"]
+    acct = json.loads((tmp_path / "a.json").read_text(encoding="utf-8"))
+    acct.pop("day_usage")
+    (tmp_path / "a.json").write_text(json.dumps(acct), encoding="utf-8")
+    with pytest.raises(KeyError):
+        dry_run.main(["--decision", str(tmp_path / "d.json"), "--account",
+                                                   str(tmp_path / "a.json"), "--config", str(tmp_path / "c.toml"),
+                                                   "--now", T0.isoformat()])

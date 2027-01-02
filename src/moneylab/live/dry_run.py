@@ -7,8 +7,10 @@ remaining `live_readiness` reasons. It writes no file and uses no network. `--si
 input once through `MockUpbitAdapter` (full fill at the limit price) with a journal in a temporary folder
 that is removed afterwards. There is no path to a real adapter or a `live` command.
 
-Account JSON: {"cash": "300000", "btc": "0", "state_version": 0, optional "mark_price", "mark_time",
-"server_time", "day_start_equity", "peak_equity"}. Missing mark or server time are reported as kill reasons.
+Account JSON (all required except mark and server time): {"cash", "btc", "reserved_buy", "state_version",
+"day_usage": {"buy_confirmed_krw", "buy_reserved_krw", "orders"}, "day_start_equity", "peak_equity",
+"mark_price", "mark_time", "server_time"}. Missing mark or server time are reported as kill reasons.
+Config: [rules.*], [limits] (the run), [run], [approval] with its own [approval.limits], [fee], [sizing].
 """
 
 from __future__ import annotations
@@ -56,19 +58,16 @@ def load_config(c: dict[str, Any]) -> tuple[RunConfig, lm.Approval | None, Order
     r = c["rules"]
     rules = OrderRules(*(RuleValue(_d(r[n]["value"], n), r[n]["status"], r[n]["source"])
                          for n in ("min_order_krw", "qty_step", "price_tick")))
-    lim_c = c["limits"]
-    lim = lm.Limits(_d(lim_c["max_order_krw"], "max_order_krw"), _d(lim_c["max_daily_krw"], "max_daily_krw"),
-                    _d(lim_c["max_position_weight"], "max_position_weight"),
-                    _d(lim_c["max_capital_krw"], "max_capital_krw"), lim_c["max_orders_per_day"],
-                    _d(lim_c["daily_loss_stop"], "daily_loss_stop"), _d(lim_c["mdd_stop"], "mdd_stop"))
+    lim = _limits(c["limits"])
     run_c = c["run"]
     scope = lm.RunScope(run_c["candidate"], run_c["market"], _d(run_c["start_cash_krw"], "start_cash_krw"), lim,
                         run_c["journal_id"])
     approval = None
     if "approval" in c:
         a = c["approval"]
+        # the approved limits are their own table: the run's [limits] are compared against them, never copied
         approval = lm.Approval(a["approved_on"], a["candidate"], a["market"], _d(a["start_cash_krw"], "start_cash_krw"),
-                               lim, a["journal_id"])
+                               _limits(a["limits"]), a["journal_id"])
     fee = None
     if "fee" in c:
         f = c["fee"]
@@ -77,6 +76,13 @@ def load_config(c: dict[str, Any]) -> tuple[RunConfig, lm.Approval | None, Order
                              _d(c["sizing"]["slippage"], "slippage"))
     kill = KillConfig(lim.daily_loss_stop, lim.mdd_stop)
     return RunConfig(scope, approval, sizing, fee, kill), approval, rules
+
+
+def _limits(t: dict[str, Any]) -> lm.Limits:
+    return lm.Limits(_d(t["max_order_krw"], "max_order_krw"), _d(t["max_daily_krw"], "max_daily_krw"),
+                     _d(t["max_position_weight"], "max_position_weight"),
+                     _d(t["max_capital_krw"], "max_capital_krw"), t["max_orders_per_day"],
+                     _d(t["daily_loss_stop"], "daily_loss_stop"), _d(t["mdd_stop"], "mdd_stop"))
 
 
 class _SimClock:
@@ -92,52 +98,73 @@ class _SimClock:
 
 def dry_run(decision: it.Decision, account: dict[str, Any], cfg: RunConfig, rules: OrderRules, now: datetime,
             simulate: bool = False) -> dict[str, Any]:
-    state = it.StrategyState(_d(account["cash"], "cash"), _d(account["btc"], "btc"), Decimal(0),
-                             account.get("state_version", 0))
+    # every field is required: no usage, reservation or version is assumed
+    state = it.StrategyState(_d(account["cash"], "cash"), _d(account["btc"], "btc"),
+                             _d(account["reserved_buy"], "reserved_buy"), account["state_version"])
+    u = account["day_usage"]
+    usage = lm.DayUsage(_d(u["buy_confirmed_krw"], "buy_confirmed_krw"), _d(u["buy_reserved_krw"], "buy_reserved_krw"),
+                        u["orders"])
     res = it.size_intent(decision, state, cfg.sizing, now)
     out: dict[str, Any] = {"now": now.isoformat(), "intent": None, "no_intent_reason": res.reason}
     if res.intent is not None:
         i = res.intent
         out["intent"] = {"key": i.key, "side": i.side, "quantity": str(i.quantity), "limit_price": str(i.limit_price),
                          "worst_notional": str(i.worst_notional), "worst_fee": str(i.worst_fee)}
-        out["limit_check"] = lm.check(i, state, lm.DayUsage(Decimal(0), Decimal(0), 0), cfg.scope.limits,
-                                      cfg.sizing, cfg.fee)
+        out["limit_check"] = lm.check(i, state, usage, cfg.scope.limits, cfg.sizing, cfg.fee)
     mark = _d(account["mark_price"], "mark_price") if "mark_price" in account else None
-    equity = state.cash + state.btc * (mark or decision.ref_price)
     inputs = KillInputs(SUBMIT, now, state, (), mark,
                         _t(account["mark_time"], "mark_time") if "mark_time" in account else None,
-                        _d(account.get("day_start_equity", str(equity)), "day_start_equity"),
-                        _d(account.get("peak_equity", str(equity)), "peak_equity"), 0, True, False, False,
+                        _d(account["day_start_equity"], "day_start_equity"), _d(account["peak_equity"], "peak_equity"),
+                        0, True, False, False,
                         _t(account["server_time"], "server_time") if "server_time" in account else None,
                         decision.price_time)
     out["kill_reasons"] = evaluate(cfg.kill, inputs)
     ready = live_readiness(rules, cfg.fee, cfg.approval, cfg.scope)
     out["live_readiness"] = asdict(ready)
     if simulate:
-        out["simulation"] = _simulate(decision, state, cfg, now)
+        out["simulation"] = _simulate(decision, state, usage, account, cfg, now)
     return out
 
 
-def _simulate(decision: it.Decision, state: it.StrategyState, cfg: RunConfig, now: datetime) -> dict[str, Any]:
-    """One pass on the mock with a fresh journal in a temporary folder: the strategy starts from the
-    approved start cash and no BTC (a new journal), and the order fills fully at its limit price."""
+def _simulate(decision: it.Decision, state: it.StrategyState, usage: lm.DayUsage, account: dict[str, Any],
+              cfg: RunConfig, now: datetime) -> dict[str, Any]:
+    """The same inputs, once through the mock, with a new journal in a temporary folder.
+
+    A new journal can only represent the approved start (cash only, version 0, nothing used today), so any
+    other account state is reported as not simulated instead of being replaced. The mark and server time are
+    the account file's values (missing ones fail the evaluation as in the preview). The order fills fully at
+    its limit price at the first query."""
+    start = (state.cash == cfg.scope.start_cash_krw and state.btc == 0 and state.reserved_buy == 0
+             and state.version == 0 and usage == lm.DayUsage(Decimal(0), Decimal(0), 0)
+             and account["day_start_equity"] == account["peak_equity"] == str(state.cash))
+    if not start:
+        return {"simulated": False,
+                "reason": "the account is not at the approved start (cash only, version 0, no usage, day start = peak "
+                          "= cash); a new mock journal cannot represent it"}
     clock = _SimClock(now)
     with tempfile.TemporaryDirectory(prefix="moneylab-dryrun-") as tmp:
-        adapter = MockUpbitAdapter(cfg.scope.start_cash_krw, Decimal(0), cfg.sizing.fee_rate, clock.now)
-        adapter.mark = (decision.ref_price, now)
-        sim_cfg = RunConfig(cfg.scope, cfg.approval, cfg.sizing, cfg.fee, cfg.kill, initialize=True)
+        adapter = MockUpbitAdapter(state.cash, Decimal(0), cfg.sizing.fee_rate, clock.now)
+        if "mark_price" in account and "mark_time" in account:
+            adapter.mark = (_d(account["mark_price"], "mark_price"), _t(account["mark_time"], "mark_time"))
+        if "server_time" in account:
+            adapter.server_clock_offset_s = (_t(account["server_time"], "server_time") - now).total_seconds()
+        else:
+            adapter.server_time_fails = True
+        sim_cfg = RunConfig(cfg.scope, cfg.approval, cfg.sizing, cfg.fee, cfg.kill, initialize=True,
+                            dedicated_account=True)
         runner = LiveRunner(Journal(Path(tmp), cfg.scope.market), adapter, sim_cfg, clock, "dry-run")
         try:
             runner.start()
         except Exception as exc:  # noqa: BLE001 - reported, not raised
-            return {"started": False, "error": str(exc)}
+            return {"simulated": False, "reason": f"start refused: {exc}"}
         key = it.decision_key(decision)
         adapter.on_query = [lambda m: m.fill_rest(key)]
-        sim_decision = it.Decision(decision.study, decision.candidate, decision.market, decision.record_date,
-                                   decision.kind, decision.target_weight, decision.ref_price, decision.price_time, 0)
-        outcome = runner.submit(sim_decision)
+        try:
+            outcome = runner.submit(decision)
+        except Exception as exc:  # noqa: BLE001
+            return {"simulated": True, "status": "stopped", "reasons": [str(exc)]}
         led = runner.journal.ledger()
-        result = {"started": True, "status": outcome.status, "reasons": list(outcome.reasons),
+        result = {"simulated": True, "status": outcome.status, "reasons": list(outcome.reasons),
                   "cash_after": str(led.cash), "btc_after": str(led.btc),
                   "records": [r.type for r in runner.journal.read()], "clean_exit": runner.close()}
     return result

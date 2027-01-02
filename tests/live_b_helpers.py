@@ -79,7 +79,7 @@ class Env:
         self.tmp = tmp
         self.clock = FakeClock()
         self.adapter = mock(self.clock)
-        self.cfg_kw = cfg_kw
+        self.cfg_kw = {"dedicated": True, **cfg_kw}  # a first initialisation needs a dedicated account
         self.runner = self.new_runner(initialize=True)
 
     def journal(self) -> Journal:

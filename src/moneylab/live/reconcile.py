@@ -43,7 +43,7 @@ class Reconciliation:
 
 def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Balances,
               trades: Mapping[str, Sequence[Trade]], qty_step: Decimal, dedicated_account: bool) -> Reconciliation:
-    """`trades` maps the order id of every terminal-but-unreleased strategy order to its trade records."""
+    """`trades` maps the order id of every terminal strategy order (released ones included) to its trades."""
     reasons: list[str] = []
     external: list[str] = []
     seen: set[str] = set()
@@ -65,13 +65,13 @@ def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Ba
     dk = EXACT.subtract(balances.krw, ledger.cash)
     db = EXACT.subtract(balances.btc, ledger.btc)
     if dedicated_account:
-        if abs(dk) > KRW_TOLERANCE or abs(db) > qty_step:
+        if EXACT.abs(dk) > KRW_TOLERANCE or EXACT.abs(db) > qty_step:  # exact: no ambient rounding
             reasons.append(f"{BALANCE}: exchange {balances.krw} KRW {balances.btc} BTC vs strategy "
                            f"{ledger.cash} KRW {ledger.btc} BTC")
     elif dk < -KRW_TOLERANCE or db < -qty_step:
         reasons.append(f"{BALANCE}: exchange holds less than the strategy balance")
     for k, s in ledger.keys.items():
-        if s.terminal is None or s.released:
+        if s.terminal is None:  # released orders too: fees are rechecked at every reconciliation
             continue
         oid = s.order_id
         if oid is None:

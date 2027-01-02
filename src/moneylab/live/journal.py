@@ -1,6 +1,7 @@
 """Journal, market lock, reservations and the strategy ledger (design 4.2, 4.6; checklist 2, 3, 8, 12, 13).
 
-Layout: `<root>/<market>/LOCK` (create-new, single-run lock) and `<root>/<market>/records/NNNNNN_<TYPE>.json`.
+Layout: `<root>/<market>/LOCK` (create-new, single-run lock) and `<root>/<market>/records/NNNNNN.json`
+(the type is inside; a name per sequence number means two writers cannot both create record N).
 Every record is a create-new file (`storage.atomic.atomic_create_new_bytes`); nothing is rewritten.
 One sequence per market gives the records a total order, which the ledger (strategy balance,
 reservations, state version, halts, run records) is derived from. Each record carries its decision
@@ -47,11 +48,12 @@ HALT_RELEASED = "HALT_RELEASED"
 DAY_START = "DAY_START"
 PEAK = "PEAK"
 ERRORS = "ERRORS"
+FILL_UPDATE = "FILL_UPDATE"
 TYPES = (JOURNAL_INIT, RUN_STARTED, RUN_CLEAN_EXIT, RESERVED, RELEASED_NOT_SUBMITTED, INTENT, SUBMITTED,
-         SUBMIT_UNKNOWN, CANCEL_REQUESTED, TERMINAL, RELEASED, HALT, HALT_RELEASED, DAY_START, PEAK, ERRORS)
+         SUBMIT_UNKNOWN, CANCEL_REQUESTED, TERMINAL, RELEASED, HALT, HALT_RELEASED, DAY_START, PEAK, ERRORS, FILL_UPDATE)
 VERSIONED = (RESERVED, RELEASED_NOT_SUBMITTED, TERMINAL, RELEASED)
 
-_NAME_RE = re.compile(r"^(\d{6})_([A-Z_]+)\.json$")
+_NAME_RE = re.compile(r"^(\d{6})\.json$")
 _MARKET_RE = re.compile(r"^[A-Z0-9]+-[A-Z0-9]+$")
 
 
@@ -102,6 +104,7 @@ class KeyStatus:
     order_id: str | None = None
     unknown: bool = False  # a submission without a confirmed order id
     cancel_requested: bool = False
+    progress: dict[str, Any] | None = None  # last FILL_UPDATE (cumulative)
     terminal: dict[str, Any] | None = None
     released: bool = False
 
@@ -217,6 +220,8 @@ def _apply(led: Ledger, r: Record) -> None:
         return
     if t == HALT_RELEASED:
         run = _str(p, "run_id")
+        if led.runs.get(run) is not False:
+            raise JournalError("HALT_RELEASED must come from the running (lock-holding) run")
         led.halts.clear()
         for other in list(led.runs):
             if other != run:  # a reset releases earlier unclean runs, never its own (design 4.6)
@@ -271,14 +276,30 @@ def _apply(led: Ledger, r: Record) -> None:
         if s.intent is None or s.terminal is not None:
             raise JournalError("CANCEL_REQUESTED without an open order")
         s.cancel_requested = True
+    elif t == FILL_UPDATE:
+        if s.intent is None or s.terminal is not None or s.order_id is None:
+            raise JournalError("FILL_UPDATE without a confirmed open order")
+        _check_progress(s, p)
+        s.progress = p
     elif t == TERMINAL:
         if s.intent is None or s.terminal is not None:
             raise JournalError("TERMINAL without an intent or twice")
-        filled = require_qty(_dec(p, "filled"), "filled")
+        status = _str(p, "status")
+        oid = p.get("order_id")
+        filled = _check_progress(s, p)
+        if status == "REJECTED":
+            # only an explicit refusal of a request that got no order id and no UNKNOWN (design 4.4)
+            if s.order_id is not None or s.unknown or oid or filled != 0:
+                raise JournalError("REJECTED terminal for a submitted or UNKNOWN order")
+        elif status in ("FILLED", "CANCELLED"):
+            if s.order_id is None or oid != s.order_id:
+                raise JournalError("terminal confirmation needs the confirmed exchange order id")
+            if status == "FILLED" and filled != Decimal(s.intent["quantity"]):
+                raise JournalError("FILLED terminal with a partial quantity")
+        else:
+            raise JournalError(f"terminal status must be FILLED, CANCELLED or REJECTED, got {status!r}")
         quote = require_money(_dec(p, "quote"), "quote")
         fee = require_money(_dec(p, "fee"), "fee")
-        if filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]):
-            raise JournalError("TERMINAL fill values out of range")
         if s.side == BUY:
             led.cash, led.btc = EXACT.subtract(led.cash, EXACT.add(quote, fee)), EXACT.add(led.btc, filled)
         else:
@@ -286,10 +307,6 @@ def _apply(led: Ledger, r: Record) -> None:
         if led.cash < 0 or led.btc < 0:
             raise JournalError("TERMINAL makes the strategy balance negative")
         s.terminal = p
-        s.unknown = False
-        oid = p.get("order_id")
-        if isinstance(oid, str) and oid:
-            s.order_id = oid
         led.version += 1
     elif t == RELEASED:
         if s.terminal is None or s.released:
@@ -298,6 +315,21 @@ def _apply(led: Ledger, r: Record) -> None:
         led.version += 1
     else:
         raise JournalError(f"unknown record type {t}")
+
+
+def _check_progress(s: KeyStatus, p: dict[str, Any]) -> Decimal:
+    """Cumulative fill values: in range and never below the last recorded progress (design 4.4)."""
+    assert s.intent is not None
+    filled = require_qty(_dec(p, "filled"), "filled")
+    quote = require_money(_dec(p, "quote"), "quote")
+    fee = require_money(_dec(p, "fee"), "fee")
+    if filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]) or (filled == 0) != (quote == 0):
+        raise JournalError("fill values out of range")
+    if s.progress is not None:
+        if (filled < Decimal(s.progress["filled"]) or quote < Decimal(s.progress["quote"])
+                or fee < Decimal(s.progress["fee"])):
+            raise JournalError("cumulative fill went down")
+    return filled
 
 
 class Journal:
@@ -315,6 +347,7 @@ class Journal:
         try:
             self.records_dir.mkdir(parents=True, exist_ok=True)
             atomic_create_new_bytes(self.lock_path, json.dumps({"run_id": run_id}).encode("utf-8"))
+            self._records = None  # anything read before the lock may be stale
         except CreateNewError as exc:
             if isinstance(exc.cause, FileExistsError):
                 raise LockHeld(f"lock held: {self.lock_path}") from exc
@@ -348,7 +381,7 @@ class Journal:
             if name.startswith("."):
                 continue  # a create-new temp file (never a record)
             m = _NAME_RE.match(name)
-            if not m or m.group(2) not in TYPES:
+            if not m:
                 raise JournalError(f"unexpected file in the journal: {name}")
             seq = int(m.group(1))
             if seq != len(out) + 1:
@@ -357,9 +390,9 @@ class Journal:
                 payload = json.loads((self.records_dir / name).read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise JournalError(f"cannot read {name}: {exc}") from exc
-            if not isinstance(payload, dict) or payload.get("seq") != seq or payload.get("type") != m.group(2):
-                raise JournalError(f"record {name} does not match its name")
-            out.append(Record(seq, m.group(2), payload))
+            if not isinstance(payload, dict) or payload.get("seq") != seq or payload.get("type") not in TYPES:
+                raise JournalError(f"record {name} does not match its name or has an unknown type")
+            out.append(Record(seq, payload["type"], payload))
         self._records = out
         return list(out)
 
@@ -378,7 +411,7 @@ class Journal:
         derive([*records, rec])  # refuse to write a record the ledger would reject
         data = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         try:
-            self._write(self.records_dir / f"{seq:06d}_{type_}.json", data)
+            self._write(self.records_dir / f"{seq:06d}.json", data)  # the sequence alone is the name
         except (CreateNewError, OSError) as exc:
             self._records = None  # re-read next time: the file may or may not exist
             raise JournalError(f"cannot write record {seq} {type_}: {exc}") from exc
