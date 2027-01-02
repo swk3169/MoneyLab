@@ -189,9 +189,9 @@ def test_reservations_count_in_the_daily_usage() -> None:
     from moneylab.live.journal import Record
 
     recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"}),
-            Record(2, RESERVED, {"key": "a" * 32, "side": "BUY", "day": "2027-01-05", "worst_notional": "140140",
+            Record(2, RESERVED, {"key": "a" * 32, "side": "BUY", "day": "2027-01-05", "at": T0.isoformat(), "worst_notional": "140140",
                                  "worst_cost": "140210.07"}),
-            Record(3, RESERVED, {"key": "b" * 32, "side": "BUY", "day": "2027-01-05", "worst_notional": "50000",
+            Record(3, RESERVED, {"key": "b" * 32, "side": "BUY", "day": "2027-01-05", "at": T0.isoformat(), "worst_notional": "50000",
                                  "worst_cost": "50025"}),
             Record(4, RELEASED_NOT_SUBMITTED, {"key": "b" * 32, "reasons": ["x"]})]
     led = derive(recs)
@@ -387,7 +387,7 @@ def test_reconcile_reports_all_four_kinds() -> None:
 
     k = "c" * 32
     recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"}),
-            Record(2, RESERVED, {"key": k, "side": "BUY", "day": "2027-01-05", "worst_notional": "1000",
+            Record(2, RESERVED, {"key": k, "side": "BUY", "day": "2027-01-05", "at": T0.isoformat(), "worst_notional": "1000",
                                  "worst_cost": "1000.5"}),
             Record(3, "INTENT", {"key": k, "side": "BUY", "quantity": "0.00001", "limit_price": "100000000"})]
     led = derive(recs)
@@ -785,7 +785,8 @@ def test_cancel_timeouts_trip_even_when_queries_succeed(tmp_path: Path) -> None:
     e.adapter.cancel_script = ["timeout", "timeout"]
     e.adapter.on_query = [lambda m: e.keep_mark_fresh() for _ in range(10)]
     out = e.runner.submit(decision())
-    assert e.runner.kill.latched and "unresolved_unknown" in e.runner.kill.reasons
+    assert e.runner.kill.latched and e.runner.kill.reasons == [f"cancel_unconfirmed: {key_of(decision())}"]
+    assert HALT in types(e) and "CANCEL_REQUESTED" in types(e)  # latched at the first failed cancel (R2 M4)
     assert out.order is not None and out.order.status == od.CANCELLED  # retried until confirmed
 
 
@@ -887,3 +888,219 @@ def test_dry_run_uses_the_given_day_usage(tmp_path: Path, capsys: pytest.Capture
         dry_run.main(["--decision", str(tmp_path / "d.json"), "--account",
                                                    str(tmp_path / "a.json"), "--config", str(tmp_path / "c.toml"),
                                                    "--now", T0.isoformat()])
+
+
+# --- review 2 regressions ----------------------------------------------------------------------
+
+
+def test_a_journal_id_is_initialised_once_per_root(env: Env) -> None:
+    """R2 B1: an UNKNOWN leaves the account at its start; wiping the market folder and initialising the same
+    journal id again is refused by the root's registration."""
+    import shutil
+
+    env.adapter.place_script = [TIMEOUT_LOST]
+    env.runner.submit(decision())
+    shutil.rmtree(env.journal().dir)
+    again = env.new_runner(initialize=True)
+    with pytest.raises(StartRefused, match="already initialised"):
+        again.start()
+
+
+def test_no_submission_after_a_clean_exit_attempt(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 B2."""
+    j = env.runner.journal
+    real_write = j._write
+
+    def write(path: Path, data: bytes) -> None:
+        if b'"type": "RUN_CLEAN_EXIT"' in data:
+            real_write(path, data)
+            raise OSError("temp cleanup failed after the link")
+        real_write(path, data)
+
+    monkeypatch.setattr(j, "_write", write)
+    with pytest.raises(JournalError):
+        env.runner.close()
+    with pytest.raises(InputError):
+        env.runner.submit(decision())
+
+
+def test_a_superseded_run_cannot_reset_or_write(env: Env) -> None:
+    """R2 B3: the old process resumes after a human removed its lock and a new run started."""
+    old = env.runner
+    _crash(env)
+    new = env.new_runner()
+    new.start()
+    assert new.kill.latched
+    with pytest.raises(InputError, match="lock"):
+        old.reset("RESET")
+    with pytest.raises(JournalError, match="lock"):
+        old.journal.append(HALT, T0, reasons=["x"])
+    new.reset("RESET")
+    assert not new.kill.latched
+
+
+def test_an_external_order_during_monitoring_trips_at_once(env: Env) -> None:
+    """R2 B4."""
+    d = decision()
+    env.adapter.on_query = [lambda m: (m.add_external_order(None), env.keep_mark_fresh())]
+    env.runner.submit(d)
+    assert env.runner.kill.latched and env.runner.kill.reasons[0] == "reconcile_mismatch"
+    assert env.clock.slept < env.runner.cfg.order_ttl_s
+
+
+def test_a_clock_failure_after_placement_still_cancels(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 B5."""
+    real_place = env.adapter.place_limit
+
+    def place(intent: it.OrderIntent) -> str:
+        oid = real_place(intent)
+
+        def boom() -> object:
+            raise RuntimeError("clock gone")
+
+        monkeypatch.setattr(env.clock, "now", boom)
+        return oid
+
+    monkeypatch.setattr(env.adapter, "place_limit", place)
+    with pytest.raises(RunStopped):
+        env.runner.submit(decision())
+    assert ("cancel_strategy_orders", (key_of(decision()),)) in env.adapter.calls
+    assert env.adapter.open_orders() == []
+
+
+def test_contradictory_terminal_evidence_is_never_confirmed(env: Env) -> None:
+    """R2 B6: a cancelled order with fills but no execution prices stays open and blocked."""
+    from dataclasses import replace
+
+    d = decision()
+
+    def lie(m: object) -> None:
+        oid = env.adapter.order_id_for(key_of(d))
+        o = env.adapter._orders[oid]
+        env.adapter._orders[oid] = replace(o, status="cancelled", filled=D("0.0010"), quote=D(100000), fee=D(50))
+
+    env.adapter.on_query = [lie]
+    out = env.runner.submit(d)
+    assert out.status == "blocked" and "order_state_error" in out.reasons
+    led = env.journal().ledger()
+    assert led.open_keys() == [key_of(d)] and led.busy_keys() == [key_of(d)]
+
+
+def test_usage_follows_a_fill_across_utc_midnight(tmp_path: Path) -> None:
+    """R2 M1."""
+    from datetime import timedelta
+
+    e = Env(tmp_path)
+    e.clock.t = T0.replace(hour=23, minute=59, second=55)
+    e.adapter.mark = (PRICE, e.clock.t)
+    e.runner.start()
+    d = decision(price_time=e.clock.t)
+    e.adapter.on_query = [lambda m: e.keep_mark_fresh(),
+                          lambda m: (e.keep_mark_fresh(), m.fill(key_of(d), Q, PRICE))]
+    assert e.runner.submit(d).status == "terminal"
+    assert e.clock.t >= T0.replace(hour=0, minute=0) + timedelta(days=1)
+    led = e.journal().ledger()
+    assert led.usage("2027-01-06").buy_confirmed_krw == Q * PRICE
+    assert led.usage("2027-01-05").buy_confirmed_krw == Q * PRICE
+
+
+def test_an_unrecorded_fill_stops_the_run_and_stays_in_memory(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 M2."""
+    d = decision()
+    j = env.runner.journal
+    real_write = j._write
+
+    def write(path: Path, data: bytes) -> None:
+        if b'"type": "FILL_UPDATE"' in data:
+            raise OSError("disk")
+        real_write(path, data)
+
+    monkeypatch.setattr(j, "_write", write)
+    env.adapter.on_query = [lambda m: m.fill(key_of(d), D("0.0010"), PRICE)]
+    with pytest.raises(RunStopped):
+        env.runner.submit(d)
+    assert env.runner.stopped and env.runner.orders[key_of(d)].filled == D("0.0010")
+    with pytest.raises(InputError):
+        env.runner.resolve_open()
+
+
+def test_state_error_keeps_cancelling_while_the_order_is_open(env: Env) -> None:
+    """R2 M3."""
+    from dataclasses import replace
+
+    d = decision()
+    k = key_of(d)
+    env.adapter.hold_cancels = True
+
+    def shrink(m: object) -> None:
+        oid = env.adapter.order_id_for(k)
+        o = env.adapter._orders[oid]
+        env.adapter._orders[oid] = replace(o, filled=D("0.0005"), quote=D("0.0005") * PRICE, fee=o.fee / 2)
+
+    env.adapter.on_query = [lambda m: m.fill(k, D("0.0010"), PRICE), shrink, lambda m: None,
+                            lambda m: m.release_cancels()]
+    out = env.runner.submit(d)
+    assert out.status == "blocked" and "order_state_error" in out.reasons
+    assert sum(1 for c in env.adapter.calls if c[0] == "cancel_strategy_orders") >= 3
+    assert env.journal().ledger().busy_keys() == [k]
+
+
+def test_shared_balance_tolerance_is_exact_under_low_precision() -> None:
+    """R2 M5."""
+    from decimal import localcontext
+
+    from moneylab.live.journal import Record
+
+    recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"})]
+    led = derive(recs)
+    led.btc = D("0.001")
+    with localcontext() as ctx:
+        ctx.prec = 2
+        r = reconcile(led, [], Balances(D(300000), D("0.0008905")), {}, D("0.000109"), False)
+    assert not r.ok
+
+
+def test_replay_refuses_semantic_damage(tmp_path: Path) -> None:
+    """R2 M6: a reservation day that is not its record's day, a lower peak."""
+    j = Journal(tmp_path, "KRW-BTC")
+    j.acquire_lock("r")
+    j.append("JOURNAL_INIT", T0, journal_id="j", market="KRW-BTC", start_cash=D(300000))
+    with pytest.raises(JournalError):
+        j.append(RESERVED, T0, key="a" * 32, side="BUY", day="2027-01-06", worst_notional=D(1), worst_cost=D(1))
+    j.append("PEAK", T0, equity=D(300000))
+    with pytest.raises(JournalError):
+        j.append("PEAK", T0, equity=D(290000))
+
+
+def test_trade_prices_are_reconciled(tmp_path: Path) -> None:
+    """R2 M7."""
+    e = Env(tmp_path)
+    e.runner.start()
+    e.adapter.trade_price_skew = D(1000)
+    d = decision()
+    fill_on_query(e, key_of(d), (Q, PRICE))
+    out = e.runner.submit(d)
+    assert out.status == "blocked" and any("fee_mismatch" in r for r in e.runner.kill.reasons)
+
+
+def test_fill_precision_beyond_the_journal_is_a_state_error(env: Env) -> None:
+    """R2 M8: the fill is refused as evidence rather than accepted and then unjournalable."""
+    d = decision()
+    env.adapter.on_query = [lambda m: m.fill(key_of(d), D("0.000000000001"), D("100000000.0000000000001"))]
+    out = env.runner.submit(d)
+    assert out.status == "blocked" or env.runner.kill.latched
+    assert env.runner._state_error
+
+
+def test_dry_run_reports_a_decision_outside_the_run_scope(tmp_path: Path,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """R2 M9."""
+    from moneylab.live import dry_run
+
+    args = _dry_inputs(tmp_path)
+    dec = json.loads((tmp_path / "d.json").read_text(encoding="utf-8"))
+    dec["candidate"] = "C"
+    (tmp_path / "d.json").write_text(json.dumps(dec), encoding="utf-8")
+    dry_run.main(args)
+    out = json.loads(capsys.readouterr().out)
+    assert "decision_outside_run_scope:candidate" in out["limit_check"]

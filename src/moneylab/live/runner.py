@@ -179,6 +179,7 @@ class LiveRunner:
                 raise StartRefused("journal is empty and this run is not the first initialisation")
             self._check_fresh_account()
             try:
+                self.journal.register_init(scope.journal_id)  # one initialisation per journal id in this root
                 self.journal.append(JOURNAL_INIT, now, journal_id=scope.journal_id, market=scope.market,
                                     candidate=scope.candidate, start_cash=scope.start_cash_krw)
             except JournalError as exc:
@@ -218,11 +219,10 @@ class LiveRunner:
             raise StartRefused("account is not at the approved start (cash, no BTC, no open order)")
 
     def _recover(self) -> None:
-        now = self.clock.now()
         led = self.journal.ledger()
         for k, s in led.keys.items():
             if s.busy and s.intent is None:
-                self._append(RELEASED_NOT_SUBMITTED, now, key=k, reasons=["restart_without_intent"])
+                self._append(RELEASED_NOT_SUBMITTED, key=k, reasons=["restart_without_intent"])
         for k in led.open_keys():
             s = led.keys[k]
             assert s.intent is not None
@@ -313,19 +313,21 @@ class LiveRunner:
             return self._submission_unknown(key, f"duplicate_refusal: {exc}")
         except (AdapterTimeout, AdapterError) as exc:
             return self._submission_unknown(key, f"{type(exc).__name__}: {exc}")
-        self._append(SUBMITTED, self.clock.now(), key=key, order_id=oid)
-        self.orders[key] = od.submitted(order, oid)
+        except Exception as exc:  # noqa: BLE001 - anything else: the request may have gone out
+            return self._submission_unknown(key, f"{type(exc).__name__}: {exc}")
+        self.orders[key] = od.submitted(order, oid)  # memory first: a failed record must not lose the id
+        self._append(SUBMITTED, key=key, order_id=oid)
         return self._watch(key)
 
     def _submission_unknown(self, key: str, why: str) -> SubmitOutcome:
-        self._append(SUBMIT_UNKNOWN, self.clock.now(), key=key, why=why)
         self.orders[key] = od.unknown(self.orders[key])
+        self._append(SUBMIT_UNKNOWN, key=key, why=why)
         return self._watch(key)
 
     def _release_not_submitted(self, key: str, reasons: list[str]) -> SubmitOutcome:
         try:
             self.journal.append(RELEASED_NOT_SUBMITTED, self.clock.now(), key=key, reasons=list(reasons))
-        except JournalError as exc:
+        except Exception as exc:  # noqa: BLE001 - journal or clock failure
             self._trip([f"journal_write_failed: {exc}"])
             return SubmitOutcome("blocked", key, tuple(reasons))
         return SubmitOutcome("released_not_submitted", key, tuple(reasons))
@@ -345,7 +347,8 @@ class LiveRunner:
         return snap
 
     def _request_cancel(self, key: str) -> None:
-        """Cancel by order id, only for an order verified against its intent in this run (design 4.5)."""
+        """Cancel by order id, only for an order verified against its intent in this run (design 4.5).
+        A cancel without an answer is UNKNOWN at once: recorded, tripped, retried on the next poll."""
         o = self.orders[key]
         if o.terminal or o.order_id is None or key not in self._verified:
             return
@@ -354,54 +357,91 @@ class LiveRunner:
         try:
             self.adapter.cancel(o.order_id)
         except AdapterError:
-            self._cancel_unconfirmed.add(key)  # no answer: UNKNOWN until terminal (design 4.4), retried
+            self._cancel_unconfirmed.add(key)
+            self._append(CANCEL_REQUESTED, key=key, confirmed=False)
+            self._trip([f"cancel_unconfirmed: {key}"])
             return
         self._cancel_unconfirmed.discard(key)
         if not o.cancel_requested:
             self.orders[key] = od.cancel_pending(o)
-            self._append(CANCEL_REQUESTED, self.clock.now(), key=key)
+        self._append(CANCEL_REQUESTED, key=key, confirmed=True)
+
+    def _retry_cancel_by_key(self, key: str) -> None:
+        try:
+            self.adapter.cancel_strategy_orders([key])
+        except Exception:  # noqa: BLE001 - best effort; the market stays blocked and latched
+            pass
 
     def _watch(self, key: str, cancel_now: bool = False) -> SubmitOutcome:
+        st = _WatchState(cancel_now)
         polls = 0
         while True:
             polls += 1
-            before = self.orders[key]
-            snap = self._query(before)
-            if snap is not None:
-                try:
-                    o = od.apply_update(before, snap)
-                except od.StateError as exc:
-                    self._state_error = True
-                    self._trip([f"order_state_error: {exc}"])
-                    return SubmitOutcome("blocked", key, ("order_state_error",), self.orders[key])
-                self._verified.add(key)
-                if before.order_id is None:
-                    self._append(SUBMITTED, self.clock.now(), key=key, order_id=snap.order_id)
-                    cancel_now = True  # an unanswered submission found open is cancelled (design 4.4)
-                if not o.terminal and (o.filled, o.quote, o.fee) != (before.filled, before.quote, before.fee):
-                    self._append(FILL_UPDATE, self.clock.now(), key=key, **_progress(o))
-                self.orders[key] = o
-            reasons = self._evaluate(MONITOR)  # also on the terminal update (checklist 5, 6)
-            if reasons:
-                self._trip(reasons)
-            o = self.orders[key]
-            if o.terminal:
-                self._cancel_unconfirmed.discard(key)
-                return self._finalize(key)
-            deadline = o.intent.created_at + timedelta(seconds=self.cfg.order_ttl_s)
-            if cancel_now or self.kill.latched or self.clock.now() >= deadline:
-                self._request_cancel(key)
-            if o.order_id is None and snap is None:
-                # UNKNOWN and not found: "not found" resolves nothing (design 4.4)
-                self._trip([f"unresolved_unknown: {key}"])
-                return SubmitOutcome("blocked", key, ("unresolved_unknown",), o)
+            try:
+                out = self._watch_step(key, st)
+            except RunStopped:
+                raise
+            except Exception as exc:  # noqa: BLE001 - clock, adapter or bookkeeping failure: trip, keep cancelling
+                self._trip([f"watch_failed: {type(exc).__name__}"])
+                self._retry_cancel_by_key(key)
+                out = None
+            if out is not None:
+                return out
             if polls >= self.cfg.max_watch_polls:
                 self._trip([f"watch_exhausted: {key}"])
-                return SubmitOutcome("blocked", key, ("not_confirmed_terminal",), o)
-            self.clock.sleep(self.cfg.kill_poll_s)
+                return SubmitOutcome("blocked", key, ("not_confirmed_terminal",), self.orders[key])
+            try:
+                self.clock.sleep(self.cfg.kill_poll_s)
+            except Exception as exc:  # noqa: BLE001
+                self._trip([f"watch_failed: sleep: {type(exc).__name__}"])
+
+    def _watch_step(self, key: str, st: _WatchState) -> SubmitOutcome | None:
+        before = self.orders[key]
+        snap = self._query(before)
+        if snap is not None:
+            try:
+                o = od.apply_update(before, snap)
+            except od.StateError as exc:
+                # contradictory evidence: never confirmed terminal; keep cancelling and watching (design 4.4)
+                if not st.broken:
+                    st.broken = True
+                    self._state_error = True
+                    self._trip([f"order_state_error: {exc}"])
+                self._retry_cancel_by_key(key)
+                if snap.terminal:
+                    return SubmitOutcome("blocked", key, ("order_state_error",), before)
+                return None
+            self._verified.add(key)
+            self.orders[key] = o  # memory first (a failed record must not lose an observed fill)
+            if before.order_id is None:
+                self._append(SUBMITTED, key=key, order_id=snap.order_id)
+                st.cancel_now = True  # an unanswered submission found open is cancelled (design 4.4)
+            if not o.terminal and (o.filled, o.quote, o.fee) != (before.filled, before.quote, before.fee):
+                self._append(FILL_UPDATE, key=key, **_progress(o))
+        elif st.broken:
+            self._retry_cancel_by_key(key)
+            return None
+        reasons = self._evaluate(MONITOR)  # also on the terminal update (checklist 5, 6)
+        if reasons:
+            self._trip(reasons)
+        o = self.orders[key]
+        if o.terminal:
+            self._cancel_unconfirmed.discard(key)
+            return self._finalize(key)
+        deadline = o.intent.created_at + timedelta(seconds=self.cfg.order_ttl_s)
+        if st.cancel_now or self.kill.latched or self.clock.now() >= deadline:
+            self._request_cancel(key)
+        if o.order_id is None and snap is None:
+            # UNKNOWN and not found: "not found" resolves nothing (design 4.4)
+            self._trip([f"unresolved_unknown: {key}"])
+            self._retry_cancel_by_key(key)
+            return SubmitOutcome("blocked", key, ("unresolved_unknown",), o)
+        return None
 
     def resolve_open(self) -> list[SubmitOutcome]:
         """Try again to confirm every open intent (e.g. an UNKNOWN submission) terminal."""
+        if self.stopped or not self.started:
+            raise InputError("the run is not started or has stopped")
         out = []
         for k in self.journal.ledger().open_keys():
             out.append(self._watch(k, cancel_now=True))
@@ -413,7 +453,7 @@ class LiveRunner:
 
     def _finalize(self, key: str, status_name: str = "terminal") -> SubmitOutcome:
         o = self.orders[key]
-        self._append(TERMINAL, self.clock.now(), key=key, order_id=o.order_id or "", status=o.status,
+        self._append(TERMINAL, key=key, order_id=o.order_id or "", status=o.status,
                      filled=o.filled, quote=o.quote, fee=o.fee,
                      worst_price=None if o.worst_price is None else str(o.worst_price),
                      best_price=None if o.best_price is None else str(o.best_price))
@@ -426,12 +466,30 @@ class LiveRunner:
         if not rec.ok:
             self._trip(["reconcile_mismatch", *rec.reasons])
             return False
-        self._append(RELEASED, self.clock.now(), key=key)
+        self._append(RELEASED, key=key)
         return True
 
     # ---- reconciliation, evaluation, trip ------------------------------------------------------
-    def _reconcile(self) -> Reconciliation:
+    def _reconcile(self, monitoring: bool = False) -> Reconciliation:
+        """Journal vs exchange. While monitoring, the open orders' cumulative fills are part of the
+        expected balance and journal-open orders the exchange already reported terminal are expected
+        to be missing from its open list."""
         led = self.journal.ledger()
+        cash_d = btc_d = Decimal(0)
+        closed: set[str] = set()
+        if monitoring:
+            for k in led.open_keys():
+                o = self.orders.get(k)
+                if o is None:
+                    continue
+                if o.terminal:
+                    closed.add(k)
+                if o.intent.side == BUY:
+                    cash_d = cash_d - o.quote - o.fee
+                    btc_d = btc_d + o.filled
+                else:
+                    cash_d = cash_d + o.quote - o.fee
+                    btc_d = btc_d - o.filled
         try:
             open_orders = self.adapter.open_orders()
             balances = self.adapter.balances()
@@ -444,7 +502,8 @@ class LiveRunner:
         else:
             step = self.cfg.sizing.rules.qty_step.value  # type: ignore[union-attr]
             assert step is not None
-            rec = reconcile(led, open_orders, balances, trades, step, self.cfg.dedicated_account)
+            rec = reconcile(led, open_orders, balances, trades, step, self.cfg.dedicated_account,
+                            cash_d, btc_d, frozenset(closed))
         self._reconcile_ok = rec.ok
         self.last_reconciliation = rec
         return rec
@@ -457,6 +516,8 @@ class LiveRunner:
 
     def _evaluate_inner(self, phase: str, decision_price_time: datetime | None) -> list[str]:
         now = self.clock.now()
+        if phase == MONITOR:
+            self._reconcile(monitoring=True)  # a new external order or balance change trips while open
         led = self.journal.ledger()
         state = led.state()
         fills = [o.open_fill() for k, o in self.orders.items() if k in led.open_keys() and o.filled > 0]
@@ -514,19 +575,25 @@ class LiveRunner:
             self.stopped = True
             raise RunStopped(f"halt record not written: {outcome.errors}")
 
-    def _append(self, type_: str, at: datetime, **fields: Any) -> None:
+    def _append(self, type_: str, **fields: Any) -> None:
+        """A record after submission: any failure (journal or clock) stops the run after the kill steps."""
         try:
-            self.journal.append(type_, at, **fields)
-        except JournalError as exc:
-            self._trip([f"journal_write_failed: {type_}: {exc}"])
+            self.journal.append(type_, self.clock.now(), **fields)
+        except Exception as exc:  # noqa: BLE001
+            self.stopped = True
+            try:
+                self._trip([f"journal_write_failed: {type_}: {type(exc).__name__}"])
+            finally:
+                pass
             raise RunStopped(f"journal write failed: {type_}") from exc
 
     # ---- human reset and clean exit ------------------------------------------------------------
     def reset(self, confirm: str) -> None:
-        """Human release: all strategy orders confirmed terminal, reconciliation passes, then HALT_RELEASED."""
+        """Human release: all strategy orders confirmed terminal, reconciliation passes, then HALT_RELEASED.
+        Only the run that holds the market lock (checked against the lock file) can reset."""
         if confirm != "RESET":
             raise InputError("reset requires confirm='RESET'")
-        if self.stopped or not self.started:
+        if self.stopped or not self.started or self.journal.lock_owner() != self.run_id:
             raise InputError("reset needs a started run that holds the market lock")
         led = self.journal.ledger()
         if led.open_keys():
@@ -542,7 +609,8 @@ class LiveRunner:
         self._state_error = False
 
     def close(self) -> bool:
-        """Clean exit: no open or busy strategy order and a passing reconciliation. Returns whether it was written."""
+        """Clean exit: no open or busy strategy order and a passing reconciliation. Returns whether it was written.
+        The run can no longer submit from the moment the clean-exit record is attempted, whatever happens."""
         if self.stopped or not self.started:
             return False
         led = self.journal.ledger()
@@ -550,10 +618,17 @@ class LiveRunner:
             return False
         if not self._reconcile().ok:
             return False
+        self.started = False
+        self.stopped = True
         self.journal.append(RUN_CLEAN_EXIT, self.clock.now(), run_id=self.run_id)
         self.journal.release_lock(self.run_id)
-        self.started = False
         return True
+
+
+@dataclass
+class _WatchState:
+    cancel_now: bool
+    broken: bool = False
 
 
 def _progress(o: od.OrderState) -> dict[str, Any]:

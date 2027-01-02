@@ -42,8 +42,14 @@ class Reconciliation:
 
 
 def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Balances,
-              trades: Mapping[str, Sequence[Trade]], qty_step: Decimal, dedicated_account: bool) -> Reconciliation:
-    """`trades` maps the order id of every terminal strategy order (released ones included) to its trades."""
+              trades: Mapping[str, Sequence[Trade]], qty_step: Decimal, dedicated_account: bool,
+              cash_delta: Decimal = Decimal(0), btc_delta: Decimal = Decimal(0),
+              closed_keys: frozenset[str] = frozenset()) -> Reconciliation:
+    """`trades` maps the order id of every terminal strategy order (released ones included) to its trades.
+
+    While an order is open (monitoring), `cash_delta`/`btc_delta` are its cumulative fills so far and
+    `closed_keys` the journal-open keys the exchange already reported terminal; the strategy balance is the
+    confirmed balance plus those deltas."""
     reasons: list[str] = []
     external: list[str] = []
     seen: set[str] = set()
@@ -60,15 +66,15 @@ def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Ba
         if not s.open:
             reasons.append(f"{OPEN_AFTER_TERMINAL}: {s.key}")
     for k in ledger.open_keys():
-        if k not in seen:
+        if k not in seen and k not in closed_keys:
             reasons.append(f"{JOURNAL_ONLY}: {k}")
-    dk = EXACT.subtract(balances.krw, ledger.cash)
-    db = EXACT.subtract(balances.btc, ledger.btc)
+    dk = EXACT.subtract(balances.krw, EXACT.add(ledger.cash, cash_delta))
+    db = EXACT.subtract(balances.btc, EXACT.add(ledger.btc, btc_delta))
     if dedicated_account:
         if EXACT.abs(dk) > KRW_TOLERANCE or EXACT.abs(db) > qty_step:  # exact: no ambient rounding
             reasons.append(f"{BALANCE}: exchange {balances.krw} KRW {balances.btc} BTC vs strategy "
                            f"{ledger.cash} KRW {ledger.btc} BTC")
-    elif dk < -KRW_TOLERANCE or db < -qty_step:
+    elif EXACT.add(dk, KRW_TOLERANCE) < 0 or EXACT.add(db, qty_step) < 0:  # exact: no unary rounding
         reasons.append(f"{BALANCE}: exchange holds less than the strategy balance")
     for k, s in ledger.keys.items():
         if s.terminal is None:  # released orders too: fees are rechecked at every reconciliation
@@ -81,11 +87,14 @@ def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Ba
         if oid not in trades:
             reasons.append(f"{FEE}: {k} trade records not read")
             continue
-        total_fee = Decimal(0)
-        total_qty = Decimal(0)
+        total_fee = total_qty = total_quote = Decimal(0)
+        foreign = False
         for t in trades[oid]:
+            foreign = foreign or t.order_id != oid
             total_fee = EXACT.add(total_fee, t.fee)
             total_qty = EXACT.add(total_qty, t.quantity)
-        if total_fee != Decimal(s.terminal["fee"]) or total_qty != Decimal(s.terminal["filled"]):
+            total_quote = EXACT.add(total_quote, EXACT.multiply(t.quantity, t.price))
+        if (foreign or total_fee != Decimal(s.terminal["fee"]) or total_qty != Decimal(s.terminal["filled"])
+                or total_quote != Decimal(s.terminal["quote"])):
             reasons.append(f"{FEE}: {k} journal fee {s.terminal['fee']} vs trades {total_fee}")
     return Reconciliation(tuple(reasons), tuple(external))

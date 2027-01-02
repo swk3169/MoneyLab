@@ -19,7 +19,8 @@ from moneylab.live.adapter import FILLED as X_FILLED
 from moneylab.live.adapter import OPEN as X_OPEN
 from moneylab.live.adapter import REJECTED as X_REJECTED
 from moneylab.live.adapter import ExchangeOrder
-from moneylab.live.intent import OrderIntent
+from moneylab.backtest.order_rules import InputError
+from moneylab.live.intent import OrderIntent, require_money, require_qty
 from moneylab.live.kill import OpenFill
 
 INTENDED = "INTENDED"
@@ -107,6 +108,17 @@ def apply_update(order: OrderState, snap: ExchangeOrder) -> OrderState:
         raise StateError(f"unknown exchange status {snap.status!r}")
     if snap.filled == 0 and (snap.worst_price is not None or snap.best_price is not None):
         raise StateError("execution prices without a fill")
+    try:  # precision the journal can hold, and execution-price evidence consistent with the quote
+        require_qty(snap.filled, "filled")
+        require_money(snap.quote, "quote")
+        require_money(snap.fee, "fee")
+        for v in (snap.worst_price, snap.best_price):
+            if v is not None:
+                require_money(v, "execution price")
+        if snap.filled > 0:
+            OpenFill(i.side, snap.filled, snap.quote, snap.fee, i.limit_price, snap.worst_price, snap.best_price)
+    except (InputError, ArithmeticError) as exc:
+        raise StateError(f"fill evidence rejected: {exc}") from exc
     if snap.status in _FROM_EXCHANGE:
         status = _FROM_EXCHANGE[snap.status]
     elif order.cancel_requested:

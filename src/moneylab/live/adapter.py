@@ -142,6 +142,7 @@ class MockUpbitAdapter:
         self.server_clock_offset_s = 0.0
         self.server_time_fails = False
         self.trade_fee_skew = Decimal(0)  # added to every reported trade fee (fee mismatch scenario)
+        self.trade_price_skew = Decimal(0)  # added to every reported trade price (execution mismatch scenario)
         self.calls: list[tuple[str, object]] = []
 
     # ---- test drivers -------------------------------------------------------------------------
@@ -304,7 +305,8 @@ class MockUpbitAdapter:
         return Balances(self._krw, self._btc)
 
     def trades(self, order_id: str) -> list[Trade]:
-        return [replace(t, fee=EXACT.add(t.fee, self.trade_fee_skew)) for t in self._trades.get(order_id, [])]
+        return [replace(t, fee=EXACT.add(t.fee, self.trade_fee_skew), price=EXACT.add(t.price, self.trade_price_skew))
+                for t in self._trades.get(order_id, [])]
 
     def server_time(self) -> datetime:
         if self.server_time_fails:

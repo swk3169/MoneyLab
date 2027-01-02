@@ -22,7 +22,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,7 @@ class KeyStatus:
     cancel_requested: bool = False
     progress: dict[str, Any] | None = None  # last FILL_UPDATE (cumulative)
     terminal: dict[str, Any] | None = None
+    terminal_day: str | None = None  # UTC day of the terminal confirmation
     released: bool = False
 
     @property
@@ -134,6 +135,7 @@ class Ledger:
     peak: Decimal | None = None
     errors: int = 0
     last_seq: int = 0
+    last_run: str | None = None  # the most recent RUN_STARTED
 
     @property
     def unclean_runs(self) -> list[str]:
@@ -164,7 +166,11 @@ class Ledger:
         confirmed = reserved = Decimal(0)
         orders = 0
         for k, s in self.keys.items():
-            if k == exclude_key or s.day != day or s.released_not_submitted:
+            # an order counts on every UTC day from its reservation to its terminal confirmation (or today,
+            # while open): a fill after midnight is never attributed only to the previous day
+            if k == exclude_key or s.released_not_submitted or day < s.day:
+                continue
+            if s.terminal_day is not None and day > s.terminal_day:
                 continue
             orders += 1
             if s.side != BUY:
@@ -187,6 +193,13 @@ def derive(records: Iterable[Record]) -> Ledger:
     return led
 
 
+def _utc_day(p: dict[str, Any]) -> str:
+    at = datetime.fromisoformat(_str(p, "at"))
+    if at.tzinfo is None:
+        raise JournalError("record time must be timezone-aware")
+    return at.astimezone(UTC).date().isoformat()
+
+
 def _apply(led: Ledger, r: Record) -> None:
     p = r.payload
     t = r.type
@@ -205,6 +218,7 @@ def _apply(led: Ledger, r: Record) -> None:
         if run in led.runs:
             raise JournalError(f"run id {run} started twice")
         led.runs[run] = False
+        led.last_run = run
         return
     if t == RUN_CLEAN_EXIT:
         run = _str(p, "run_id")
@@ -220,18 +234,24 @@ def _apply(led: Ledger, r: Record) -> None:
         return
     if t == HALT_RELEASED:
         run = _str(p, "run_id")
-        if led.runs.get(run) is not False:
-            raise JournalError("HALT_RELEASED must come from the running (lock-holding) run")
+        if run != led.last_run or led.runs.get(run) is not False:
+            raise JournalError("HALT_RELEASED must come from the latest started run (the lock holder)")
         led.halts.clear()
         for other in list(led.runs):
             if other != run:  # a reset releases earlier unclean runs, never its own (design 4.6)
                 led.runs[other] = True
         return
     if t == DAY_START:
-        led.day_start[_str(p, "day")] = require_money(_dec(p, "equity"), "equity")
+        day = _str(p, "day")
+        if day != _utc_day(p) or day in led.day_start:
+            raise JournalError("DAY_START must be the record's UTC day, once per day")
+        led.day_start[day] = require_money(_dec(p, "equity"), "equity")
         return
     if t == PEAK:
-        led.peak = require_money(_dec(p, "equity"), "equity")
+        peak = require_money(_dec(p, "equity"), "equity")
+        if led.peak is not None and peak <= led.peak:
+            raise JournalError("PEAK must be above the previous peak")
+        led.peak = peak
         return
     if t == ERRORS:
         n = p.get("count")
@@ -246,6 +266,8 @@ def _apply(led: Ledger, r: Record) -> None:
         side = _str(p, "side")
         if side not in (BUY, SELL):
             raise JournalError("RESERVED side")
+        if _str(p, "day") != _utc_day(p):
+            raise JournalError("RESERVED day must be the record's UTC day")
         led.keys[key] = KeyStatus(key, side, _str(p, "day"), require_money(_dec(p, "worst_notional"), "n"),
                                   require_money(_dec(p, "worst_cost"), "c"), r.seq)
         led.version += 1
@@ -307,6 +329,7 @@ def _apply(led: Ledger, r: Record) -> None:
         if led.cash < 0 or led.btc < 0:
             raise JournalError("TERMINAL makes the strategy balance negative")
         s.terminal = p
+        s.terminal_day = _utc_day(p)
         led.version += 1
     elif t == RELEASED:
         if s.terminal is None or s.released:
@@ -325,6 +348,12 @@ def _check_progress(s: KeyStatus, p: dict[str, Any]) -> Decimal:
     fee = require_money(_dec(p, "fee"), "fee")
     if filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]) or (filled == 0) != (quote == 0):
         raise JournalError("fill values out of range")
+    if filled > 0:  # execution-price evidence is required for any fill (design 4.4)
+        for name in ("worst_price", "best_price"):
+            v = p.get(name)
+            if not isinstance(v, str):
+                raise JournalError(f"{name} missing for a fill")
+            require_money(Decimal(v), name)
     if s.progress is not None:
         if (filled < Decimal(s.progress["filled"]) or quote < Decimal(s.progress["quote"])
                 or fee < Decimal(s.progress["fee"])):
@@ -341,6 +370,7 @@ class Journal:
         self.records_dir = self.dir / "records"
         self.lock_path = self.dir / "LOCK"
         self._records: list[Record] | None = None
+        self._owner: str | None = None
 
     # ---- lock ----------------------------------------------------------------------------------
     def acquire_lock(self, run_id: str) -> None:
@@ -348,6 +378,7 @@ class Journal:
             self.records_dir.mkdir(parents=True, exist_ok=True)
             atomic_create_new_bytes(self.lock_path, json.dumps({"run_id": run_id}).encode("utf-8"))
             self._records = None  # anything read before the lock may be stale
+            self._owner = run_id
         except CreateNewError as exc:
             if isinstance(exc.cause, FileExistsError):
                 raise LockHeld(f"lock held: {self.lock_path}") from exc
@@ -399,9 +430,33 @@ class Journal:
     def ledger(self) -> Ledger:
         return derive(self.read())
 
+    def lock_owner(self) -> str | None:
+        try:
+            held = json.loads(self.lock_path.read_text(encoding="utf-8")).get("run_id")
+        except (OSError, ValueError):
+            return None
+        return held if isinstance(held, str) else None
+
+    def register_init(self, journal_id: str) -> None:
+        """A create-new marker per journal id in the journal root: one journal id is initialised once."""
+        if not re.match(r"^[A-Za-z0-9._-]{1,64}$", journal_id) or journal_id.startswith("."):
+            raise InputError("journal_id must be 1-64 of [A-Za-z0-9._-]")
+        d = self.dir.parent / "INITIALISED"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            atomic_create_new_bytes(d / f"{journal_id}.json", json.dumps({"market": self.market}).encode("utf-8"))
+        except CreateNewError as exc:
+            if isinstance(exc.cause, FileExistsError):
+                raise JournalError(f"journal id {journal_id} was already initialised") from exc
+            raise JournalError(f"cannot register the journal id: {exc}") from exc
+        except OSError as exc:
+            raise JournalError(f"cannot register the journal id: {exc}") from exc
+
     def append(self, type_: str, at: datetime, **fields: Any) -> Record:
         if type_ not in TYPES:
             raise InputError(f"unknown record type {type_}")
+        if self._owner is None or self.lock_owner() != self._owner:
+            raise JournalError("this journal handle does not hold the market lock")
         records = self.read()
         seq = len(records) + 1
         payload: dict[str, Any] = {"seq": seq, "type": type_, "at": at.isoformat()}

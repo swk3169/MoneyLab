@@ -105,12 +105,17 @@ def dry_run(decision: it.Decision, account: dict[str, Any], cfg: RunConfig, rule
     usage = lm.DayUsage(_d(u["buy_confirmed_krw"], "buy_confirmed_krw"), _d(u["buy_reserved_krw"], "buy_reserved_krw"),
                         u["orders"])
     res = it.size_intent(decision, state, cfg.sizing, now)
-    out: dict[str, Any] = {"now": now.isoformat(), "intent": None, "no_intent_reason": res.reason}
+    scope = [n for n, a, b in (("candidate", decision.candidate, cfg.scope.candidate),
+                               ("market", decision.market, cfg.scope.market)) if a != b]
+    out: dict[str, Any] = {"now": now.isoformat(), "intent": None, "no_intent_reason": res.reason,
+                           # the runner refuses these before sizing (decision_outside_run_scope)
+                           "scope_problems": [f"decision_outside_run_scope:{n}" for n in scope]}
     if res.intent is not None:
         i = res.intent
         out["intent"] = {"key": i.key, "side": i.side, "quantity": str(i.quantity), "limit_price": str(i.limit_price),
                          "worst_notional": str(i.worst_notional), "worst_fee": str(i.worst_fee)}
-        out["limit_check"] = lm.check(i, state, usage, cfg.scope.limits, cfg.sizing, cfg.fee)
+        out["limit_check"] = out["scope_problems"] + lm.check(i, state, usage, cfg.scope.limits, cfg.sizing,
+                                                              cfg.fee)
     mark = _d(account["mark_price"], "mark_price") if "mark_price" in account else None
     inputs = KillInputs(SUBMIT, now, state, (), mark,
                         _t(account["mark_time"], "mark_time") if "mark_time" in account else None,
