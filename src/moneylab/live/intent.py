@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import ROUND_FLOOR, Context, Decimal, Inexact, localcontext
 
 from moneylab.backtest.costs import PRECISION
@@ -97,9 +97,10 @@ def _require_text(value: object, name: str) -> str:
 
 
 def require_aware(value: object, name: str) -> datetime:
+    """A timezone-aware datetime, normalised to UTC (same-zone subtraction ignores DST folds)."""
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise InputError(f"{name} must be a timezone-aware datetime")
-    return value
+    return value.astimezone(UTC)
 
 
 def require_version(value: object, name: str) -> int:
@@ -166,6 +167,37 @@ class StrategyState:
     @property
     def available_cash(self) -> Decimal:
         return EXACT.subtract(self.cash, self.reserved_buy)
+
+
+FEE_SOURCE_OWNER = "owner_account_screen"  # the only accepted source (design 3)
+
+
+@dataclass(frozen=True)
+class FeeConfirmation:
+    """The owner's confirmed KRW-BTC fee for their own account (design 3)."""
+
+    rate: object
+    confirmed_at: str
+    source: str
+
+
+def fee_problems(fee: FeeConfirmation | None) -> list[str]:
+    if fee is None:
+        return ["missing"]
+    out = []
+    try:
+        r = require_ratio(fee.rate, "rate")
+        if not 0 <= r < 1:
+            out.append("rate_out_of_range")
+    except InputError:
+        out.append("rate_not_decimal")
+    try:
+        datetime.strptime(fee.confirmed_at, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        out.append("confirmed_at")
+    if fee.source != FEE_SOURCE_OWNER:
+        out.append("source_not_owner_account_screen")
+    return out
 
 
 @dataclass(frozen=True)
@@ -327,7 +359,9 @@ def _post_check(intent: OrderIntent, state: StrategyState, cfg: SizingConfig) ->
     step = cfg.rules.qty_step.value  # type: ignore[union-attr]
     tick = cfg.rules.price_tick.value  # type: ignore[union-attr]
     assert step is not None and tick is not None
-    ok = intent.quantity > 0 and intent.quantity % step == 0 and intent.limit_price % tick == 0
+    c = EXACT
+    ok = (intent.quantity > 0 and c.remainder(intent.quantity, step) == 0
+          and c.remainder(intent.limit_price, tick) == 0)
     if intent.side == BUY:
         ok = ok and intent.worst_cost <= state.available_cash
     else:

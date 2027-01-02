@@ -9,21 +9,20 @@ reasons stay until the PR that implements each component adds it to `IMPLEMENTED
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 
 from moneylab.backtest.order_rules import (
     DOC_PUBLIC,
     FIXED_NOT_READY_REASONS,
     NOT_LIVE_READY,
     RULE_FIELDS,
-    InputError,
     OrderRules,
 )
-from moneylab.live.intent import require_ratio
+from moneylab.live.intent import FEE_SOURCE_OWNER, FeeConfirmation, fee_problems
 from moneylab.live.limits import Approval, RunScope, approval_mismatches
 
+__all__ = ["FEE_SOURCE_OWNER", "FeeConfirmation", "LiveReadiness", "live_readiness", "rule_problems"]
+
 LIVE_READY = "LIVE_READY"
-FEE_SOURCE_OWNER = "owner_account_screen"  # the only accepted source (design 3)
 ACCOUNT_FEE = "account_fee_unconfirmed"
 RULES_UNCONFIRMED = "rules_unconfirmed"
 ADAPTER = "live_adapter_not_implemented"
@@ -36,38 +35,10 @@ IMPLEMENTED_COMPONENTS: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
-class FeeConfirmation:
-    """The owner's confirmed KRW-BTC fee for their own account (design 3)."""
-
-    rate: object
-    confirmed_at: str
-    source: str
-
-
-@dataclass(frozen=True)
 class LiveReadiness:
     status: str
     reasons: list[str]
     details: dict[str, list[str]]
-
-
-def _fee_problems(fee: FeeConfirmation | None) -> list[str]:
-    if fee is None:
-        return ["missing"]
-    out = []
-    try:
-        r = require_ratio(fee.rate, "rate")
-        if not 0 <= r < 1:
-            out.append("rate_out_of_range")
-    except InputError:
-        out.append("rate_not_decimal")
-    try:
-        datetime.strptime(fee.confirmed_at, "%Y-%m-%d")
-    except (TypeError, ValueError):
-        out.append("confirmed_at")
-    if fee.source != FEE_SOURCE_OWNER:
-        out.append("source_not_owner_account_screen")
-    return out
 
 
 def rule_problems(rules: object) -> list[str]:
@@ -91,7 +62,7 @@ def live_readiness(rules: object, fee: FeeConfirmation | None, approval: Approva
                    run: RunScope) -> LiveReadiness:
     details: dict[str, list[str]] = {}
     reasons = []
-    fee_p = _fee_problems(fee)
+    fee_p = fee_problems(fee)
     if fee_p:
         reasons.append(ACCOUNT_FEE)
         details[ACCOUNT_FEE] = fee_p

@@ -261,28 +261,39 @@ class LiveKill:
         self._cancel = cancel
         self._record = record
         self._recorded = False
+        self._latched = False  # own latch: set before anything that can raise
+        self._reasons: list[str] = []
 
     @property
     def latched(self) -> bool:
-        return self._switch.tripped
+        return self._latched or self._switch.tripped
 
     @property
     def allows_new_orders(self) -> bool:
-        return self._switch.allows_new_orders
+        return not self.latched
 
     @property
     def reasons(self) -> list[str]:
-        return list(self._switch.reasons)
+        return list(self._reasons)
+
+    def _latch(self, reasons: list[str]) -> list[str]:
+        errors = []
+        if not self._latched:
+            self._latched, self._reasons = True, list(reasons)
+        try:
+            self._switch.trip(list(reasons))  # its logging may raise; our latch is already set
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"switch_trip_failed: {type(exc).__name__}")
+        return errors
 
     def restore_latched(self, reasons: list[str]) -> None:
         """Start latched from the journal (an unreleased halt record or an unclean previous run)."""
-        self._switch.trip(list(reasons) or ["restored"])
+        self._latch(list(reasons) or ["restored"])
         self._recorded = True
 
     def trip(self, reasons: list[str]) -> TripOutcome:
         reasons = list(reasons) or ["unspecified"]
-        self._switch.trip(reasons)  # (1) latch; no callbacks registered
-        errors = []
+        errors = self._latch(reasons)  # (1) latch; no callbacks registered
         cancel_ok = True
         try:
             self._cancel()  # (2) always attempted, also when already latched
@@ -292,7 +303,7 @@ class LiveKill:
         record_ok = self._recorded
         if not self._recorded:
             try:
-                self._record(self._switch.reasons)  # (3)
+                self._record(list(self._reasons))  # (3)
                 self._recorded = record_ok = True
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"record_failed: {type(exc).__name__}")
@@ -307,4 +318,4 @@ class LiveKill:
         if not reconcile_ok:
             raise InputError("reset refused: reconciliation has not passed")
         self._switch.reset(confirm)
-        self._recorded = False
+        self._recorded, self._latched, self._reasons = False, False, []

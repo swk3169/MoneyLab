@@ -18,9 +18,13 @@ from moneylab.live.intent import (
     BUY,
     EXACT,
     SELL,
+    FeeConfirmation,
     OrderIntent,
+    SizingConfig,
     StrategyState,
     decision_key,
+    fee_problems,
+    size_intent,
     require_money,
     require_ratio,
 )
@@ -155,11 +159,13 @@ class DayUsage:
             raise InputError("orders must be an int >= 0")
 
 
-def check(intent: object, state: object, usage: object, limits: object) -> list[str]:
+def check(intent: object, state: object, usage: object, limits: object, cfg: object,
+          fee: FeeConfirmation | None) -> list[str]:
     """Every limit the final order would violate (empty = may be sent).
 
-    The fee is the intent's own worst-case fee (sized with the confirmed rate), so the check cannot
-    use a different rate from the sizing.
+    The intent is not trusted: it must equal what `size_intent` computes again from its own
+    decision, the current state and `cfg`, and `cfg.fee_rate` must be the owner-confirmed fee.
+    Any difference is `intent_inconsistent` (no field of the intent can be swapped).
     """
     if not isinstance(intent, OrderIntent):
         raise InputError("intent must be an OrderIntent")
@@ -169,7 +175,22 @@ def check(intent: object, state: object, usage: object, limits: object) -> list[
         raise InputError("usage must be a DayUsage")
     if not isinstance(limits, Limits):
         raise InputError("limits must be Limits")
+    if not isinstance(cfg, SizingConfig):
+        raise InputError("cfg must be a SizingConfig")
     out = []
+    if fee_problems(fee) or fee is None or fee.rate != cfg.fee_rate:
+        out.append("fee_not_confirmed_rate")
+        return out
+    if intent.state_version != state.version:
+        out.append("stale_intent")
+        return out
+    try:
+        again = size_intent(intent.decision, state, cfg, intent.created_at).intent
+    except (InputError, ArithmeticError, AssertionError):
+        again = None
+    if again != intent:
+        out.append("intent_inconsistent")
+        return out
     try:
         f = require_ratio(intent.fee_rate, "fee_rate")
         consistent = (0 <= f < 1

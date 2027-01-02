@@ -57,6 +57,12 @@ def limits(**kw: object) -> lm.Limits:
     return lm.Limits(**base)  # type: ignore[arg-type]
 
 
+def chk(i: it.OrderIntent, st: it.StrategyState, use: lm.DayUsage, lim: lm.Limits,
+        c: it.SizingConfig | None = None, fee: it.FeeConfirmation | None = None) -> list[str]:
+    """The final check with the test sizing config and the owner-confirmed fee (0.0005)."""
+    return lm.check(i, st, use, lim, c or cfg(), fee or FEE)
+
+
 # --- intent ------------------------------------------------------------------------------------
 
 
@@ -163,7 +169,7 @@ def usage(confirmed: str = "0", reserved: str = "0", orders: int = 0) -> lm.DayU
 
 
 def test_final_order_passes_inside_limits() -> None:
-    assert lm.check(_intent(w="0.5"), state(), usage(), limits()) == []
+    assert chk(_intent(w="0.5"), state(), usage(), limits()) == []
 
 
 @pytest.mark.parametrize("kw,use,expected", [
@@ -173,22 +179,23 @@ def test_final_order_passes_inside_limits() -> None:
     ({}, usage(orders=4), "max_orders_per_day"),
 ])
 def test_each_limit_is_reported(kw: dict[str, object], use: lm.DayUsage, expected: str) -> None:
-    out = lm.check(_intent(w="0.5"), state(), use, limits(**kw))
+    out = chk(_intent(w="0.5"), state(), use, limits(**kw))
     assert expected in out
 
 
 def test_cash_and_stale_intent_are_reported() -> None:
     i = _intent(w="0.5")
-    assert "cash" in lm.check(i, state(reserved="200000"), usage(), limits())
-    assert "stale_intent" in lm.check(i, state(version=8), usage(), limits())
+    # an intent sized before a reservation no longer matches the state it is checked against
+    assert chk(i, state(reserved="200000"), usage(), limits()) == ["intent_inconsistent"]
+    assert chk(i, state(version=8), usage(), limits()) == ["stale_intent"]
 
 
 def test_sells_have_no_amount_limits() -> None:
     st = state(cash="0", btc="0.003")
     r = it.size_intent(decision(it.SELL, w="0"), st, cfg(), NOW)
     assert r.intent is not None and r.intent.worst_notional > D(200000)
-    assert lm.check(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000))) == []
-    assert lm.check(r.intent, state(cash="0", btc="0.001"), usage(), limits()) == ["exceeds_holding"]
+    assert chk(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000))) == []
+    assert chk(r.intent, state(cash="0", btc="0.001"), usage(), limits()) == ["intent_inconsistent"]
 
 
 def test_limits_only_tighten_while_running() -> None:
@@ -501,24 +508,15 @@ def test_check_uses_the_intents_own_fee() -> None:
                      dataclasses.replace(i, worst_fee=D(0)),
                      dataclasses.replace(i, fee_rate=D(0)),
                      dataclasses.replace(i, fee_rate=D(0), worst_fee=D(0))):
-        # the last one is self-consistent at rate 0 but the cash test below still counts a real fee
-        out = lm.check(tampered, state(), usage(), limits())
-        if tampered.fee_rate == 0 and tampered.worst_fee == 0:
-            assert out == []
-        else:
-            assert "intent_inconsistent" in out
-    tight = state(cash=str(i.worst_cost - 1))
-    assert "cash" in lm.check(i, tight, usage(), limits())
+        assert chk(tampered, state(), usage(), limits()) == ["intent_inconsistent"]
 
 
 def test_removing_the_fee_no_longer_passes_cash() -> None:
     """Review 3: a fee set to 0 is inconsistent with the intent's confirmed rate."""
     import dataclasses
     i = _intent(w="0.5")
-    exact = state(cash=str(i.worst_notional))
-    assert "cash" in lm.check(i, exact, usage(), limits(max_position_weight=D(1)))
     no_fee = dataclasses.replace(i, worst_fee=D(0))
-    assert "intent_inconsistent" in lm.check(no_fee, exact, usage(), limits(max_position_weight=D(1)))
+    assert chk(no_fee, state(), usage(), limits(max_position_weight=D(1))) == ["intent_inconsistent"]
 
 
 @pytest.mark.parametrize("quote", [D(0), D(1), D(10**9)])
@@ -559,7 +557,7 @@ def test_sizing_respects_the_fee_inclusive_cash_exactly() -> None:
     ok = it.StrategyState(D("10005"), D(0), D(0), 7)
     r2 = it.size_intent(decision(w="1", price="100000000"), ok, cfg(slip="0"), NOW)
     assert r2.intent is not None and r2.intent.worst_cost == D("10005")
-    assert "cash" in lm.check(r2.intent, st, usage(), limits(max_position_weight=D(1)))
+    assert chk(r2.intent, st, usage(), limits(max_position_weight=D(1))) == ["intent_inconsistent"]
 
 
 @pytest.mark.parametrize("side,quote", [(it.BUY, D(160000)), (it.BUY, D(200000)), (it.SELL, D(160000)),
@@ -628,7 +626,7 @@ def test_intent_must_agree_with_its_decision() -> None:
     st = state(cash="300000", btc="0.01")
     for bad in (dataclasses.replace(i, side=it.SELL), dataclasses.replace(i, state_version=8),
                 dataclasses.replace(i, key="0" * 32)):
-        assert "intent_inconsistent" in lm.check(bad, st if bad.state_version == 7 else state(version=8), usage(),
+        assert "intent_inconsistent" in chk(bad, st if bad.state_version == 7 else state(version=8), usage(),
                                                  limits())
 
 
@@ -636,3 +634,69 @@ def test_fee_source_must_be_the_owner_account_screen() -> None:
     est = rd.FeeConfirmation(D("0.0005"), "2027-03-01", "synthetic backtest estimate")
     r = rd.live_readiness(rules(DOC_PUBLIC), est, _approval(), _run())
     assert rd.ACCOUNT_FEE in r.reasons and "source_not_owner_account_screen" in r.details[rd.ACCOUNT_FEE]
+
+
+# --- review 5 regressions ----------------------------------------------------------------------
+
+
+def test_sizing_fee_must_be_the_owner_confirmed_fee() -> None:
+    """Review 5: a zero-fee sizing config cannot pass when the confirmed fee is 0.0005."""
+    zero = cfg(fee="0")
+    st = state(cash="100000")
+    r = it.size_intent(decision(w="1"), st, zero, NOW)
+    assert r.intent is not None
+    assert chk(r.intent, st, usage(), limits(max_position_weight=D(1)), c=zero) == ["fee_not_confirmed_rate"]
+    assert chk(r.intent, st, usage(), limits(max_position_weight=D(1)), c=zero,
+               fee=it.FeeConfirmation(D(0), "2027-03-01", "estimate")) == ["fee_not_confirmed_rate"]
+
+
+def test_swapped_sell_quantity_is_refused() -> None:
+    """Review 5: a partial-reduction sell cannot be swapped for a full liquidation."""
+    import dataclasses
+    st = state(cash="0", btc="0.002")
+    r = it.size_intent(decision(it.SELL, w="0.5"), st, cfg(), NOW)
+    assert r.intent is not None and r.intent.quantity == D("0.001")
+    n = D("0.002") * r.intent.limit_price
+    swapped = dataclasses.replace(r.intent, quantity=D("0.002"), worst_notional=n, worst_fee=n * D("0.0005"))
+    assert chk(swapped, st, usage(), limits()) == ["intent_inconsistent"]
+    assert chk(r.intent, st, usage(), limits()) == []
+
+
+def test_switch_logging_failure_still_cancels_and_records(monkeypatch: pytest.MonkeyPatch) -> None:
+    import moneylab.risk.kill_switch as ks
+
+    def boom(*a: object, **k: object) -> None:
+        raise OSError("log disk full")
+
+    monkeypatch.setattr(ks.log, "warning", boom)
+    s = _Steps()
+    k = kl.LiveKill(s.cancel, s.record)
+    out = k.trip(["manual_kill_flag"])
+    assert s.calls == ["cancel", "record"] and out.record_ok and k.latched and not k.allows_new_orders
+    assert any(e.startswith("switch_trip_failed") for e in out.errors)
+
+
+def test_times_are_compared_in_utc_across_a_dst_fold() -> None:
+    from datetime import tzinfo
+
+    class FoldZone(tzinfo):
+        """Fall-back hour: fold 0 is UTC-4, fold 1 is UTC-5 (no tzdata needed)."""
+
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            return timedelta(hours=-5 if dt is not None and dt.fold else -4)
+
+        def dst(self, dt: datetime | None) -> timedelta:
+            return timedelta(0)
+
+    ny = FoldZone()
+    mark = datetime(2026, 11, 1, 1, 30, 0, tzinfo=ny, fold=0)  # EDT
+    now = datetime(2026, 11, 1, 1, 30, 1, tzinfo=ny, fold=1)  # EST, 3601 s later
+    out = kl.evaluate(KCFG, kin(now=now, mark_time=mark, server_time=now))
+    assert any(r.startswith("mark_stale") for r in out), out
+
+
+def test_post_check_grid_uses_exact_arithmetic() -> None:
+    fine = OrderRules(RuleValue(D(5000), SYNTHETIC_TEST, "t"), RuleValue(D("0.0001"), SYNTHETIC_TEST, "t"),
+                      RuleValue(D("1E-24"), SYNTHETIC_TEST, "t"))
+    r = it.size_intent(decision(w="0.5"), state(), it.SizingConfig(fine, D("0.0005"), D("0.001")), NOW)
+    assert r.intent is not None
