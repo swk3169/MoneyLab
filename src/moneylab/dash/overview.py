@@ -22,6 +22,7 @@ from moneylab.dash import ops_checks as ops
 
 PROBLEM_ROWS = 7
 STRIP_MAX = 400  # dates in the strip at most (the period is 365)
+STRIP_CELLS = min(STRIP_MAX, ops.PERIOD_DAYS)  # the cells the strip can show (page_check.row_limits)
 _RANK = {"bad": 0, "caution": 1, "warn": 2}
 
 
@@ -92,10 +93,10 @@ def summary_html(c: ops.Checks, fs: list[Finding]) -> list[str]:
 
 def problems_html(fs: list[Finding]) -> list[str]:
     e = dash._e
-    parts = ["<h2>문제표 (나쁜 순서, 최대 7줄)</h2>"]
+    parts = [f"<h2>문제표 (나쁜 순서, 최대 {PROBLEM_ROWS}줄)</h2>"]
     if not fs:
         return parts + [f"<p>{ops.badge('ok', '표시할 문제가 없습니다.')}</p>"]
-    parts.append("<table><tr><th>상태</th><th>항목</th><th>측정값</th></tr>")
+    parts.append("<table data-rows='problems'><tr><th>상태</th><th>항목</th><th>측정값</th></tr>")
     parts += [f"<tr><td>{ops.badge(f.status)}</td><td>{e(f.item)}</td><td>{e(f.value)}</td></tr>"
               for f in fs[:PROBLEM_ROWS]]
     parts.append("</table>")
@@ -117,7 +118,7 @@ def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> l
         return parts + ["<p class='muted'>study가 아직 시작되지 않았습니다.</p>"]
     days = {d.date: d for d in study[0].get("days", [])}
     devs = dict(c.devs) if c.study_started else {}
-    last = min(max(today, j0 + timedelta(days=90)), j0 + timedelta(days=min(STRIP_MAX, ops.PERIOD_DAYS) - 1))
+    last = min(max(today, j0 + timedelta(days=90)), j0 + timedelta(days=STRIP_CELLS - 1))
     cells = []
     d = j0
     while d <= last:
@@ -136,7 +137,7 @@ def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> l
         cls = f"day {st}" + (" mark" if mark else "")
         cells.append(f"<span class='{cls}' title='{e(k)}: {e(title)}'>{e((mark + ' ' + sym).strip())}</span>")
         d += timedelta(days=1)
-    parts.append("<div class='strip'>" + "".join(cells) + "</div>")
+    parts.append("<div class='strip' data-rows='strip'>" + "".join(cells) + "</div>")
     parts.append("<p class='muted'>✓ 점검 정상 · ✗ 문제 · · 기록 없음 · 빈칸 아직 · J0와 J0+90은 표시(칸에 마우스를 올리면 "
                  "날짜와 사유).</p>")
     return parts

@@ -38,9 +38,9 @@ def _cell(key: str) -> dict:
 
 
 def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.schema,
-              confirmation_code: str | None = None, break_check: bool = False, micro: bool = True
+              confirmation_code: str | None = None, break_check: bool = False, micro: bool = True, root: str = TRIAL2
               ) -> dict[str, str]:
-    """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC)."""
+    """One LT-FWD-02 record date as the recorder leaves it (run 02:20 UTC); root: the study folder under data."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T02:20:04.000000Z"
     pub = datetime.fromisoformat(f"{d}T02:20:05.000000+00:00")
@@ -55,12 +55,12 @@ def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.s
         inputs.append({"dir": rel.split("/")[3], "interval": interval, "candles": 8, "pull_json_sha256": sha})
     run: dict[str, Any] = {
         "study": "LT-FWD-02", "record_date": f"{d}T00:00:00Z", "run_utc": run_utc, "code_commit": code,
-        "recovered": False, "inputs": inputs, "start_record_sha256": dash._sha256(data / TRIAL2 / "start.json"),
+        "recovered": False, "inputs": inputs, "start_record_sha256": dash._sha256(data / root / "start.json"),
         "orderbook_snapshot": {"file": snap, "status": "VALID", "best_ask": SECRET},
         "g1": {"DDC": {"recorded": True, "problems": []}}, "cells": {c: _cell(c) for c in dash.LT2.cells}}
     stamp = f"{ymd}T022004000000Z"
-    run_rel = f"{TRIAL2}/records/{d}/run_{stamp}.json"
-    end_rel = f"{TRIAL2}/records/{d}/end_state_{stamp}.json"
+    run_rel = f"{root}/records/{d}/run_{stamp}.json"
+    end_rel = f"{root}/records/{d}/end_state_{stamp}.json"
     run_sha = _w(data / run_rel, json.dumps(run))
     end_sha = _w(data / end_rel, json.dumps({"study": "LT-FWD-02", "run_file": run_rel, "run_sha256": run_sha,
                                              "record_date": run["record_date"], "run_utc": run["run_utc"]}))
@@ -68,21 +68,21 @@ def make_day2(data: Path, d: str, *, code: str = CODE2, schema: str = dash.LT2.s
     runs = [[end_rel, run_rel]]
     if confirmation_code is not None:  # a committed risk confirmation run beside the daily run
         cstamp = f"{ymd}T022004500000Z"
-        qrel = f"{TRIAL2}/quality/{d}/recheck_{cstamp}.json"  # its check record, with the record's inputs
+        qrel = f"{root}/quality/{d}/recheck_{cstamp}.json"  # its check record, with the record's inputs
         qsha = _w(data / qrel, json.dumps({"inputs": inputs}))
         if break_check:
             _w(data / qrel, json.dumps({"inputs": []}) + " ")  # changed after the run named it
         crun = {**run, "kind": "risk_confirmation", "code_commit": confirmation_code,
                 "run_utc": f"{d}T02:20:04.500000Z", "check_file": {"file": qrel, "sha256": qsha}}
-        crel, cend = f"{TRIAL2}/records/{d}/run_{cstamp}.json", f"{TRIAL2}/records/{d}/end_state_{cstamp}.json"
+        crel, cend = f"{root}/records/{d}/run_{cstamp}.json", f"{root}/records/{d}/end_state_{cstamp}.json"
         csha = _w(data / crel, json.dumps(crun))
         cesha = _w(data / cend, json.dumps({"study": "LT-FWD-02", "run_file": crel, "run_sha256": csha,
                                             "record_date": crun["record_date"], "run_utc": crun["run_utc"]}))
         listed += [(crel, csha), (cend, cesha)]
         runs.append([cend, crel])
-    man_rel = f"{TRIAL2}/hashes/{d}/daily_hashes_{stamp}.json"
+    man_rel = f"{root}/hashes/{d}/daily_hashes_{stamp}.json"
     man_sha = _w(data / man_rel, json.dumps({"files": [{"path": p, "sha256": s} for p, s in listed]}))
-    mk_rel = f"{TRIAL2}/hashes/{d}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
+    mk_rel = f"{root}/hashes/{d}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
     _w(data / mk_rel, json.dumps({"schema": schema, "study": "LT-FWD-02", "manifest": man_rel,
                                   "manifest_sha256": man_sha, "runs": runs,
                                   "published_utc": pub.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}))
