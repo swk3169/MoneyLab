@@ -62,13 +62,13 @@ def limits(**kw: object) -> lm.Limits:
 
 @pytest.mark.parametrize("kind,reason", [(it.NO_ORDER, "no_order"), (it.LOCKED, "locked")])
 def test_no_order_and_locked_make_no_intent(kind: str, reason: str) -> None:
-    r = it.size_intent(decision(kind), state(), cfg())
+    r = it.size_intent(decision(kind), state(), cfg(), NOW)
     assert r.intent is None and r.reason == reason
 
 
 def test_buy_sizes_at_worst_case_and_stays_inside_available_cash() -> None:
     """Checklist 9: worst-case limit price and the confirmed fee."""
-    r = it.size_intent(decision(w="0.5"), state(cash="300000", reserved="10000"), cfg())
+    r = it.size_intent(decision(w="0.5"), state(cash="300000", reserved="10000"), cfg(), NOW)
     i = r.intent
     assert i is not None and i.side == it.BUY
     assert i.limit_price == D(100100000)  # 1e8 * 1.001 floored to the 1,000 KRW tick
@@ -80,7 +80,7 @@ def test_buy_sizes_at_worst_case_and_stays_inside_available_cash() -> None:
 
 
 def test_buy_is_capped_by_available_cash_when_reservations_exist() -> None:
-    r = it.size_intent(decision(w="1"), state(cash="300000", reserved="250000"), cfg())
+    r = it.size_intent(decision(w="1"), state(cash="300000", reserved="250000"), cfg(), NOW)
     assert r.intent is not None
     assert r.intent.worst_notional + r.intent.worst_fee <= D(50000)
 
@@ -93,26 +93,26 @@ def test_limit_price_rounding_directions() -> None:
 def test_partial_reduction_sells_only_the_gap() -> None:
     """Checklist 9: 40% -> 25% sells 15% of equity, not everything."""
     st = state(cash="180000", btc="0.0012")  # BTC 120000 of 300000 = 40%
-    r = it.size_intent(decision(it.SELL, w="0.25"), st, cfg())
+    r = it.size_intent(decision(it.SELL, w="0.25"), st, cfg(), NOW)
     assert r.intent is not None
     assert r.intent.quantity == D("0.0004")  # (120000 - 75000) / 1e8 = 0.00045 -> floor 0.0004
-    full = it.size_intent(decision(it.SELL, w="0"), st, cfg())
+    full = it.size_intent(decision(it.SELL, w="0"), st, cfg(), NOW)
     assert full.intent is not None and full.intent.quantity == D("0.0012")
 
 
 def test_minimum_order_boundary() -> None:
     # need 5000 KRW exactly at P -> with slippage the floored Q * L falls below 5000
     st = state(cash="9999", btc="0")
-    r = it.size_intent(decision(w="0.5", price="10000000"), st, cfg(slip="0"))
+    r = it.size_intent(decision(w="0.5", price="10000000"), st, cfg(slip="0"), NOW)
     assert r.intent is None and r.reason == it.NO_INTENT_BELOW_MIN
-    ok = it.size_intent(decision(w="0.6", price="10000000"), st, cfg(slip="0"))
+    ok = it.size_intent(decision(w="0.6", price="10000000"), st, cfg(slip="0"), NOW)
     assert ok.intent is not None and ok.intent.worst_notional >= D(5000)
 
 
 def test_buy_without_gap_and_sell_without_excess() -> None:
     st = state(cash="150000", btc="0.0015")  # 50%
-    assert it.size_intent(decision(w="0.5"), st, cfg()).reason == it.NO_INTENT_NO_GAP
-    assert it.size_intent(decision(it.SELL, w="0.5"), st, cfg()).reason == it.NO_INTENT_NO_GAP
+    assert it.size_intent(decision(w="0.5"), st, cfg(), NOW).reason == it.NO_INTENT_NO_GAP
+    assert it.size_intent(decision(it.SELL, w="0.5"), st, cfg(), NOW).reason == it.NO_INTENT_NO_GAP
 
 
 def test_decision_key_ignores_balances_and_prices() -> None:
@@ -126,7 +126,7 @@ def test_decision_key_ignores_balances_and_prices() -> None:
 
 def test_stale_decision_is_refused() -> None:
     """Checklist 11: a decision made from another state version must be re-decided."""
-    r = it.size_intent(decision(version=6), state(version=7), cfg())
+    r = it.size_intent(decision(version=6), state(version=7), cfg(), NOW)
     assert r.intent is None and r.reason == it.NO_INTENT_STALE
 
 
@@ -153,7 +153,7 @@ def test_sizing_refuses_unconstrained_or_missing_rules() -> None:
 
 
 def _intent(**kw: str) -> it.OrderIntent:
-    r = it.size_intent(decision(**kw), state(), cfg())  # type: ignore[arg-type]
+    r = it.size_intent(decision(**kw), state(), cfg(), NOW)  # type: ignore[arg-type]
     assert r.intent is not None
     return r.intent
 
@@ -185,7 +185,7 @@ def test_cash_and_stale_intent_are_reported() -> None:
 
 def test_sells_have_no_amount_limits() -> None:
     st = state(cash="0", btc="0.003")
-    r = it.size_intent(decision(it.SELL, w="0"), st, cfg())
+    r = it.size_intent(decision(it.SELL, w="0"), st, cfg(), NOW)
     assert r.intent is not None and r.intent.worst_notional > D(200000)
     assert lm.check(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000)), D("0.0005")) == []
     assert lm.check(r.intent, state(cash="0", btc="0.001"), usage(), limits(), D("0.0005")) == ["exceeds_holding"]
@@ -284,7 +284,7 @@ def test_manual_kill_flag_trips_in_both_phases(tmp_path: Path) -> None:
 
 def test_partial_buy_then_price_drop_trips_daily_loss() -> None:
     """Checklist 6: the provisional valuation sees a partly filled buy falling."""
-    fill = kl.OpenFill(it.BUY, D("0.0015"), D(150000), D(75), D(100100000))
+    fill = kl.OpenFill(it.BUY, D("0.0015"), D(150000), D(75), D(100100000), D(100000000))
     assert kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(100000000))) == []
     out = kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(89000000)))
     assert any(r.startswith("daily_loss") for r in out), out
@@ -294,15 +294,15 @@ def test_partial_buy_then_price_drop_trips_daily_loss() -> None:
 
 def test_provisional_equity_counts_fills_once() -> None:
     st = state(cash="300000")
-    fill = kl.OpenFill(it.BUY, D("0.001"), D(100000), D(50), D(100100000))
+    fill = kl.OpenFill(it.BUY, D("0.001"), D(100000), D(50), D(100100000), D(100000000))
     assert kl.provisional_equity(st, (fill,), D(100000000)) == D(300000) - D(50)
-    sell = kl.OpenFill(it.SELL, D("0.001"), D(99000), D(50), D(99000000))
+    sell = kl.OpenFill(it.SELL, D("0.001"), D(99000), D(50), D(99000000), D(99000000))
     st2 = state(cash="0", btc="0.001")
     assert kl.provisional_equity(st2, (sell,), D(100000000)) == D(99000) - D(50)
 
 
 def test_fill_outside_limit_trips() -> None:
-    bad = kl.OpenFill(it.BUY, D("0.001"), D(101000), D(0), D(100100000))  # avg 101,000,000 > limit
+    bad = kl.OpenFill(it.BUY, D("0.001"), D(101000), D(0), D(100100000), D(101000000))  # avg 101,000,000 > limit
     assert "fill_outside_limit" in kl.evaluate(KCFG, kin(open_fills=(bad,)))
 
 
@@ -423,3 +423,59 @@ def test_approval_mismatch_keeps_owner_reason() -> None:
 
 def test_no_component_is_marked_implemented_in_pr_a() -> None:
     assert rd.IMPLEMENTED_COMPONENTS == frozenset()
+
+
+# --- review 1 regressions ----------------------------------------------------------------------
+
+
+def test_intent_carries_its_creation_time() -> None:
+    later = NOW + timedelta(minutes=5)
+    r = it.size_intent(decision(), state(), cfg(), later)
+    assert r.intent is not None and r.intent.created_at == later
+    with pytest.raises(InputError):
+        it.size_intent(decision(), state(), cfg(), later.replace(tzinfo=None))
+
+
+def test_tiny_positive_target_never_liquidates_everything() -> None:
+    """Checklist 9: only w = 0 sells the whole holding, whatever the rounding."""
+    st = state(cash="0", btc="0.0012")
+    r = it.size_intent(decision(it.SELL, w="1e-60"), st, cfg(), NOW)
+    assert r.intent is not None and r.intent.quantity == D("0.0011")
+    one = it.size_intent(decision(it.SELL, w="1e-60"), state(cash="0", btc="0.0001"), cfg(), NOW)
+    assert one.intent is None and one.reason == it.NO_INTENT_NO_GAP
+
+
+def test_unreadable_kill_flag_trips(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Checklist 5: a permission error is not 'no flag'."""
+    c = kl.KillConfig(daily_loss_stop=D("-0.05"), mdd_stop=D("0.2"), kill_flag_path=tmp_path / "KILL")
+
+    def denied(path: object, *a: object, **k: object) -> object:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(kl.os, "stat", denied)
+    assert any(r.startswith("kill_flag_unreadable") for r in kl.evaluate(c, kin()))
+
+
+@pytest.mark.parametrize("offset,prefix", [(600, "decision_price_stale"), (-3600, "decision_price_future")])
+def test_decision_price_boundary_and_future(offset: int, prefix: str) -> None:
+    out = kl.evaluate(KCFG, kin(phase=kl.SUBMIT, decision_price_time=NOW - timedelta(seconds=offset)))
+    assert any(r.startswith(prefix) for r in out), out
+    assert kl.evaluate(KCFG, kin(phase=kl.SUBMIT, decision_price_time=NOW - timedelta(seconds=599))) == []
+
+
+def test_single_execution_outside_limit_is_not_hidden_by_the_average() -> None:
+    # two equal fills at 99,000,000 and 101,000,000 against a 100,000,000 limit: average on the limit
+    f = kl.OpenFill(it.BUY, D("0.002"), D(200000), D(0), D(100000000), D(101000000))
+    assert "fill_outside_limit" in kl.evaluate(KCFG, kin(open_fills=(f,)))
+    s = kl.OpenFill(it.SELL, D("0.002"), D(200000), D(0), D(100000000), D(99000000))
+    assert "fill_outside_limit" in kl.evaluate(KCFG, kin(state=state(cash="0", btc="0.003"), open_fills=(s,)))
+    with pytest.raises(InputError):
+        kl.OpenFill(it.BUY, D("0.001"), D(100000), D(0), D(100000000), None)
+
+
+@pytest.mark.parametrize("kw", [dict(state_error=None), dict(unresolved_unknown=None), dict(reconcile_ok="false"),
+                                dict(consecutive_errors=-1), dict(consecutive_errors=True),
+                                dict(open_fills=("x",)), dict(extra_reasons=("",))])
+def test_malformed_safety_inputs_trip(kw: dict[str, object]) -> None:
+    out = kl.evaluate(KCFG, kin(**kw))
+    assert any(r.startswith("evaluation_failed") for r in out), out

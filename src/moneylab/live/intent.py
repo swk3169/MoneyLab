@@ -175,6 +175,7 @@ class OrderIntent:
     worst_notional: Decimal  # Q * L (the buy's upper bound; a sell's lower bound)
     worst_fee: Decimal  # Q * L * f
     state_version: int
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -195,7 +196,8 @@ def limit_price(side: str, ref_price: Decimal, slippage: Decimal, tick: Decimal)
         return _to_step(ref_price * (1 - slippage), tick, ROUND_CEILING)
 
 
-def size_intent(decision: object, state: object, cfg: object) -> SizingResult:
+def size_intent(decision: object, state: object, cfg: object, now: object) -> SizingResult:
+    created_at = require_aware(now, "now")
     if not isinstance(decision, Decision):
         raise InputError("decision must be a Decision")
     if not isinstance(state, StrategyState):
@@ -237,13 +239,17 @@ def size_intent(decision: object, state: object, cfg: object) -> SizingResult:
                 if excess <= 0:
                     return SizingResult(None, NO_INTENT_NO_GAP)
                 q = min(_to_step(excess, step, ROUND_FLOOR), _to_step(state.btc, step, ROUND_FLOOR))
+                if q >= state.btc:
+                    # w > 0 must leave BTC: the excess is strictly below the holding, so a stepped
+                    # quantity equal to it only comes from rounding the subtraction (checklist 9)
+                    q -= step
         if q <= 0:
             return SizingResult(None, NO_INTENT_NO_GAP if decision.kind == SELL else NO_INTENT_BELOW_MIN)
         notional = q * lim
         if notional < minimum:
             return SizingResult(None, NO_INTENT_BELOW_MIN)
         intent = OrderIntent(decision_key(decision), decision, decision.kind, q, lim, notional, notional * f,
-                             state.version)
+                             state.version, created_at)
     _post_check(intent, state, cfg)
     return SizingResult(intent, None)
 
@@ -257,5 +263,7 @@ def _post_check(intent: OrderIntent, state: StrategyState, cfg: SizingConfig) ->
         ok = ok and intent.worst_notional + intent.worst_fee <= state.available_cash
     else:
         ok = ok and intent.quantity <= state.btc
+        if intent.decision.target_weight > 0:
+            ok = ok and intent.quantity < state.btc
     if not ok:
         raise AssertionError(f"intent post-check failed: {intent}")

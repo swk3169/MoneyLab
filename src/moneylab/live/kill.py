@@ -18,6 +18,7 @@ cancellation. Reset needs 'RESET', all orders confirmed terminal and a passing r
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -65,6 +66,7 @@ class OpenFill:
     quote: Decimal  # KRW paid (buy) or received (sell), fee excluded
     fee: Decimal
     limit_price: Decimal
+    worst_price: Decimal | None  # highest single execution price (buy) / lowest (sell); None if no fill
 
     def __post_init__(self) -> None:
         if self.side not in (BUY, SELL):
@@ -73,6 +75,10 @@ class OpenFill:
         require_nonnegative(self.quote, "quote")
         require_nonnegative(self.fee, "fee")
         require_positive(self.limit_price, "limit_price")
+        if self.quantity > 0 and self.worst_price is None:
+            raise InputError("worst_price is required once something has filled")
+        if self.worst_price is not None:
+            require_positive(self.worst_price, "worst_price")
 
 
 def provisional_equity(state: StrategyState, fills: Sequence[OpenFill], mark: Decimal) -> Decimal:
@@ -110,20 +116,33 @@ class KillInputs:
 def _flag_reason(path: Path | None) -> str | None:
     if path is None:
         return None
+    # os.stat, not Path.exists: exists() turns a permission error into False (fail open)
     try:
-        exists = Path(path).exists()
+        os.stat(path)
+    except FileNotFoundError:
+        return None
     except OSError as exc:
         return f"kill_flag_unreadable: {type(exc).__name__}"
-    return f"manual_kill_flag: {path}" if exists else None
+    return f"manual_kill_flag: {path}"
 
 
 def _fill_outside_limit(f: OpenFill) -> bool:
+    """Any single execution beyond the limit (an average can hide one), or an average beyond it."""
     if f.quantity == 0:
         return False
+    assert f.worst_price is not None
     with localcontext() as ctx:
         ctx.prec = PRECISION
         avg = f.quote / f.quantity
-    return avg > f.limit_price if f.side == BUY else avg < f.limit_price
+    if f.side == BUY:
+        return f.worst_price > f.limit_price or avg > f.limit_price
+    return f.worst_price < f.limit_price or avg < f.limit_price
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise InputError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
 
 
 def evaluate(cfg: KillConfig, inputs: KillInputs) -> list[str]:
@@ -138,6 +157,20 @@ def _evaluate(cfg: KillConfig, x: KillInputs) -> list[str]:
     if x.phase not in (SUBMIT, MONITOR):
         return [f"evaluation_failed: unknown phase {x.phase!r}"]
     now = require_aware(x.now, "now")
+    reconcile_ok = _require_bool(x.reconcile_ok, "reconcile_ok")
+    state_error = _require_bool(x.state_error, "state_error")
+    unresolved_unknown = _require_bool(x.unresolved_unknown, "unresolved_unknown")
+    errors = x.consecutive_errors
+    if isinstance(errors, bool) or not isinstance(errors, int) or errors < 0:
+        raise InputError("consecutive_errors must be an int >= 0")
+    if not isinstance(x.state, StrategyState):
+        raise InputError("state must be a StrategyState")
+    fills = tuple(x.open_fills)
+    if not all(isinstance(f, OpenFill) for f in fills):
+        raise InputError("open_fills must be OpenFill values")
+    extra = tuple(x.extra_reasons)
+    if not all(isinstance(r, str) and r for r in extra):
+        raise InputError("extra_reasons must be non-empty strings")
     out: list[str] = []
     flag = _flag_reason(cfg.kill_flag_path)
     if flag:
@@ -153,18 +186,20 @@ def _evaluate(cfg: KillConfig, x: KillInputs) -> list[str]:
             out.append("decision_price_stale: no price time")
         else:
             age = (now - require_aware(x.decision_price_time, "decision_price_time")).total_seconds()
-            if age > cfg.max_decision_age_s:
-                out.append(f"decision_price_stale: {age:.0f}s > {cfg.max_decision_age_s}s")
+            if age >= cfg.max_decision_age_s:
+                out.append(f"decision_price_stale: {age:.0f}s >= {cfg.max_decision_age_s}s")
+            elif age < -cfg.max_clock_skew_s:
+                out.append(f"decision_price_future: {-age:.0f}s ahead")
     if x.mark_price is None or x.mark_time is None:
         out.append("mark_unavailable")
         equity = None
     else:
         mark_age = (now - require_aware(x.mark_time, "mark_time")).total_seconds()
-        if mark_age > cfg.mark_max_age_s or mark_age < -cfg.max_clock_skew_s:
+        if mark_age >= cfg.mark_max_age_s or mark_age < -cfg.max_clock_skew_s:
             out.append(f"mark_stale: {mark_age:.0f}s")
             equity = None
         else:
-            equity = provisional_equity(x.state, x.open_fills, x.mark_price)
+            equity = provisional_equity(x.state, fills, x.mark_price)
     day0 = require_positive(x.day_start_equity, "day_start_equity")
     peak = require_positive(x.peak_equity, "peak_equity")
     if equity is not None:
@@ -177,19 +212,19 @@ def _evaluate(cfg: KillConfig, x: KillInputs) -> list[str]:
             out.append(f"daily_loss: {ret} <= {cfg.daily_loss_stop}")
         if dd >= cfg.mdd_stop:
             out.append(f"mdd: {dd} >= {cfg.mdd_stop}")
-    if not x.reconcile_ok:
+    if not reconcile_ok:
         out.append("reconcile_mismatch")
-    if x.state_error:
+    if state_error:
         out.append("order_state_error")
-    if x.unresolved_unknown:
+    if unresolved_unknown:
         out.append("unresolved_unknown")
-    if x.consecutive_errors >= cfg.max_consecutive_errors:
-        out.append(f"adapter_errors: {x.consecutive_errors} consecutive")
-    for f in x.open_fills:
+    if errors >= cfg.max_consecutive_errors:
+        out.append(f"adapter_errors: {errors} consecutive")
+    for f in fills:
         if _fill_outside_limit(f):
             out.append("fill_outside_limit")
             break
-    out.extend(x.extra_reasons)
+    out.extend(extra)
     return out
 
 
