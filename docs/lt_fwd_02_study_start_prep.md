@@ -249,7 +249,7 @@ weekly 두 `.cmd` 파일의 내용만 study용으로 바꾼다(snapshot `.cmd`�
   `C:\MoneyLab-state\lt_fwd_02\lt_fwd2_daily.cmd`로 복사했다. 두 파일의 SHA-256이 같고(`0032978b…`) 실행 줄에
   `--mode trial --max-pages 2`가 있다(읽기 전용 확인). 12-30 14:20 UTC 재시도 칸부터 이 파일로 돈다.
 - 해시 백업 작업(3.2)은 이미 등록돼 있다(2026-12-30). 전환 때 바꾸지 않는다.
-- 추기(2027-01-02): 예약 작업 전환이 계획(R일 00:20–09:58 KST)보다 늦은 J0 12:29 KST에 이루어졌다. 그래서 J0 02:20 UTC
+- 추기(2027-01-02): 예약 작업 전환이 계획(R일 15:20 UTC ~ J0 00:58 UTC, 곧 J0 00:20–09:58 KST)보다 늦은 J0 12:29 KST에 이루어졌다. 그래서 J0 02:20 UTC
   정규 칸은 trial `.cmd`로 돌아 "study has started … nothing recorded or requested"로 끝났다(exit 1, 요청 0건).
   J0 00:59 UTC 스냅샷은 정상이었다(모드 없는 `.cmd`, HTTP 200, 유효). 전환 뒤 해시는 daily `3f308e2d…`, weekly
   `3b89e631…`이고, trial 사본 `.trial.cmd`는 `0032978b…`·`dc99f0e8…`이다(2027-01-02 14:30 UTC 읽기 전용 재확인).
