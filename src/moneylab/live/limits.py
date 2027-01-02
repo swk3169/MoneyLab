@@ -14,7 +14,7 @@ from decimal import Decimal, localcontext
 
 from moneylab.backtest.costs import PRECISION
 from moneylab.backtest.order_rules import InputError, require_decimal, require_nonnegative, require_positive
-from moneylab.live.intent import BUY, SELL, OrderIntent, StrategyState
+from moneylab.live.intent import BUY, EXACT, SELL, OrderIntent, StrategyState
 
 # field -> which direction is stricter: "lower" (a smaller value is stricter) or "higher"
 _STRICTER = {
@@ -161,8 +161,16 @@ def check(intent: object, state: object, usage: object, limits: object) -> list[
     if not isinstance(limits, Limits):
         raise InputError("limits must be Limits")
     out = []
-    if intent.worst_notional != intent.quantity * intent.limit_price or intent.worst_fee < 0:
+    try:
+        f = require_decimal(intent.fee_rate, "fee_rate")
+        consistent = (0 <= f < 1
+                      and intent.worst_notional == EXACT.multiply(intent.quantity, intent.limit_price)
+                      and intent.worst_fee == EXACT.multiply(intent.worst_notional, f))
+    except (InputError, ArithmeticError):
+        consistent = False
+    if not consistent:
         out.append("intent_inconsistent")
+        return out
     if intent.state_version != state.version:
         out.append("stale_intent")
     if usage.orders + 1 > limits.max_orders_per_day:
@@ -171,17 +179,19 @@ def check(intent: object, state: object, usage: object, limits: object) -> list[
     with localcontext() as ctx:
         ctx.prec = PRECISION
         if intent.side == BUY:
-            cost = intent.worst_notional + intent.worst_fee
-            if q * lim > limits.max_order_krw:
+            c = EXACT  # exact comparisons: rounding must not hide an excess
+            cost = intent.worst_cost
+            notional = intent.worst_notional
+            if notional > limits.max_order_krw:
                 out.append("max_order_krw")
-            if usage.buy_confirmed_krw + usage.buy_reserved_krw + q * lim > limits.max_daily_krw:
+            if c.add(c.add(usage.buy_confirmed_krw, usage.buy_reserved_krw), notional) > limits.max_daily_krw:
                 out.append("max_daily_krw")
             if cost > state.available_cash:
                 out.append("cash")
-            cash_after = state.cash - cost
-            btc_after = state.btc + q
-            equity_after = cash_after + btc_after * lim
-            if equity_after <= 0 or btc_after * lim / equity_after > limits.max_position_weight:
+            cash_after = c.subtract(state.cash, cost)
+            btc_value_after = c.multiply(c.add(state.btc, q), lim)
+            equity_after = c.add(cash_after, btc_value_after)
+            if equity_after <= 0 or btc_value_after > c.multiply(limits.max_position_weight, equity_after):
                 out.append("max_position_weight")
         elif intent.side == SELL:
             if q > state.btc:

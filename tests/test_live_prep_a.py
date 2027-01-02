@@ -495,13 +495,30 @@ def test_malformed_reset_inputs_keep_the_latch(terminal: object, reconciled: obj
 
 
 def test_check_uses_the_intents_own_fee() -> None:
-    i = _intent(w="0.5")
-    # a tampered intent (fee removed) is reported, and the cash test counts the intent's fee
     import dataclasses
-    tampered = dataclasses.replace(i, worst_notional=i.worst_notional + 1)
-    assert "intent_inconsistent" in lm.check(tampered, state(), usage(), limits())
-    tight = state(cash=str(i.worst_notional + i.worst_fee - 1))
-    assert "cash" in lm.check(dataclasses.replace(i, state_version=tight.version), tight, usage(), limits())
+    i = _intent(w="0.5")
+    for tampered in (dataclasses.replace(i, worst_notional=i.worst_notional + 1),
+                     dataclasses.replace(i, worst_fee=D(0)),
+                     dataclasses.replace(i, fee_rate=D(0)),
+                     dataclasses.replace(i, fee_rate=D(0), worst_fee=D(0))):
+        # the last one is self-consistent at rate 0 but the cash test below still counts a real fee
+        out = lm.check(tampered, state(), usage(), limits())
+        if tampered.fee_rate == 0 and tampered.worst_fee == 0:
+            assert out == []
+        else:
+            assert "intent_inconsistent" in out
+    tight = state(cash=str(i.worst_cost - 1))
+    assert "cash" in lm.check(i, tight, usage(), limits())
+
+
+def test_removing_the_fee_no_longer_passes_cash() -> None:
+    """Review 3: a fee set to 0 is inconsistent with the intent's confirmed rate."""
+    import dataclasses
+    i = _intent(w="0.5")
+    exact = state(cash=str(i.worst_notional))
+    assert "cash" in lm.check(i, exact, usage(), limits(max_position_weight=D(1)))
+    no_fee = dataclasses.replace(i, worst_fee=D(0))
+    assert "intent_inconsistent" in lm.check(no_fee, exact, usage(), limits(max_position_weight=D(1)))
 
 
 @pytest.mark.parametrize("quote", [D(0), D(1), D(10**9)])
@@ -530,3 +547,40 @@ def test_partial_reduction_never_oversells_by_rounding() -> None:
 def test_target_weight_precision_is_bounded() -> None:
     with pytest.raises(InputError):
         decision(it.SELL, w="0.5000000000001")  # 13 places
+
+
+# --- review 3 regressions ----------------------------------------------------------------------
+
+
+def test_sizing_respects_the_fee_inclusive_cash_exactly() -> None:
+    st = it.StrategyState(D("10004." + "9" * 50), D(0), D(0), 7)  # 10005 - 1E-50, written exactly
+    r = it.size_intent(decision(w="1", price="100000000"), st, cfg(slip="0"), NOW)
+    assert r.intent is None or r.intent.worst_cost <= st.available_cash
+    ok = it.StrategyState(D("10005"), D(0), D(0), 7)
+    r2 = it.size_intent(decision(w="1", price="100000000"), ok, cfg(slip="0"), NOW)
+    assert r2.intent is not None and r2.intent.worst_cost == D("10005")
+    assert "cash" in lm.check(r2.intent, st, usage(), limits(max_position_weight=D(1)))
+
+
+@pytest.mark.parametrize("side,quote", [(it.BUY, D(160000)), (it.BUY, D(200000)), (it.SELL, D(160000)),
+                                        (it.SELL, D(200000))])
+def test_average_must_lie_strictly_between_different_extremes(side: str, quote: D) -> None:
+    worst, best = (D(100000000), D(80000000)) if side == it.BUY else (D(80000000), D(100000000))
+    with pytest.raises(InputError):
+        kl.OpenFill(side, D("0.002"), quote, D(80), D(100000000), worst, best)
+    kl.OpenFill(side, D("0.002"), D(180000), D(80), D(100000000), worst, best)
+
+
+def test_equal_extremes_require_the_exact_quote() -> None:
+    kl.OpenFill(it.BUY, D("0.001"), D(100000), D(0), D(100100000), D(100000000), D(100000000))
+    with pytest.raises(InputError):
+        kl.OpenFill(it.BUY, D("0.001"), D(100001), D(0), D(100100000), D(100000000), D(100000000))
+
+
+def test_impossible_provisional_balance_trips() -> None:
+    sell = kl.OpenFill(it.SELL, D("0.001"), D(100000), D(50), D(100000000), D(100000000), D(100000000))
+    out = kl.evaluate(KCFG, kin(state=state(cash="300000", btc="0"), open_fills=(sell,)))
+    assert any(r.startswith("evaluation_failed") for r in out), out
+    buy = kl.OpenFill(it.BUY, D("0.004"), D(400000), D(200), D(100100000), D(100000000), D(100000000))
+    out2 = kl.evaluate(KCFG, kin(state=state(cash="300000"), open_fills=(buy,)))
+    assert any(r.startswith("evaluation_failed") for r in out2), out2

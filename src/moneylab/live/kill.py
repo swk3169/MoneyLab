@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, localcontext
+from decimal import Context, Decimal, Inexact, localcontext
 from pathlib import Path
 
 from moneylab.backtest.costs import PRECISION
@@ -32,6 +32,8 @@ from moneylab.risk.kill_switch import KillSwitch
 
 SUBMIT = "submit"
 MONITOR = "monitor"
+
+_EXACT = Context(prec=400, traps=[Inexact])
 
 
 @dataclass(frozen=True)
@@ -86,24 +88,26 @@ class OpenFill:
         lo, hi = (best, worst) if self.side == BUY else (worst, best)
         if lo > hi:
             raise InputError("best and worst execution prices are inverted")
-        with localcontext() as ctx:
-            ctx.prec = PRECISION
-            bounded = self.quantity * lo <= self.quote <= self.quantity * hi
+        low, high = _EXACT.multiply(self.quantity, lo), _EXACT.multiply(self.quantity, hi)
+        # with different extremes, some quantity filled at each: the average lies strictly between
+        bounded = self.quote == low if lo == hi else low < self.quote < high
         if not bounded:
             raise InputError("quote is inconsistent with quantity and execution prices")
 
 
 def provisional_equity(state: StrategyState, fills: Sequence[OpenFill], mark: Decimal) -> Decimal:
+    """Confirmed balance plus open fills, marked; an impossible balance raises (evaluation fails)."""
     require_positive(mark, "mark")
-    with localcontext() as ctx:
-        ctx.prec = PRECISION
-        cash, btc = state.cash, state.btc
-        for f in fills:
-            if f.side == BUY:
-                cash, btc = cash - f.quote - f.fee, btc + f.quantity
-            else:
-                cash, btc = cash + f.quote - f.fee, btc - f.quantity
-        return cash + btc * mark
+    c = _EXACT
+    cash, btc = state.cash, state.btc
+    for f in fills:
+        if f.side == BUY:
+            cash, btc = c.subtract(cash, c.add(f.quote, f.fee)), c.add(btc, f.quantity)
+        else:
+            cash, btc = c.subtract(c.add(cash, f.quote), f.fee), c.subtract(btc, f.quantity)
+        if cash < 0 or btc < 0:
+            raise InputError("open fills make the provisional strategy balance negative")
+    return c.add(cash, c.multiply(btc, mark))
 
 
 @dataclass(frozen=True)

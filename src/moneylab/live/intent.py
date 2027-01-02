@@ -48,7 +48,7 @@ KEY_LENGTH = 32
 MAX_WEIGHT_PLACES = 12  # target weights carry at most this many decimal places
 
 # Exact checks: every input has bounded digits, so products and sums fit; Inexact is trapped.
-_EXACT = Context(prec=400, traps=[Inexact])
+EXACT = Context(prec=400, traps=[Inexact])
 
 
 def _require_date(value: object, name: str) -> str:
@@ -139,7 +139,7 @@ class StrategyState:
 
     @property
     def available_cash(self) -> Decimal:
-        return self.cash - self.reserved_buy
+        return EXACT.subtract(self.cash, self.reserved_buy)
 
 
 @dataclass(frozen=True)
@@ -180,9 +180,15 @@ class OrderIntent:
     quantity: Decimal
     limit_price: Decimal
     worst_notional: Decimal  # Q * L (the buy's upper bound; a sell's lower bound)
-    worst_fee: Decimal  # Q * L * f
+    worst_fee: Decimal  # Q * L * f, exact
+    fee_rate: Decimal  # the confirmed rate the intent was sized with
     state_version: int
     created_at: datetime
+
+    @property
+    def worst_cost(self) -> Decimal:
+        """A buy's worst-case cash out, exact: Q * L * (1 + f)."""
+        return EXACT.add(self.worst_notional, self.worst_fee)
 
 
 @dataclass(frozen=True)
@@ -250,31 +256,33 @@ def size_intent(decision: object, state: object, cfg: object, now: object) -> Si
                     # w > 0 must leave BTC: the excess is strictly below the holding, so a stepped
                     # quantity equal to it only comes from rounding the subtraction (checklist 9)
                     q -= step
-        q = _exact_gap_bound(decision.kind, q, step, lim, state, p, w)
+        q = _exact_gap_bound(decision.kind, q, step, lim, state, p, w, f)
         if q <= 0:
             return SizingResult(None, NO_INTENT_NO_GAP if decision.kind == SELL else NO_INTENT_BELOW_MIN)
-        notional = q * lim
+        notional = EXACT.multiply(q, lim)
         if notional < minimum:
             return SizingResult(None, NO_INTENT_BELOW_MIN)
-        intent = OrderIntent(decision_key(decision), decision, decision.kind, q, lim, notional, notional * f,
-                             state.version, created_at)
+        intent = OrderIntent(decision_key(decision), decision, decision.kind, q, lim, notional,
+                             EXACT.multiply(notional, f), f, state.version, created_at)
     _post_check(intent, state, cfg)
     return SizingResult(intent, None)
 
 
 def _exact_gap_bound(kind: str, q: Decimal, step: Decimal, lim: Decimal, state: StrategyState, p: Decimal,
-                     w: Decimal) -> Decimal:
-    """Step q down until it respects the target gap exactly (no rounding can overshoot it).
+                     w: Decimal, f: Decimal) -> Decimal:
+    """Step q down until it respects the target gap and the cash exactly (no rounding can overshoot).
 
-    buy:  q * L <= w * E - BTC * P          (never more than the gap, valued at the limit price)
+    buy:  q * L <= w * E - BTC * P  and  q * L * (1 + f) <= available cash
     sell: (BTC - q) * P >= w * E             (the holding left is at least the target)
     """
-    c = _EXACT
+    c = EXACT
     equity = c.add(state.cash, c.multiply(state.btc, p))
     target = c.multiply(w, equity)
     while q > 0:
         if kind == BUY:
-            ok = c.multiply(q, lim) <= c.subtract(target, c.multiply(state.btc, p))
+            notional = c.multiply(q, lim)
+            ok = (notional <= c.subtract(target, c.multiply(state.btc, p))
+                  and c.add(notional, c.multiply(notional, f)) <= state.available_cash)
         else:
             ok = c.multiply(c.subtract(state.btc, q), p) >= target
         if ok:
@@ -289,7 +297,7 @@ def _post_check(intent: OrderIntent, state: StrategyState, cfg: SizingConfig) ->
     assert step is not None and tick is not None
     ok = intent.quantity > 0 and intent.quantity % step == 0 and intent.limit_price % tick == 0
     if intent.side == BUY:
-        ok = ok and intent.worst_notional + intent.worst_fee <= state.available_cash
+        ok = ok and intent.worst_cost <= state.available_cash
     else:
         ok = ok and intent.quantity <= state.btc
         if intent.decision.target_weight > 0:
