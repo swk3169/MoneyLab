@@ -8,7 +8,9 @@ of the task times (the PC's own zone) is fixed to KST.
 
 To update the reference files after an intended change of the page, run (then review the diff of tests/golden):
 
-    MONEYLAB_UPDATE_GOLDEN=1 python -m pytest -q -p no:cacheprovider tests/test_dash_golden.py
+    MONEYLAB_UPDATE_GOLDEN=1 python -m pytest -q -p no:cacheprovider tests/test_dash_golden.py      (bash)
+    $env:MONEYLAB_UPDATE_GOLDEN = "1"; python -m pytest -q -p no:cacheprovider tests/test_dash_golden.py;
+    Remove-Item Env:MONEYLAB_UPDATE_GOLDEN                                                           (PowerShell)
 """
 from __future__ import annotations
 

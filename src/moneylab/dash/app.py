@@ -12,7 +12,8 @@ time with the static page's reading functions, which open files for reading only
   key, with another key, or for another host name is refused (403); the key is compared in constant time.
 - Each study tab starts with the operations checks of `moneylab.dash.ops_checks` (scheduled task results, time since the
   last record, the last hash backup run, the next report date, deviations). Reading the task list runs
-  `schtasks /query` (a query; --no-tasks skips it); the backup log under --state-dir is only read.
+  `schtasks /query /tn` for each study task name (queries; --no-tasks skips them); the backup log under
+  --state-dir is only read.
 - Only GET is served (other methods: 405). Responses are not cached and send no referrer.
 - Logs show only the method, the tab and the status code, never the key or other request text.
 - `-B` keeps Python from writing bytecode files (tools/dash_app.cmd sets PYTHONDONTWRITEBYTECODE instead).

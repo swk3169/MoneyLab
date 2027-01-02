@@ -65,22 +65,71 @@ def test_an_unreadable_task_list_is_not_read(text):
     assert ops.parse_tasks(text, "LT-FWD-01") is None
 
 
-def test_schtasks_is_a_fixed_query(monkeypatch):
+def test_schtasks_is_a_fixed_query_per_task_name(monkeypatch):
     if os.name != "nt":
         assert ops.run_schtasks() is None  # not Windows: not read
         return
-    seen: dict[str, Any] = {}
+    seen: list[tuple[list[str], dict[str, Any]]] = []
+    there = {"\\MoneyLab LT-FWD-01 daily": _row("MoneyLab LT-FWD-01 daily", "2027-01-01 오전 10:10:01", "0", "N/A"),
+             "\\MoneyLab LT-FWD-02 weekly": _row("MoneyLab LT-FWD-02 weekly", "1999-11-30 오전 12:00:00", "267011",
+                                                 "N/A")}
 
     def fake_run(argv, **kw):
-        seen["argv"], seen["kw"] = argv, kw
-        return subprocess.CompletedProcess(argv, 0, HEADER.encode("cp949"), b"")
+        seen.append((argv, kw))
+        if argv[-2:-1] == ["/tn"] and argv[-1] in there:
+            return subprocess.CompletedProcess(argv, 0, (HEADER + "\n" + there[argv[-1]] + "\n").encode("cp949"), b"")
+        return subprocess.CompletedProcess(argv, 1, b"", "ERROR".encode("cp949"))  # no such task
 
     monkeypatch.setattr(ops.subprocess, "run", fake_run)
-    assert ops.run_schtasks() is not None
-    assert seen["argv"][0].lower().endswith("schtasks.exe") and seen["argv"][1:] == ["/query", "/v", "/fo", "csv"]
-    assert "shell" not in seen["kw"] and seen["kw"]["timeout"] and seen["kw"]["stdin"] is subprocess.DEVNULL
+    text = ops.run_schtasks()
+    names = [n for ns in ops.TASK_NAMES.values() for n in ns]
+    assert [a[1:] for a, _kw in seen] == [["/query", "/v", "/fo", "csv", "/tn", "\\" + n] for n in names]
+    for argv, kw in seen:
+        assert argv[0].lower().endswith("schtasks.exe") and "shell" not in kw
+        assert kw["timeout"] == ops.SCHTASKS_TIMEOUT and kw["stdin"] is subprocess.DEVNULL
+    assert [t.name for t in ops.parse_tasks(text, "LT-FWD-01")] == ["MoneyLab LT-FWD-01 daily"]
+    assert [t.name for t in ops.parse_tasks(text, "LT-FWD-02")] == ["MoneyLab LT-FWD-02 weekly"]
+
+
+def test_when_no_task_name_answers_the_whole_list_is_read(monkeypatch):
+    if os.name != "nt":
+        return
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv[1:])
+        if "/tn" in argv:
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+        return subprocess.CompletedProcess(argv, 0, (HEADER + "\n").encode("cp949"), b"")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    text = ops.run_schtasks()
+    assert seen[-1] == ["/query", "/v", "/fo", "csv"] and ops.parse_tasks(text, "LT-FWD-02") == []  # no task
     monkeypatch.setattr(ops.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, b"", b"x"))
-    assert ops.run_schtasks() is None
+    assert ops.run_schtasks() is None  # the whole list fails too: not read
+
+
+@pytest.mark.parametrize("fail", ["timeout", "oserror"])
+def test_a_query_that_times_out_or_cannot_start_gives_no_partial_list(monkeypatch, fail):
+    if os.name != "nt":
+        return
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        if len(calls) == 2:
+            if fail == "timeout":
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            raise OSError("cannot start")
+        return subprocess.CompletedProcess(argv, 0, (HEADER + "\n").encode("cp949"), b"")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    assert ops.run_schtasks() is None and len(calls) == 2
+
+
+def test_the_task_names_are_the_studies_tasks():
+    for study, names in ops.TASK_NAMES.items():
+        assert names and all(n.startswith(ops.TASK_PREFIX[study] + " ") for n in names)
 
 
 @pytest.mark.parametrize("text,want", [("2027-01-01 오전 10:10:01", (10, 10)), ("2027-01-01 오후 1:10:01", (13, 10)),
