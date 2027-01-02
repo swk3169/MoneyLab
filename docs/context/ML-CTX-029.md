@@ -4,7 +4,7 @@ DOCUMENT_DATE: 2027-01-02
 STATUS: REFERENCE_SNAPSHOT
 
 CLAIM_LABEL: EXTERNAL_CLAIM / THIRD_PARTY_ANALYSIS
-SOURCE_REFERENCE: 공개 X 기사(bodila @51bodila, 2026-10-14 16:38 UTC 게시, 2027-01-02 로그인 없이 열람)와 기사 안 그림 12장, 기사 아래 공개 답글 3개, 기사가 링크한 Grok Bot 공식 문서(docs.x.ai → docs.grok.com으로 이동, 2026-12-17 갱신본) 6곳, Alpaca 공식 문서 2곳과 Alpaca 포럼 답변 1건, QuantInsti 블로그 사건연구 1편, Signals and Threads 3회분 대본, YouTube 영상 3편의 제목·날짜(대본은 못 봄), AI Street 뉴스레터 1편, Anthropic Claude Opus 5.5 발표 페이지, Optiver 기술 블로그 1편, GitHub 공개 저장소 TauricResearch/TradingAgents(소스), 작성자 Substack 소개 페이지, 저장소 내부 문서(main 8d60e29, 미병합 PR #124 브랜치 agent/live-design-01)
+SOURCE_REFERENCE: 공개 X 기사(bodila @51bodila, 2026-10-14 16:38 UTC 게시, 2027-01-02 로그인 없이 열람)와 기사 안 그림 12장, 기사 아래 공개 답글 3개, 기사가 링크한 Grok Bot 공식 문서(docs.x.ai → docs.grok.com으로 이동, 2026-12-17 갱신본) 6곳, Alpaca 공식 문서 2곳과 Alpaca 포럼 답변 1건, QuantInsti 블로그 사건연구 1편, Signals and Threads 3회분 대본, YouTube 링크 3개(1개는 열리지 않아 2편의 제목·날짜만 확인, 대본은 모두 못 봄), AI Street 뉴스레터 1편, Anthropic Claude Opus 5.5 발표 페이지, Optiver 기술 블로그 1편, GitHub 공개 저장소 TauricResearch/TradingAgents(소스), 작성자 Substack 소개 페이지, 저장소 내부 문서(main 8d60e29, 미병합 PR #124 브랜치 agent/live-design-01)
 
 # ML-CTX-029 — 외부 글 검토: "Jane Street 규칙으로 만든 24시간 AI 매매 데스크(Grok Bot + Opus 5.5)"
 
@@ -32,7 +32,7 @@ SOURCE_REFERENCE: 공개 X 기사(bodila @51bodila, 2026-10-14 16:38 UTC 게시,
 | 7 | "crossed the threshold", "desperate to turn it green", "verification is now the key bottleneck"(Minsky 강연) | 영상 존재·제목·날짜만 확인, 대본 못 봄 | 미확인 |
 | 8 | 공정가치 예측, 여러 시간 지평, "끌 수 있어야", 이상한 날은 사람, 모델 품질 감쇠(Dwarkesh 대담) | 영상(2026-05-21) 존재만 확인. "decay in the quality of models"는 링크 없이 인용됐고 Signals and Threads 22회에는 없음 | 미확인 |
 | 9 | Optiver: Opus 5.5가 "한 데스크의 trading-support 평가에서 기록한 최고 점수" | Anthropic Opus 5.5 발표 페이지(2026-09-22)의 고객 인용에 같은 문장(Optiver AI 엔지니어링 책임자). 같은 회사의 2026-04-27 블로그는 LLM이 시장조성 모의에서 사람 트레이더에 못 미친다고 씀 | 인용 맞음, 매매 성능 근거 아님 |
-| 10 | Grok Bot이 어려운 일을 Opus 5.5로 보낸다, Fable 5.5가 나오면 그대로 더 강해진다 | Grok Bot FAQ: "Grok Bot picks the model for each task", 사용자가 고를 수 없음. Opus 5.5는 비용 예시에만 등장. 게시일 기준 Fable 5.5는 출시되지 않은 소문(Anthropic 발표 페이지에는 Fable 5.1만) | 보장 안 됨 |
+| 10 | Grok Bot이 어려운 일을 Opus 5.5로 보낸다, Fable 5.5가 나오면 그대로 더 강해진다 | Grok Bot FAQ: "Grok Bot picks the model for each task", 사용자가 고를 수 없음. Opus 5.5는 비용 예시에만 등장. 게시일 기준 Fable 5.5의 출시 여부는 확인하지 못함(열람한 Anthropic 발표 페이지에는 Fable 5.1만 나옴) | 보장 안 됨 |
 | 11 | 승인 카드는 그룹 채팅에 안 뜬다, 그룹은 봇 2~6개 | 공식 문서와 일치 | 맞음 |
 | 12 | 루틴·다른 봇이 띄운 승인은 약 10분 뒤 만료 | 현재 문서(2026-12-17 갱신): 루틴·수신 메시지·백그라운드 작업이 띄운 카드는 30분 뒤 만료 | 현재 문서와 다름(게시 당시 값은 미확인) |
 | 13 | 키는 Take over로 붙여 넣는 것이 공식 방법 | 문서: Take over는 SSO·패스키·CAPTCHA용. API 키는 보안 비밀 카드(가려지고 대화 기록·모델에서 제외)로 입력 | 틀림 |
@@ -62,7 +62,7 @@ SOURCE_REFERENCE: 공개 X 기사(bodila @51bodila, 2026-10-14 16:38 UTC 게시,
 
 - 연구의 5일 평균 +1.009%, 표준오차 약 0.20%(t 5.05), 표본 7,404개로 표준오차 × √n을 하면 약 17%다. 표준오차가 군집 보정을 포함한 값이라 이것은 개별 거래의 표준편차가 아니라 "독립 거래로 환산한 변동 크기"다. 10%는 비교를 위한 가정값이다.
 - 기사 비용(편도 0.1%)을 빼면 평균 약 +0.8%. 거래 50건의 표준오차는 약 1.4%(σ 10%)~2.4%(σ 17%)라 t ≈ 0.3~0.6이다. t 2에 필요한 거래 수는 약 625~1,800건이다.
-- 따라서 이 가정 아래에서 "25~50건 모의 거래가 백테스트와 맞으면 소액 실거래"라는 기준은 우위를 가를 민감도가 낮고, 운에 따라 켜질 수 있다. 실제 거래당 변동이 훨씬 작다면 결론이 달라질 수 있다. 기사는 중앙값이 +0.2%라는 점(평균이 소수의 큰 수익에 기댐)도 적지 않는다.
+- 따라서 이 가정 아래에서 "25~50건 모의 거래가 백테스트와 맞으면 소액 실거래"라는 기준은 우위를 가를 민감도가 낮고, 운에 따라 켜질 수 있다. 실제 거래당 변동이 훨씬 작다면 결론이 달라질 수 있다. 기사는 중앙값이 +0.2%라는 점도 적지 않는다. 평균과 중앙값의 차이는 오른쪽으로 치우친 분포를 시사하고 평균이 소수의 큰 수익에 기댈 수 있지만, 1% 절사 평균도 +0.845%라 그렇다고 단정할 수는 없다.
 
 ## 6. MoneyLab과의 대응
 
@@ -93,7 +93,7 @@ SOURCE_REFERENCE: 공개 X 기사(bodila @51bodila, 2026-10-14 16:38 UTC 게시,
 
 ## 8. 확인하지 못한 것
 
-- YouTube 영상 3편의 대본(봇 차단). 2절 1·7·8행의 발언은 영상에서 직접 확인하지 못했다.
+- YouTube 영상 3편의 대본(봇 차단). 2절 1·7·8행의 발언은 영상에서 직접 확인하지 못했다. 링크 3개 중 1개는 열리지 않았고, 그것이 1·7·8행 중 어느 영상인지는 이 문서에 기록하지 못했으므로 해당 행의 영상 존재·날짜 확인도 그만큼 불확실하다.
 - 기사 게시 당시(2026-10) Grok Bot 문서. 지금 문서는 2026-12-17 갱신본이라 10분/30분 차이가 그 사이 바뀐 것일 수 있다.
 - 인용 게시물 속 단축 링크(x.ai/bot/… 공유 봇, t.co가 robots로 막힘). Grok Bot 요금(문서에 가격 없음).
 - Alpaca OTO에서 DAY 진입이 부분 체결로 끝난 경우와 자식 주문의 만료 시점(문서·포럼 모두 답 없음).
