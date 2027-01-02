@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -126,11 +127,28 @@ def test_each_tab_matches_its_reference_html(state: str, tmp_path: Path) -> None
             ref.parent.mkdir(parents=True, exist_ok=True)
             ref.write_bytes(html.encode("utf-8"))
             continue
-    if UPDATE:  # never a silent pass: the update run says it wrote the references instead of comparing
-        pytest.skip(f"MONEYLAB_UPDATE_GOLDEN=1: wrote the references of {state}; review the diff of tests/golden")
         assert ref.is_file(), f"no reference {ref.name}: run the update command in this file's header"
         want = ref.read_bytes().decode("utf-8").replace("\r\n", "\n")  # a CRLF checkout of the reference
         assert html == want, f"{ref.name} differs from the built page: review the change, then update the reference"
+    if UPDATE:  # never a silent pass: the update run says it wrote the references instead of comparing
+        pytest.skip(f"MONEYLAB_UPDATE_GOLDEN=1: wrote the references of {state}; review the diff of tests/golden")
+
+
+def test_a_changed_reference_fails_the_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the comparison really runs: a reference that differs by one character fails
+    gold = tmp_path / "golden"
+    gold.mkdir()
+    for f in GOLDEN.glob("normal_*.html"):
+        (gold / f.name).write_bytes(f.read_bytes())
+    monkeypatch.setattr(sys.modules[__name__], "GOLDEN", gold)
+    test_each_tab_matches_its_reference_html("normal", tmp_path / "ok")
+    ref = gold / "normal_lt1.html"
+    ref.write_bytes(ref.read_bytes().replace(b"</body>", b"x</body>"))
+    with pytest.raises(AssertionError, match="normal_lt1.html differs"):
+        test_each_tab_matches_its_reference_html("normal", tmp_path / "changed")
+    ref.unlink()
+    with pytest.raises(AssertionError, match="no reference normal_lt1.html"):
+        test_each_tab_matches_its_reference_html("normal", tmp_path / "missing")
 
 
 def test_the_same_input_gives_the_same_html(tmp_path: Path) -> None:
