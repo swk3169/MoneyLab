@@ -7,7 +7,9 @@ from moneylab.cli import main
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "moneylab"
 PROVIDER_NEUTRAL = ["scanner", "strategy", "risk", "backtest", "paper", "analytics", "pnl", "sizing", "domain",
-                    "research"]
+                    "research", "live"]
+LIVE_ALLOWED = ("moneylab.backtest.order_rules", "moneylab.backtest.costs", "moneylab.risk.kill_switch",
+                "moneylab.domain", "moneylab.storage.atomic", "moneylab.live")
 
 
 def imported_modules(path: Path) -> set[str]:
@@ -44,6 +46,14 @@ def test_research_layer_imports_no_provider():
 def test_recording_core_is_provider_neutral():
     for f in (SRC / "recording").rglob("*.py"):
         bad = {m for m in imported_modules(f) if m.startswith("moneylab.providers")}
+        assert not bad, f"{f.relative_to(SRC)} imports {bad}"
+
+
+def test_live_layer_imports_only_the_designed_modules():
+    """docs/live_execution_upbit_design.md 4: no providers, recorders, engines, HTTP or execution."""
+    for f in (SRC / "live").rglob("*.py"):
+        own = {m for m in imported_modules(f) if m.startswith("moneylab")}
+        bad = {m for m in own if not any(m == a or m.startswith(a + ".") for a in LIVE_ALLOWED)}
         assert not bad, f"{f.relative_to(SRC)} imports {bad}"
 
 
