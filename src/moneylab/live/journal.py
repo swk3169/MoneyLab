@@ -32,7 +32,16 @@ from pathlib import Path
 from typing import Any
 
 from moneylab.backtest.order_rules import InputError
-from moneylab.live.intent import BUY, EXACT, SELL, StrategyState, require_money, require_qty
+from moneylab.live.intent import (
+    BUY,
+    EXACT,
+    SELL,
+    Decision,
+    StrategyState,
+    decision_key,
+    require_money,
+    require_qty,
+)
 from moneylab.live.kill import OpenFill
 from moneylab.live.limits import DayUsage
 from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes
@@ -104,6 +113,7 @@ class KeyStatus:
     worst_notional: Decimal
     worst_cost: Decimal  # buy: Q x L x (1 + f); sell: 0 (sells reserve only the order count)
     reserve_seq: int
+    version_after_reserve: int = 0  # ledger version right after this reservation (checklist 12)
     released_not_submitted: bool = False
     intent: dict[str, Any] | None = None
     order_id: str | None = None
@@ -282,6 +292,7 @@ def _apply(led: Ledger, r: Record) -> None:
         led.keys[key] = KeyStatus(key, side, _str(p, "day"), require_money(_dec(p, "worst_notional"), "n"),
                                   require_money(_dec(p, "worst_cost"), "c"), r.seq)
         led.version += 1
+        led.keys[key].version_after_reserve = led.version
         return
     s = led.keys.get(key)
     if s is None:
@@ -296,6 +307,9 @@ def _apply(led: Ledger, r: Record) -> None:
             raise JournalError("INTENT twice or after a release")
         if _str(p, "side") != s.side:
             raise JournalError("INTENT side differs from the reservation")
+        if led.version != s.version_after_reserve:  # nothing changed the state between RESERVED and INTENT
+            raise JournalError("INTENT after a state change that followed its reservation")
+        _check_intent(led, key, p)
         s.intent = p
     elif t == SUBMITTED:
         if s.intent is None or s.terminal is not None or s.order_id is not None:
@@ -359,7 +373,8 @@ def _check_progress(s: KeyStatus, p: dict[str, Any]) -> Decimal:
     filled = require_qty(_dec(p, "filled"), "filled")
     quote = require_money(_dec(p, "quote"), "quote")
     fee = require_money(_dec(p, "fee"), "fee")
-    if filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]) or (filled == 0) != (quote == 0):
+    if (filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]) or (filled == 0) != (quote == 0)
+            or (filled == 0 and fee != 0)):
         raise JournalError("fill values out of range")
     if filled > 0:  # execution-price evidence is required for any fill, consistent with the quote (design 4.4)
         prices = []
@@ -373,11 +388,32 @@ def _check_progress(s: KeyStatus, p: dict[str, Any]) -> Decimal:
         if (filled < Decimal(s.progress["filled"]) or quote < Decimal(s.progress["quote"])
                 or fee < Decimal(s.progress["fee"])):
             raise JournalError("cumulative fill went down")
+        if filled == Decimal(s.progress["filled"]) and (
+                quote != Decimal(s.progress["quote"]) or fee != Decimal(s.progress["fee"])
+                or p.get("worst_price") != s.progress.get("worst_price")
+                or p.get("best_price") != s.progress.get("best_price")):
+            raise JournalError("fill values changed without more filled quantity")
         if Decimal(s.progress["filled"]) > 0 and filled > 0:
             if extremes_regress(s.side, Decimal(s.progress["worst_price"]), Decimal(s.progress["best_price"]),
                                 Decimal(p["worst_price"]), Decimal(p["best_price"])):
                 raise JournalError("cumulative execution-price extremes went back")
     return filled
+
+
+def _check_intent(led: Ledger, key: str, p: dict[str, Any]) -> None:
+    """An INTENT is the decision it names: key = decision key, same candidate and market as the journal."""
+    d = p.get("decision")
+    if not isinstance(d, dict):
+        raise JournalError("INTENT without its decision")
+    try:
+        dec = Decision(d["study"], d["candidate"], d["market"], d["record_date"], d["kind"],
+                       Decimal(d["target_weight"]), Decimal(d["ref_price"]), datetime.fromisoformat(d["price_time"]),
+                       d["state_version"])
+        k = decision_key(dec)
+    except (KeyError, TypeError, ValueError, ArithmeticError, InputError) as exc:
+        raise JournalError(f"INTENT decision unreadable: {exc}") from exc
+    if k != key or dec.candidate != led.candidate or dec.market != led.market:
+        raise JournalError("INTENT decision does not match its key, candidate or market")
 
 
 def extremes_regress(side: str, worst0: Decimal, best0: Decimal, worst1: Decimal, best1: Decimal) -> bool:

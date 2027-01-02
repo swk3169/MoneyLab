@@ -384,12 +384,14 @@ def test_balance_and_fee_mismatches_trip(tmp_path: Path) -> None:
 def test_reconcile_reports_all_four_kinds() -> None:
     """Design 4.5: exchange-only (external and key-format), journal-only open, balance, fee."""
     from moneylab.live.journal import Record
+    from moneylab.live.runner import intent_record
 
-    k = "c" * 32
+    intent = _intent_for_tests()
+    k = intent.key
     recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "candidate": "B", "start_cash": "300000"}),
             Record(2, RESERVED, {"key": k, "side": "BUY", "day": "2027-01-05", "at": T0.isoformat(), "worst_notional": "1000",
                                  "worst_cost": "1000.5"}),
-            Record(3, "INTENT", {"key": k, "side": "BUY", "quantity": "0.00001", "limit_price": "100000000"})]
+            Record(3, "INTENT", intent_record(intent))]
     led = derive(recs)
     ext = ExchangeOrder("e1", None, "BUY", D("0.001"), D(1000), "open", D(0), D(0), D(0), None, None)
     stray = ExchangeOrder("e2", "d" * 32, "BUY", D("0.001"), D(1000), "open", D(0), D(0), D(0), None, None)
@@ -1329,3 +1331,190 @@ def test_a_failed_exit_reconciliation_trips(env: Env) -> None:
     env.adapter.add_external_order(None)
     assert env.runner.close() is False
     assert env.runner.kill.latched and HALT in types(env)
+
+
+# --- review 4 regressions ----------------------------------------------------------------------
+
+
+def test_a_reservation_added_during_the_checks_is_caught_before_the_intent(env: Env,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """R4 B1: the state is validated again immediately before INTENT."""
+    import moneylab.live.runner as rn
+
+    real_check = rn.check
+
+    def check(*a: object, **k: object) -> list[str]:
+        env.runner.journal.append(RESERVED, T0, key="f" * 32, side="BUY", day="2027-01-05", worst_notional=D(1),
+                                  worst_cost=D(1), state_version=0)
+        return real_check(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rn, "check", check)
+    out = env.runner.submit(decision())
+    assert out.status == "released_not_submitted" and "state_changed_before_intent" in out.reasons
+    assert not any(c[0] == "place_limit" for c in env.adapter.calls)
+
+
+def test_emergency_cancel_uses_the_verified_id_without_a_listing(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R4 B2: FILL_UPDATE write fails while open_orders() is also down; the cancel by id still goes out."""
+    from moneylab.live.adapter import AdapterError
+
+    d = decision()
+    j = env.runner.journal
+    real_write = j._write
+
+    def write(path: Path, data: bytes) -> None:
+        if b'"type": "FILL_UPDATE"' in data:
+            raise OSError("disk")
+        real_write(path, data)
+
+    def no_list() -> list[object]:
+        raise AdapterError("listing down")
+
+    def first(m: object) -> None:
+        m.fill(key_of(d), D("0.0005"), PRICE)  # type: ignore[attr-defined]
+        monkeypatch.setattr(j, "_write", write)
+        monkeypatch.setattr(env.adapter, "open_orders", no_list)
+
+    env.adapter.on_query = [lambda m: None, first]
+    with pytest.raises(RunStopped):
+        env.runner.submit(d)
+    assert ("cancel", "mock-1") in env.adapter.calls
+
+
+def test_a_later_identity_conflict_voids_the_earlier_verification(tmp_path: Path) -> None:
+    """R4 B3: verified at first, then the same id reports another quantity: no cancel of that id."""
+    from dataclasses import replace
+
+    e = Env(tmp_path, max_watch_total_polls=6)
+    e.runner.start()
+    d = decision()
+
+    def swap(m: object) -> None:
+        oid = e.adapter.order_id_for(key_of(d))
+        e.adapter._orders[oid] = replace(e.adapter._orders[oid], quantity=D("0.0009"))
+
+    e.adapter.on_query = [lambda m: None, swap]
+    out = e.runner.submit(d)
+    assert out.status == "blocked" and key_of(d) not in e.runner._verified
+    assert not any(c[0] == "cancel" for c in e.adapter.calls)
+
+
+def test_replay_refuses_a_completed_intent_that_no_longer_matches_its_key(env: Env) -> None:
+    """R4 B4."""
+    from moneylab.live.journal import JournalError, Record
+
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    assert env.runner.submit(d).status == "terminal"
+    for change in ({"record_date": "2027-01-04"}, {"candidate": "C"}, None):
+        recs = []
+        for r in env.journal().read():
+            if r.type == "INTENT":
+                p = dict(r.payload)
+                if change is None:
+                    p.pop("decision")
+                else:
+                    p["decision"] = {**p["decision"], **change}
+                r = Record(r.seq, r.type, p)
+            recs.append(r)
+        with pytest.raises(JournalError):
+            derive(recs)
+
+
+def test_a_trade_beyond_the_limit_fails_reconciliation(env: Env) -> None:
+    """R4 B5: two trades at 99.8M and 100.2M have the totals of two trades at 100M, but one is above the limit."""
+    from dataclasses import replace
+
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    assert env.runner.submit(d).status == "terminal"
+    oid = env.adapter.order_id_for(key_of(d))
+    (t,) = env.adapter._trades[oid]
+    half, fee = Q / 2, t.fee / 2
+    env.adapter._trades[oid] = [replace(t, quantity=half, price=PRICE - 200000, fee=fee),
+                                replace(t, quantity=half, price=PRICE + 200000, fee=fee)]
+    rec = env.runner._reconcile()
+    assert not rec.ok and any("outside the limit" in r for r in rec.reasons)
+
+
+def test_an_unanswered_emergency_cancel_is_recorded(tmp_path: Path) -> None:
+    """R4 M1."""
+    e = Env(tmp_path, max_watch_total_polls=4)
+    e.runner.start()
+    d = decision()
+    e.adapter.cancel_script = ["timeout"] * 10
+
+    def trip(m: object) -> None:
+        e.adapter.mark = None  # evaluation fails -> kill -> emergency cancel (times out)
+
+    e.adapter.on_query = [lambda m: None, trip]
+    e.runner.submit(d)
+    st = e.journal().ledger().keys[key_of(d)]
+    assert st.cancel_unconfirmed and key_of(d) in e.runner._cancel_unanswered
+
+
+def test_kill_evaluation_continues_while_a_contradictory_order_is_cancelled(tmp_path: Path) -> None:
+    """R4 M2."""
+    from dataclasses import replace
+
+    e = Env(tmp_path, max_watch_total_polls=5)
+    e.runner.start()
+    d = decision()
+    phases: list[str] = []
+    real_eval = e.runner._evaluate
+
+    def evaluate(phase: str, t: object = None) -> list[str]:
+        phases.append(phase)
+        return real_eval(phase, t)  # type: ignore[arg-type]
+
+    e.runner._evaluate = evaluate  # type: ignore[method-assign]
+
+    def swap(m: object) -> None:
+        oid = e.adapter.order_id_for(key_of(d))
+        e.adapter._orders[oid] = replace(e.adapter._orders[oid], quantity=D("0.0009"))
+
+    e.adapter.on_query = [swap]
+    e.runner.submit(d)
+    assert phases.count("monitor") >= 5
+
+
+def test_fill_values_cannot_change_without_more_quantity(env: Env) -> None:
+    """R4 M3, M4: same filled quantity with another quote or other extremes; a fee without a fill."""
+    from moneylab.live.adapter import OPEN, ExchangeOrder
+
+    intent = _intent_for_tests()
+    lp = intent.limit_price
+    o = od.submitted(od.OrderState(intent), "x")
+    q = D("0.0005")
+    o = od.apply_update(o, ExchangeOrder("x", intent.key, intent.side, intent.quantity, lp, OPEN, q, q * (lp - 100),
+                                         D(0), lp - 100, lp - 100))
+    for quote, worst, best in ((q * (lp - 50), lp, lp - 100), (q * (lp - 100), lp - 50, lp - 150)):
+        with pytest.raises(od.StateError):
+            od.apply_update(o, ExchangeOrder("x", intent.key, intent.side, intent.quantity, lp, OPEN, q, quote,
+                                             D(0), worst, best))
+    fresh = od.submitted(od.OrderState(intent), "x")
+    with pytest.raises(od.StateError):
+        od.apply_update(fresh, ExchangeOrder("x", intent.key, intent.side, intent.quantity, lp, OPEN, D(0), D(0),
+                                             D(5), None, None))
+
+
+def test_a_failed_reset_reconciliation_trips(env: Env) -> None:
+    """R4 M5."""
+    env.adapter.add_external_order(None)
+    with pytest.raises(InputError, match="reconciliation"):
+        env.runner.reset("RESET")
+    assert env.runner.kill.latched and HALT in types(env)
+
+
+def test_each_endpoint_counts_its_own_consecutive_failures(tmp_path: Path) -> None:
+    """R4 M6: order lookups succeed while the server clock keeps failing."""
+    e = Env(tmp_path, max_watch_total_polls=4)
+    e.runner.start()
+    e.adapter.hold_cancels = True
+
+    def fail_clock(m: object) -> None:
+        e.adapter.server_time_fails = True  # after the submission went out
+
+    e.adapter.on_query = [fail_clock]
+    e.runner.submit(decision())
+    assert e.runner._err["order"] == 0 and e.runner._err["server"] >= 3 and e.runner._errors >= 3

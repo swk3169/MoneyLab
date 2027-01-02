@@ -115,6 +115,11 @@ def apply_update(order: OrderState, snap: ExchangeOrder) -> OrderState:
         for v in (snap.worst_price, snap.best_price):
             if v is not None:
                 require_money(v, "execution price")
+        if snap.filled == 0 and (snap.quote != 0 or snap.fee != 0):
+            raise InputError("quote or fee without a fill")
+        if snap.filled == order.filled and (snap.quote, snap.fee, snap.worst_price, snap.best_price) != (
+                order.quote, order.fee, order.worst_price, order.best_price):
+            raise InputError("fill values changed without more filled quantity")
         if snap.filled > 0:
             OpenFill(i.side, snap.filled, snap.quote, snap.fee, i.limit_price, snap.worst_price, snap.best_price)
             if order.filled > 0:

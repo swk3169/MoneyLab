@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from moneylab.live.adapter import Balances, ExchangeOrder, Trade, is_decision_key
-from moneylab.live.intent import EXACT
+from moneylab.live.intent import BUY, EXACT
 from moneylab.live.journal import Ledger
 
 KRW_TOLERANCE = Decimal(1)
@@ -98,6 +98,16 @@ def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Ba
             continue
         total_fee = total_qty = total_quote = Decimal(0)
         foreign = False
+        assert s.intent is not None
+        limit = Decimal(s.intent["limit_price"])
+        prices = [t.price for t in trades[oid]]
+        if prices:  # every execution within the limit, and the recorded extremes are the trades' extremes
+            hi, lo = max(prices), min(prices)
+            worst, best = (hi, lo) if s.side == BUY else (lo, hi)
+            beyond = hi > limit if s.side == BUY else lo < limit
+            t_w, t_b = s.terminal.get("worst_price"), s.terminal.get("best_price")
+            if beyond or t_w is None or t_b is None or Decimal(t_w) != worst or Decimal(t_b) != best:
+                reasons.append(f"{FEE}: {k} trade prices outside the limit or not the recorded extremes")
         for t in trades[oid]:
             foreign = foreign or t.order_id != oid
             total_fee = EXACT.add(total_fee, t.fee)

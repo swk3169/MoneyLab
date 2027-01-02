@@ -143,7 +143,8 @@ class LiveRunner:
         self.started = False
         self.stopped = False
         self.orders: dict[str, od.OrderState] = {}
-        self._errors = 0
+        self._errors = 0  # consecutive adapter failures: the worst endpoint's count
+        self._err: dict[str, int] = {}
         self._state_error = False
         self._reconcile_ok = True
         self._verified: set[str] = set()  # keys whose exchange order matched the intent in this run
@@ -200,6 +201,8 @@ class LiveRunner:
         restore = [f"unreleased_halt: {r}" for r in led.halts]
         restore += [f"unclean_previous_run: {r}" for r in led.unclean_runs]
         self._errors = led.errors
+        self._err = {e: led.errors for e in _ENDPOINTS}
+        self._check_records(led)
         try:
             self.journal.append(RUN_STARTED, now, run_id=self.run_id)  # doubles as the write check
         except JournalError as exc:
@@ -208,6 +211,24 @@ class LiveRunner:
         if restore:
             self.kill.restore_latched(restore)
         self._recover()
+
+    def _check_records(self, led: Any) -> None:
+        """Every recorded intent, completed ones too, is the decision it names (design 4.6)."""
+        scope = self.cfg.scope
+        for k, st in led.keys.items():
+            if st.intent is None:
+                continue
+            try:
+                i = intent_from_record(st.intent)
+            except Exception as exc:  # noqa: BLE001
+                raise StartRefused(f"journal intent {k} unreadable: {exc}") from exc
+            if i.key != k or i.decision.candidate != scope.candidate or i.decision.market != scope.market:
+                raise StartRefused(f"journal intent {k} does not match its key or the approved scope")
+
+    def _adapter_result(self, endpoint: str, ok: bool) -> None:
+        """Each endpoint counts its own consecutive failures; a success resets only that endpoint."""
+        self._err[endpoint] = 0 if ok else self._err.get(endpoint, 0) + 1
+        self._errors = max(self._err.values(), default=0)
 
     def _check_fresh_account(self) -> None:
         """First initialisation only on a dedicated account that is exactly the approved start: start cash,
@@ -303,6 +324,9 @@ class LiveRunner:
             violations = check(intent, own, usage, scope.limits, self.cfg.sizing, self.cfg.fee)
             if violations:
                 return self._release_not_submitted(key, violations)
+            led2 = self.journal.ledger()  # checklist 12: validated again immediately before the intent
+            if led2.state(exclude_key=key) != own or led2.usage(day, exclude_key=key) != usage:
+                return self._release_not_submitted(key, ["state_changed_before_intent"])
         except RunStopped:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -359,19 +383,22 @@ class LiveRunner:
             else:
                 snap = self.adapter.get_order(client_key=o.intent.key)
         except AdapterError:
-            self._errors += 1
+            self._adapter_result("order", False)
             snap = None
         else:
-            self._errors = 0
+            self._adapter_result("order", True)
         if snap is None:
             # the order lookup may be inconclusive while the open-order list still shows the order and its fills
             try:
-                for x in self.adapter.open_orders():
-                    if (o.order_id is not None and x.order_id == o.order_id) or (
-                            o.order_id is None and x.client_key == o.intent.key):
-                        return x
+                listed = self.adapter.open_orders()
             except AdapterError:
-                self._errors += 1
+                self._adapter_result("list", False)
+                return None
+            self._adapter_result("list", True)
+            for x in listed:
+                if (o.order_id is not None and x.order_id == o.order_id) or (
+                        o.order_id is None and x.client_key == o.intent.key):
+                    return x
         return snap
 
     def _request_cancel(self, key: str) -> None:
@@ -407,16 +434,40 @@ class LiveRunner:
         except Exception:  # noqa: BLE001 - the journal may be the failing part
             pass
         n = 0
+        done: set[str] = set()
+        for k in sorted(keys):  # verified order ids first: no listing needed (design 4.7 cancel first)
+            known = self.orders.get(k)
+            if known is None or known.terminal or known.order_id is None or k not in self._verified:
+                continue
+            done.add(known.order_id)
+            if self._cancel_one(k, known.order_id):
+                n += 1
         for x in self.adapter.open_orders():
+            if x.order_id in done:
+                continue
             i = intents.get(x.client_key or "")
             if i is None or (x.side, x.quantity, x.limit_price) != (i.side, i.quantity, i.limit_price):
                 continue
             known = self.orders.get(i.key)
             if known is not None and known.order_id is not None and x.order_id != known.order_id:
                 continue
-            self.adapter.cancel(x.order_id)
-            n += 1
+            if self._cancel_one(i.key, x.order_id):
+                n += 1
         return n
+
+    def _cancel_one(self, key: str, order_id: str) -> bool:
+        """An emergency or retry cancel; an unanswered one stays UNKNOWN (sticky, recorded when possible)."""
+        try:
+            self.adapter.cancel(order_id)
+            return True
+        except Exception:  # noqa: BLE001
+            self._cancel_unconfirmed.add(key)
+            self._cancel_unanswered.add(key)
+            try:
+                self.journal.append(CANCEL_REQUESTED, self.clock.now(), key=key, confirmed=False)
+            except Exception:  # noqa: BLE001 - the journal may be the failing part; memory keeps it
+                pass
+            return False
 
     def _retry_cancel_by_key(self, key: str) -> None:
         try:
@@ -463,11 +514,13 @@ class LiveRunner:
                 o = od.apply_update(before, snap)
             except od.StateError as exc:
                 # contradictory evidence: never confirmed terminal; keep cancelling and watching (design 4.4)
+                self._verified.discard(key)  # contradictory identity evidence voids the earlier match
                 if not st.broken:
                     st.broken = True
                     self._state_error = True
                     self._trip([f"order_state_error: {exc}"])
                 self._retry_cancel_by_key(key)
+                self._monitor_only()
                 if snap.terminal:
                     return SubmitOutcome("blocked", key, ("order_state_error",), before)
                 return None
@@ -476,10 +529,12 @@ class LiveRunner:
             if before.order_id is None:
                 self._append(SUBMITTED, key=key, order_id=snap.order_id)
                 st.cancel_now = True  # an unanswered submission found open is cancelled (design 4.4)
-            if not o.terminal and (o.filled, o.quote, o.fee) != (before.filled, before.quote, before.fee):
+            if not o.terminal and (o.filled, o.quote, o.fee, o.worst_price, o.best_price) != (
+                    before.filled, before.quote, before.fee, before.worst_price, before.best_price):
                 self._append(FILL_UPDATE, key=key, **_progress(o))
         elif st.broken:
             self._retry_cancel_by_key(key)
+            self._monitor_only()
             return None
         reasons = self._evaluate(MONITOR)  # also on the terminal update (checklist 5, 6)
         if reasons:
@@ -498,6 +553,12 @@ class LiveRunner:
             self._retry_cancel_by_key(key)
             return SubmitOutcome("blocked", key, ("unresolved_unknown",), o)
         return None
+
+    def _monitor_only(self) -> None:
+        """Kill evaluation while a contradictory order is being cancelled (design 4.7)."""
+        reasons = self._evaluate(MONITOR)
+        if reasons:
+            self._trip(reasons)
 
     def resolve_open(self) -> list[SubmitOutcome]:
         """Try again to confirm every open intent (e.g. an UNKNOWN submission) terminal."""
@@ -586,13 +647,15 @@ class LiveRunner:
         mark = mark_time = None
         try:
             mark, mark_time = self.adapter.mark_price()
+            self._adapter_result("mark", True)
         except AdapterError:
-            self._errors += 1
+            self._adapter_result("mark", False)
         server = None
         try:
             server = self.adapter.server_time()
+            self._adapter_result("server", True)
         except AdapterError:
-            self._errors += 1
+            self._adapter_result("server", False)
         if self._errors != led.errors:
             self.journal.append(ERRORS, now, count=self._errors)
         equity = None
@@ -663,6 +726,7 @@ class LiveRunner:
             raise InputError("reset refused: open or UNKNOWN strategy orders are not confirmed terminal")
         rec = self._reconcile()
         if not rec.ok:
+            self._trip(["reconcile_mismatch", *rec.reasons])  # every mismatch is a halt (design 4.5)
             raise InputError(f"reset refused: reconciliation has not passed: {rec.reasons}")
         for k, s in led.keys.items():
             if s.terminal is not None and not s.released:
@@ -688,6 +752,9 @@ class LiveRunner:
         self.journal.append(RUN_CLEAN_EXIT, self.clock.now(), run_id=self.run_id)
         self.journal.release_lock(self.run_id)
         return True
+
+
+_ENDPOINTS = ("order", "list", "mark", "server")
 
 
 @dataclass
