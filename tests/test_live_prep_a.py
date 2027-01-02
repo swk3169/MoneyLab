@@ -390,16 +390,14 @@ FEE = rd.FeeConfirmation(D("0.0005"), "2027-03-01", rd.FEE_SOURCE_OWNER)
 
 
 def test_best_case_still_not_live_ready() -> None:
-    """Checklist 10: in this scope the adapter and the component reasons always remain."""
+    """Checklist 10: in this scope the adapter reason always remains. PR B implements the four
+    component reasons (mock execution), so only `live_adapter_not_implemented` is left."""
     r = rd.live_readiness(rules(DOC_PUBLIC), FEE, _approval(), _run())
     assert r.status == NOT_LIVE_READY
-    assert rd.ADAPTER in r.reasons
+    assert r.reasons == [rd.ADAPTER]
     for reason in rd.COMPONENT_REASONS:
-        assert reason in r.reasons
-    assert rd.ACCOUNT_FEE not in r.reasons
-    assert rd.RULES_UNCONFIRMED not in r.reasons
-    assert rd.OWNER_APPROVAL not in r.reasons
-    assert set(FIXED_NOT_READY_REASONS) - {rd.ACCOUNT_FEE} <= set(r.reasons)
+        assert reason not in r.reasons
+    assert set(FIXED_NOT_READY_REASONS) - {rd.ACCOUNT_FEE} == set(rd.IMPLEMENTED_COMPONENTS)
 
 
 @pytest.mark.parametrize("bad", [
@@ -428,8 +426,16 @@ def test_approval_mismatch_keeps_owner_reason() -> None:
     assert rd.OWNER_APPROVAL in rd.live_readiness(rules(DOC_PUBLIC), FEE, None, _run()).reasons
 
 
-def test_no_component_is_marked_implemented_in_pr_a() -> None:
-    assert rd.IMPLEMENTED_COMPONENTS == frozenset()
+def test_components_are_marked_implemented_only_by_pr_b() -> None:
+    assert rd.IMPLEMENTED_COMPONENTS == frozenset(rd.COMPONENT_REASONS)
+
+
+@pytest.mark.parametrize("bad", ["2027-01- 5", "2027-1-05", "2027-W01-1", "20270105  ", "2027-01-5 "])
+def test_record_date_must_be_canonical_iso(bad: str) -> None:
+    """Checklist 14: a non-canonical spelling of a date would give the same decision a second key."""
+    with pytest.raises(InputError):
+        decision(record_date=bad)
+    assert it.decision_key(decision()) == it.decision_key(decision(record_date="2027-01-05"))
 
 
 # --- review 1 regressions ----------------------------------------------------------------------

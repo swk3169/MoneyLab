@@ -30,8 +30,14 @@ OWNER_APPROVAL = "owner_approval_missing"
 LIVE_ONLY_REASONS = (RULES_UNCONFIRMED, ADAPTER, OWNER_APPROVAL)
 COMPONENT_REASONS = tuple(r for r in FIXED_NOT_READY_REASONS if r != ACCOUNT_FEE)
 
-# Filled in by the PRs that implement and test each component (design 7, PR B). Empty in PR A.
-IMPLEMENTED_COMPONENTS: frozenset[str] = frozenset()
+# Filled in by the PRs that implement and test each component (design 3, 7). PR B adds the four it
+# implements against the mock adapter; `live_adapter_not_implemented` still keeps the result NOT_LIVE_READY.
+IMPLEMENTED_COMPONENTS: frozenset[str] = frozenset({
+    "partial_fill_not_implemented",  # orders.apply_update + runner watch (test_live_prep_b)
+    "order_state_reconciliation_not_implemented",  # reconcile.reconcile
+    "duplicate_order_prevention_not_implemented",  # decision key, market lock, reservation, INTENT before place
+    "failure_recovery_not_implemented",  # runner start/_recover, run records
+})
 
 
 @dataclass(frozen=True)

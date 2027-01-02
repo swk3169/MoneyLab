@@ -1,0 +1,639 @@
+"""LIVE-PREP-01 PR B: mock execution (docs/live_execution_upbit_design.md 4.2-4.9, 7, 7.1).
+
+Everything runs on `MockUpbitAdapter` and a temporary journal. No network, no key, no real order.
+Checklist numbers (design 7.1) are in the test docstrings.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import socket
+from decimal import Decimal as D
+from pathlib import Path
+
+import pytest
+
+from live_b_helpers import FEE, PRICE, T0, Env, decision, limits, run_config
+from moneylab.backtest.order_rules import InputError
+from moneylab.live import intent as it
+from moneylab.live import orders as od
+from moneylab.live.adapter import (
+    DUPLICATE_REJECT,
+    HIDE,
+    REJECT,
+    TIMEOUT_ACCEPTED,
+    TIMEOUT_LATE,
+    TIMEOUT_LOST,
+    ExchangeOrder,
+    Balances,
+)
+from moneylab.live.journal import (
+    HALT,
+    HALT_RELEASED,
+    RELEASED,
+    RELEASED_NOT_SUBMITTED,
+    RESERVED,
+    RUN_CLEAN_EXIT,
+    RUN_STARTED,
+    Journal,
+    JournalError,
+    derive,
+)
+from moneylab.live.reconcile import JOURNAL_ONLY, reconcile
+from moneylab.live.runner import LiveRunner, RunStopped, StartRefused
+
+Q = D("0.0014")  # the 50% buy from 300,000 KRW at 100,000,000 (limit 100,100,000)
+LIMIT = D("100100000")
+SRC = Path(__file__).resolve().parents[1] / "src" / "moneylab" / "live"
+
+
+def types(env: Env) -> list[str]:
+    return [r.type for r in env.journal().read()]
+
+
+def key_of(d: it.Decision) -> str:
+    return it.decision_key(d)
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    e = Env(tmp_path)
+    e.runner.start()
+    return e
+
+
+def fill_on_query(env: Env, key: str, *steps: tuple[D, D] | None) -> None:
+    """One mock action per get_order call: a fill (qty, price) or nothing (None)."""
+    actions = []
+    for s in steps:
+        if s is None:
+            actions.append(lambda m: None)
+        else:
+            q, p = s
+            actions.append(lambda m, q=q, p=p: m.fill(key, q, p))
+    env.adapter.on_query = actions
+
+
+# --- normal path -------------------------------------------------------------------------------
+
+
+def test_full_fill_buy_updates_the_strategy_balance_once(env: Env) -> None:
+    """Checklist 6, 12: no recomputation on an uncontested submission; the fill enters the balance once."""
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    out = env.runner.submit(d)
+    assert out.status == "terminal" and out.order is not None and out.order.status == od.FILLED
+    led = env.journal().ledger()
+    assert led.cash == D(300000) - Q * PRICE - Q * PRICE * FEE and led.btc == Q
+    assert types(env).count(RESERVED) == 1 and RELEASED in types(env)
+    assert led.busy_keys() == [] and led.open_keys() == []
+    assert env.runner.close() is True
+    assert types(env)[-1] == RUN_CLEAN_EXIT and not env.journal().lock_path.exists()
+
+
+def test_partial_fills_accumulate_and_ttl_cancel_keeps_late_fills(env: Env) -> None:
+    """Design 4.4: partial fills accumulate; at the TTL the rest is cancelled; a late fill during
+    CANCEL_PENDING is counted; the order is open exposure until terminal confirmation."""
+    d = decision()
+    k = key_of(d)
+    env.adapter.hold_cancels = True
+    steps = [(D("0.0004"), PRICE)] + [None] * 59 + [(D("0.0003"), PRICE)]
+    fill_on_query(env, k, *steps)
+    env.adapter.on_query.append(lambda m: m.release_cancels())
+    env.adapter.on_query = [lambda m, a=a: (env.keep_mark_fresh(), a(m)) for a in env.adapter.on_query]
+    out = env.runner.submit(d)
+    assert out.status == "terminal" and out.order is not None
+    assert out.order.status == od.CANCELLED and out.order.filled == D("0.0007")
+    assert env.journal().ledger().btc == D("0.0007")
+    assert ("cancel", env.adapter.order_id_for(k)) in env.adapter.calls
+    assert "CANCEL_REQUESTED" in types(env)
+
+
+def test_apply_update_rejects_impossible_histories() -> None:
+    intent = _any_intent()
+    o = od.submitted(od.OrderState(intent), "x")
+    snap = ExchangeOrder("x", intent.key, intent.side, intent.quantity, intent.limit_price, "open",
+                         D("0.0005"), D("0.0005") * PRICE, D(25), PRICE, PRICE)
+    o = od.apply_update(o, snap)
+    assert o.status == od.PARTIAL
+    with pytest.raises(od.StateError):  # cumulative fill goes down
+        od.apply_update(o, ExchangeOrder("x", intent.key, intent.side, intent.quantity, intent.limit_price, "open",
+                                         D("0.0004"), D("0.0004") * PRICE, D(20), PRICE, PRICE))
+    with pytest.raises(od.StateError):  # beyond the order quantity
+        od.apply_update(o, ExchangeOrder("x", intent.key, intent.side, intent.quantity, intent.limit_price, "open",
+                                         D("0.0015"), D("0.0015") * PRICE, D(75), PRICE, PRICE))
+
+
+def _any_intent() -> it.OrderIntent:
+    res = it.size_intent(decision(), it.StrategyState(D(300000), D(0), D(0), 0), run_config().sizing, T0)
+    assert res.intent is not None
+    return res.intent
+
+
+def test_explicit_rejection_is_terminal_and_releases(env: Env) -> None:
+    env.adapter.place_script = [REJECT]
+    out = env.runner.submit(decision())
+    assert out.status == "rejected" and not env.runner.kill.latched
+    led = env.journal().ledger()
+    assert led.busy_keys() == [] and led.cash == D(300000)
+
+
+# --- duplicate prevention, lock, reservations ----------------------------------------------------
+
+
+def test_second_run_of_the_same_decision_is_refused_even_after_balances_change(env: Env) -> None:
+    """Checklist 2."""
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    assert env.runner.submit(d).status == "terminal"
+    v = env.journal().ledger().version
+    again = decision(version=v)  # same logical decision, new balance state
+    assert key_of(again) == key_of(d)
+    out = env.runner.submit(again)
+    assert out.status == "refused" and out.reasons == ("duplicate_decision",)
+    assert [c for c in env.adapter.calls if c[0] == "place_limit"] == [("place_limit", key_of(d))]
+
+
+def test_a_held_lock_blocks_a_second_run(env: Env) -> None:
+    other = env.new_runner()
+    with pytest.raises(StartRefused, match="lock held"):
+        other.start()
+
+
+def test_refusals_before_the_intent_release_the_reservation(tmp_path: Path) -> None:
+    """Checklist 3: a final-check refusal writes RELEASED_NOT_SUBMITTED; no order is placed."""
+    env = Env(tmp_path, lim=limits(max_order_krw=D(100000)))
+    env.runner.start()
+    out = env.runner.submit(decision())
+    assert out.status == "released_not_submitted" and "max_order_krw" in out.reasons
+    assert types(env)[-1] == RELEASED_NOT_SUBMITTED and env.journal().ledger().busy_keys() == []
+    assert not [c for c in env.adapter.calls if c[0] == "place_limit"]
+
+
+def test_kill_at_submit_releases_and_latches(tmp_path: Path) -> None:
+    """Checklist 3, 5: the submit-time evaluation refuses, releases and latches."""
+    flag = tmp_path / "KILL"
+    e = Env(tmp_path, kill_flag=flag)
+    e.runner.start()
+    flag.write_text("stop", encoding="utf-8")
+    out = e.runner.submit(decision())
+    assert out.status == "released_not_submitted" and any("manual_kill_flag" in r for r in out.reasons)
+    assert e.runner.kill.latched and HALT in types(e)
+    assert not [c for c in e.adapter.calls if c[0] == "place_limit"]
+
+
+def test_reservations_count_in_the_daily_usage() -> None:
+    """Design 4.2: usage = confirmed fills + unreleased reservations; a released one does not count."""
+    from moneylab.live.journal import Record
+
+    recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"}),
+            Record(2, RESERVED, {"key": "a" * 32, "side": "BUY", "day": "2027-01-05", "worst_notional": "140140",
+                                 "worst_cost": "140210.07"}),
+            Record(3, RESERVED, {"key": "b" * 32, "side": "BUY", "day": "2027-01-05", "worst_notional": "50000",
+                                 "worst_cost": "50025"}),
+            Record(4, RELEASED_NOT_SUBMITTED, {"key": "b" * 32, "reasons": ["x"]})]
+    led = derive(recs)
+    u = led.usage("2027-01-05")
+    assert u.buy_reserved_krw == D(140140) and u.orders == 1
+    assert led.state().reserved_buy == D("140210.07")
+    assert led.state(exclude_key="a" * 32).version == led.version - 1
+
+
+def test_expected_version_mismatch_after_reservation_releases(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checklist 12: a state change other than the own reservation refuses the intent; exactly one
+    reservation existed and it is released."""
+    j = env.runner.journal
+    real = j.ledger
+
+    def bumped() -> object:
+        led = real()
+        if RESERVED in [r.type for r in j.read()]:
+            led.cash = led.cash - 1
+        return led
+
+    monkeypatch.setattr(j, "ledger", bumped)
+    out = env.runner.submit(decision())
+    assert out.status == "released_not_submitted" and out.reasons == ("state_changed_after_reservation",)
+    assert types(env).count(RESERVED) == 1 and real().busy_keys() == []
+
+
+def test_competing_decision_made_from_an_older_state_is_stale(env: Env) -> None:
+    """Checklist 1, 11: a second decision made before the first one's fill must be re-decided."""
+    d1 = decision()
+    fill_on_query(env, key_of(d1), (Q, PRICE))
+    env.runner.submit(d1)
+    d2 = decision(kind=it.SELL, w="0.2", record_date="2027-01-06")  # made at version 0
+    out = env.runner.submit(d2)
+    assert out.status == "no_intent" and out.reasons == (it.NO_INTENT_STALE,)
+    assert types(env).count(RESERVED) == 1
+
+
+# --- UNKNOWN -----------------------------------------------------------------------------------
+
+
+def test_lost_submission_stays_unknown_and_blocks_even_after_not_found_and_reset(env: Env) -> None:
+    """Checklist 4: "not found" and a human reset do not resolve an unanswered submission."""
+    env.adapter.place_script = [TIMEOUT_LOST]
+    d = decision()
+    out = env.runner.submit(d)
+    assert out.status == "blocked" and "unresolved_unknown" in out.reasons
+    assert env.runner.kill.latched
+    assert env.runner.resolve_open()[0].status == "blocked"
+    with pytest.raises(InputError, match="UNKNOWN"):
+        env.runner.reset("RESET")
+    nxt = env.runner.submit(decision(record_date="2027-01-06"))
+    assert nxt.status == "refused"
+    assert env.journal().ledger().open_keys() == [key_of(d)]
+
+
+def test_late_arrival_is_found_later_and_then_confirmed(env: Env) -> None:
+    """The reason "not found" is not enough: the request arrives after the first query."""
+    env.adapter.place_script = [TIMEOUT_LATE]
+    env.adapter.query_script = [HIDE]
+    d = decision()
+    assert env.runner.submit(d).status == "blocked"
+    env.keep_mark_fresh()
+    res = env.runner.resolve_open()
+    assert res[0].status == "terminal" and res[0].order is not None and res[0].order.status == od.CANCELLED
+    env.runner.reset("RESET")
+    assert not env.runner.kill.latched and HALT_RELEASED in types(env)
+
+
+def test_duplicate_id_refusal_alone_does_not_resolve_unknown(env: Env) -> None:
+    """Checklist 4: a duplicate-id refusal is not evidence that no order exists."""
+    env.adapter.place_script = [DUPLICATE_REJECT]
+    out = env.runner.submit(decision())
+    assert out.status == "blocked" and env.journal().ledger().open_keys() == [key_of(decision())]
+    assert sum(1 for c in env.adapter.calls if c[0] == "place_limit") == 1  # never resubmitted
+
+
+def test_timeout_but_accepted_is_found_and_watched(env: Env) -> None:
+    env.adapter.place_script = [TIMEOUT_ACCEPTED]
+    d = decision()
+    fill_on_query(env, key_of(d), (Q, PRICE))
+    out = env.runner.submit(d)
+    assert out.status == "terminal" and not env.runner.kill.latched
+
+
+# --- kill during the watch -----------------------------------------------------------------------
+
+
+def test_manual_flag_during_partial_fill_cancels_at_once_and_counts_late_fills(tmp_path: Path) -> None:
+    """Checklist 5, 7: the next watch evaluation trips, cancels the strategy order first, writes the
+    halt; an external order is left alone; a fill after the cancel request is still counted."""
+    flag = tmp_path / "KILL"
+    e = Env(tmp_path, kill_flag=flag)
+    e.runner.start()
+    d = decision()
+    k = key_of(d)
+    e.adapter.hold_cancels = True
+
+    def step1(m: object) -> None:
+        e.adapter.fill(k, D("0.0004"), PRICE)
+        flag.write_text("stop", encoding="utf-8")
+
+    def step2(m: object) -> None:
+        e.adapter.fill(k, D("0.0002"), PRICE)  # late fill after the cancel request
+        e.adapter.release_cancels()
+
+    e.adapter.on_query = [step1, step2]
+    out = e.runner.submit(d)
+    assert e.runner.kill.latched and out.order is not None
+    assert out.order.status == od.CANCELLED and out.order.filled == D("0.0006")
+    calls = [c[0] for c in e.adapter.calls]
+    assert calls.index("cancel_strategy_orders") < len(calls)
+    assert HALT in types(e) and e.clock.slept < e.runner.cfg.order_ttl_s
+    assert e.journal().ledger().btc == D("0.0006")
+
+
+def test_external_orders_are_reported_and_never_cancelled(env: Env) -> None:
+    ext = env.adapter.add_external_order(None)
+    out = env.runner.submit(decision())
+    assert out.status == "refused" and any("external_order" in r for r in out.reasons)
+    assert env.runner.kill.latched
+    assert ("cancel", ext) not in env.adapter.calls
+    assert ext in [o.order_id for o in env.adapter.open_orders()]
+
+
+def test_evaluation_failure_while_watching_trips(env: Env) -> None:
+    """Checklist 5: no mark price during the watch counts as a trip."""
+    d = decision()
+
+    def drop_mark(m: object) -> None:
+        env.adapter.mark = None
+
+    env.adapter.on_query = [drop_mark, lambda m: env.adapter.fill_rest(key_of(d), PRICE)]
+    env.runner.submit(d)
+    assert env.runner.kill.latched and any("mark_unavailable" in r for r in env.runner.kill.reasons)
+
+
+def test_provisional_daily_loss_trips_while_a_buy_is_partly_filled(env: Env) -> None:
+    """Checklist 6: partial buy, then the mark falls: the provisional equity trips the daily stop.
+    After terminal confirmation the fill is in the balance exactly once."""
+    assert env.runner.submit(decision(kind=it.NO_ORDER)).status == "no_intent"
+    d = decision()
+    k = key_of(d)
+
+    def crash(m: object) -> None:  # 0.0010 of 0.0014 filled, then the mark falls 40%
+        env.adapter.fill(k, D("0.0010"), PRICE)
+        env.adapter.mark = (D("60000000"), env.clock.now())
+
+    env.adapter.on_query = [crash]
+    out = env.runner.submit(d)
+    assert env.runner.kill.latched and any(r.startswith("daily_loss") for r in env.runner.kill.reasons)
+    assert out.order is not None and out.order.terminal and out.order.filled == D("0.0010")
+    led = env.journal().ledger()
+    assert led.btc == D("0.0010")
+    assert led.cash == D(300000) - D("0.0010") * PRICE * (1 + FEE)
+
+
+def test_stale_mark_while_watching_trips(env: Env) -> None:
+    d = decision()
+
+    def age(m: object) -> None:
+        env.adapter.mark = (PRICE, env.clock.now() - __import__("datetime").timedelta(seconds=31))
+
+    env.adapter.on_query = [age, lambda m: env.adapter.fill_rest(key_of(d), PRICE)]
+    env.runner.submit(d)
+    assert any(r.startswith("mark_stale") for r in env.runner.kill.reasons)
+
+
+# --- reconciliation ----------------------------------------------------------------------------
+
+
+def test_balance_and_fee_mismatches_trip(tmp_path: Path) -> None:
+    e = Env(tmp_path)
+    e.runner.start()
+    e.adapter.shift_balances(krw=D(-10))
+    out = e.runner.submit(decision())
+    assert out.status == "refused" and any("balance_mismatch" in r for r in out.reasons) and e.runner.kill.latched
+
+    e2 = Env(tmp_path / "b")
+    e2.runner.start()
+    e2.adapter.trade_fee_skew = D("0.01")
+    d = decision()
+    fill_on_query(e2, key_of(d), (Q, PRICE))
+    out2 = e2.runner.submit(d)
+    assert out2.status == "blocked" and e2.runner.kill.latched
+    assert any("fee_mismatch" in r for r in e2.runner.kill.reasons)
+    assert e2.journal().ledger().busy_keys() == [key_of(d)]  # reservation kept until a passing reconcile
+
+
+def test_reconcile_reports_all_four_kinds() -> None:
+    """Design 4.5: exchange-only (external and key-format), journal-only open, balance, fee."""
+    from moneylab.live.journal import Record
+
+    k = "c" * 32
+    recs = [Record(1, "JOURNAL_INIT", {"journal_id": "j", "market": "KRW-BTC", "start_cash": "300000"}),
+            Record(2, RESERVED, {"key": k, "side": "BUY", "day": "2027-01-05", "worst_notional": "1000",
+                                 "worst_cost": "1000.5"}),
+            Record(3, "INTENT", {"key": k, "side": "BUY", "quantity": "0.00001", "limit_price": "100000000"})]
+    led = derive(recs)
+    ext = ExchangeOrder("e1", None, "BUY", D("0.001"), D(1000), "open", D(0), D(0), D(0), None, None)
+    stray = ExchangeOrder("e2", "d" * 32, "BUY", D("0.001"), D(1000), "open", D(0), D(0), D(0), None, None)
+    r = reconcile(led, [ext, stray], Balances(D(299000), D(0)), {}, D("0.0001"), False)
+    text = " ".join(r.reasons)
+    assert "external_order: e1" in text and "unknown_strategy_order: e2" in text
+    assert JOURNAL_ONLY in text and "balance_mismatch" in text
+    assert r.external_orders == ("e1",)
+    # dedicated account: more on the exchange is also a mismatch
+    r2 = reconcile(derive(recs[:1]), [], Balances(D(300002), D(0)), {}, D("0.0001"), True)
+    assert not r2.ok
+
+
+# --- restart and recovery ----------------------------------------------------------------------
+
+
+def _crash(env: Env) -> None:
+    """The process dies: no clean exit, the lock stays; a human checks and removes the lock."""
+    os.unlink(env.journal().lock_path)
+
+
+def test_unclean_previous_run_starts_latched_and_releases_orphan_reservation(env: Env) -> None:
+    """Checklist 3, 8: a reservation without an intent is released on restart; no clean exit -> latched."""
+    j = env.runner.journal
+    j.append(RESERVED, T0, key="e" * 32, side="BUY", day="2027-01-05", worst_notional=D(1000), worst_cost=D("1000.5"),
+             state_version=0)
+    _crash(env)
+    r2 = env.new_runner()
+    r2.start()
+    assert r2.kill.latched and any("unclean_previous_run" in x for x in r2.kill.reasons)
+    led = env.journal().ledger()
+    assert led.busy_keys() == [] and types(env)[-1] in (RELEASED_NOT_SUBMITTED, RUN_STARTED)
+    assert RELEASED_NOT_SUBMITTED in types(env)
+    r2.reset("RESET")
+    assert r2.close()
+    r3 = env.new_runner()
+    r3.start()
+    assert not r3.kill.latched  # the reset released the earlier unclean run
+
+
+def test_restart_recovers_an_open_order_and_restores_day_start_and_peak(env: Env) -> None:
+    """Design 4.6: an INTENT without terminal is confirmed through the exchange before new decisions."""
+    d = decision()
+    env.adapter.place_script = [TIMEOUT_ACCEPTED]
+    env.adapter.query_script = [HIDE]
+    env.runner.submit(d)  # blocked: not found on the first query
+    day_start = env.journal().ledger().day_start
+    assert day_start
+    _crash(env)
+    r2 = env.new_runner()
+    env.keep_mark_fresh()
+    r2.start()
+    led = env.journal().ledger()
+    assert led.open_keys() == [] and led.busy_keys() == []  # found, cancelled, confirmed, released
+    assert led.day_start == day_start and led.peak is not None
+    assert r2.kill.latched  # unreleased halt from the first run
+
+
+def test_halt_record_failure_stops_the_run_but_the_cancel_went_out(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Checklist 7, 8: cancel first; a failed halt record stops the run; restart is blocked while the
+    journal is not writable, and starts latched once it is (no clean exit)."""
+    d = decision()
+    env.adapter.hold_cancels = True
+    j = env.runner.journal
+    real_write = j._write
+
+    def failing(path: Path, data: bytes) -> None:
+        if "_HALT" in path.name or "_RUN_STARTED" in path.name:
+            raise OSError("disk full")
+        real_write(path, data)
+
+    def step(m: object) -> None:
+        env.adapter.fill(key_of(d), D("0.0004"), PRICE)
+        env.adapter.mark = None  # evaluation fails -> trip
+
+    env.adapter.on_query = [step]
+    monkeypatch.setattr(j, "_write", failing)
+    with pytest.raises(RunStopped):
+        env.runner.submit(d)
+    assert any(c[0] == "cancel_strategy_orders" for c in env.adapter.calls)
+    assert env.runner.stopped and env.journal().lock_path.exists()
+    assert env.runner.close() is False
+    _crash(env)
+    r2 = env.new_runner()
+    monkeypatch.setattr(Journal, "_write", lambda self, p, data: failing(p, data))
+    with pytest.raises(StartRefused, match="not writable"):
+        r2.start()
+    monkeypatch.undo()
+    env.adapter.release_cancels()
+    env.adapter.mark = (PRICE, env.clock.now())
+    r3 = env.new_runner()
+    r3.start()
+    assert r3.kill.latched and any("unclean_previous_run" in x for x in r3.kill.reasons)
+
+
+# --- journal continuity and corruption ---------------------------------------------------------
+
+
+def test_journal_continuity(tmp_path: Path) -> None:
+    """Checklist 13: empty journal without an explicit initialisation, a different journal id, or a
+    second initialisation all refuse to start."""
+    e = Env(tmp_path)
+    e.runner.start()
+    assert e.runner.close()
+    with pytest.raises(StartRefused, match="already exists"):
+        e.new_runner(initialize=True).start()
+    with pytest.raises(StartRefused, match="journal id"):
+        e.new_runner(journal_id="journal-other").start()
+    other_path = LiveRunner(Journal(tmp_path / "elsewhere", "KRW-BTC"), e.adapter, run_config(), e.clock)
+    with pytest.raises(StartRefused, match="empty"):
+        other_path.start()
+
+
+@pytest.mark.parametrize("damage", ["garbage", "gap", "foreign"])
+def test_damaged_journal_refuses_to_start(tmp_path: Path, damage: str) -> None:
+    e = Env(tmp_path)
+    e.runner.start()
+    e.runner.close()
+    rd = e.journal().records_dir
+    if damage == "garbage":
+        (rd / "000002_RUN_STARTED.json").write_bytes(b"{not json")
+    elif damage == "gap":
+        os.rename(rd / "000003_RUN_CLEAN_EXIT.json", rd / "000009_RUN_CLEAN_EXIT.json")
+    else:
+        (rd / "notes.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(StartRefused, match="unreadable"):
+        e.new_runner().start()
+
+
+def test_journal_refuses_inconsistent_records(tmp_path: Path) -> None:
+    j = Journal(tmp_path, "KRW-BTC")
+    j.acquire_lock("r")
+    j.append("JOURNAL_INIT", T0, journal_id="j", market="KRW-BTC", start_cash=D(1000))
+    with pytest.raises(JournalError):
+        j.append(RELEASED, T0, key="f" * 32)
+    with pytest.raises(InputError):
+        Journal(tmp_path, "../x")
+
+
+# --- dry-run -----------------------------------------------------------------------------------
+
+
+CONFIG = """
+[rules.min_order_krw]
+value = "5000"
+status = "SYNTHETIC_TEST"
+source = "test"
+[rules.qty_step]
+value = "0.0001"
+status = "SYNTHETIC_TEST"
+source = "test"
+[rules.price_tick]
+value = "1000"
+status = "SYNTHETIC_TEST"
+source = "test"
+[limits]
+max_order_krw = "200000"
+max_daily_krw = "300000"
+max_position_weight = "0.6"
+max_capital_krw = "300000"
+max_orders_per_day = 4
+daily_loss_stop = "-0.05"
+mdd_stop = "0.2"
+[run]
+candidate = "B"
+market = "KRW-BTC"
+start_cash_krw = "300000"
+journal_id = "j1"
+[approval]
+approved_on = "2027-01-01"
+candidate = "B"
+market = "KRW-BTC"
+start_cash_krw = "300000"
+journal_id = "j1"
+[fee]
+rate = "0.0005"
+confirmed_at = "2027-01-01"
+source = "owner_account_screen"
+[sizing]
+slippage = "0.001"
+"""
+
+
+def _dry_inputs(tmp: Path) -> list[str]:
+    dec = {"study": "LT-FWD-01", "candidate": "B", "market": "KRW-BTC", "record_date": "2027-01-05", "kind": "BUY",
+           "target_weight": "0.5", "ref_price": "100000000", "price_time": T0.isoformat(), "state_version": 0}
+    acct = {"cash": "300000", "btc": "0", "state_version": 0, "mark_price": "100000000", "mark_time": T0.isoformat(),
+            "server_time": T0.isoformat()}
+    (tmp / "d.json").write_text(json.dumps(dec), encoding="utf-8")
+    (tmp / "a.json").write_text(json.dumps(acct), encoding="utf-8")
+    (tmp / "c.toml").write_text(CONFIG, encoding="utf-8")
+    return ["--decision", str(tmp / "d.json"), "--account", str(tmp / "a.json"), "--config", str(tmp / "c.toml"),
+            "--now", T0.isoformat()]
+
+
+@pytest.mark.parametrize("simulate", [False, True])
+def test_dry_run_writes_no_file_and_uses_no_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str], simulate: bool) -> None:
+    from moneylab.live import dry_run
+
+    args = _dry_inputs(tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    monkeypatch.chdir(tmp_path)
+
+    def no_net(*a: object, **k: object) -> None:
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(socket, "socket", no_net)
+    monkeypatch.setattr(socket, "create_connection", no_net)
+    assert dry_run.main(args + (["--simulate"] if simulate else [])) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["intent"]["quantity"] == "0.0014" and out["limit_check"] == [] and out["kill_reasons"] == []
+    assert out["live_readiness"]["status"] == "NOT_LIVE_READY"
+    assert "live_adapter_not_implemented" in out["live_readiness"]["reasons"]
+    if simulate:
+        assert out["simulation"]["status"] == "terminal" and out["simulation"]["clean_exit"] is True
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+def test_dry_run_refuses_floats(tmp_path: Path) -> None:
+    from moneylab.live import dry_run
+
+    args = _dry_inputs(tmp_path)
+    (tmp_path / "a.json").write_text('{"cash": 300000.0, "btc": "0"}', encoding="utf-8")
+    with pytest.raises(InputError, match="floats"):
+        dry_run.main(args)
+
+
+# --- scope guards ------------------------------------------------------------------------------
+
+
+def test_live_package_has_no_network_key_or_real_adapter() -> None:
+    """Design 4.8, 5: no network modules, no key reading, no real adapter class."""
+    banned = {"socket", "ssl", "http", "urllib", "requests", "httpx", "moneylab.core.http", "jwt", "hmac"}
+    for f in SRC.rglob("*.py"):
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+                mods.add(node.module.split(".")[0])
+        assert not (mods & banned), f"{f.name} imports {mods & banned}"
+        text = f.read_text(encoding="utf-8")
+        assert "environ" not in text and "getenv" not in text, f"{f.name} reads the environment"
+        assert "UpbitLiveAdapter" not in text.replace("`UpbitLiveAdapter`", "")

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Context, Decimal, Inexact, localcontext
 
 from moneylab.backtest.costs import PRECISION
@@ -80,14 +80,21 @@ def require_money(value: object, name: str) -> Decimal:
     return require_places(value, name, MONEY_PLACES)
 
 
-def _require_date(value: object, name: str) -> str:
+def require_iso_date(value: object, name: str) -> str:
+    """Canonical YYYY-MM-DD only (checklist 14): `%d` also accepts ' 5', which would give the same
+    decision a second key, so the parsed date must print back to exactly the input."""
     if not isinstance(value, str) or len(value) != 10:
         raise InputError(f"{name} must be YYYY-MM-DD")
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        parsed = date.fromisoformat(value)
     except ValueError as exc:
         raise InputError(f"{name} must be YYYY-MM-DD") from exc
+    if parsed.isoformat() != value:
+        raise InputError(f"{name} must be canonical YYYY-MM-DD, got {value!r}")
     return value
+
+
+_require_date = require_iso_date
 
 
 def _require_text(value: object, name: str) -> str:

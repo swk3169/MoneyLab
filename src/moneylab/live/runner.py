@@ -1,0 +1,523 @@
+"""Mock-execution runner: the submission sequence, open-order watch, recovery and reset (design 4.2-4.7).
+
+    start:  approval scope -> market lock -> read journal (unreadable: refuse) -> continuity
+            (JOURNAL_INIT, journal id) -> RUN_STARTED (cannot write: refuse) -> restore latch (unreleased
+            halt, unclean previous run) -> recover open intents -> reconcile
+    submit: latched? -> duplicate key? -> market busy? -> reconcile -> size inside the lock -> RESERVED ->
+            expected-version check -> kill evaluation (submit) -> final limit check -> INTENT -> place
+            (the adapter gets the intent rebuilt from the INTENT record) -> watch -> TERMINAL -> reconcile
+            -> RELEASED
+
+Every refusal between RESERVED and INTENT writes RELEASED_NOT_SUBMITTED. A submission without an answer is
+UNKNOWN: it is resolved only by finding its order and confirming it terminal; "not found", a duplicate-id
+refusal or a reset never resolve it. Only the adapter interface is used; in this scope the adapter is
+`MockUpbitAdapter`. Nothing here reaches a network.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, Protocol
+
+from moneylab.backtest.order_rules import InputError
+from moneylab.live import orders as od
+from moneylab.live.adapter import AdapterError, AdapterRejected, AdapterTimeout, ExchangeAdapter, ExchangeOrder
+from moneylab.live.intent import (
+    BUY,
+    Decision,
+    FeeConfirmation,
+    OrderIntent,
+    SizingConfig,
+    decision_key,
+    require_aware,
+    size_intent,
+)
+from moneylab.live.journal import (
+    CANCEL_REQUESTED,
+    DAY_START,
+    ERRORS,
+    HALT,
+    HALT_RELEASED,
+    INTENT,
+    JOURNAL_INIT,
+    PEAK,
+    RELEASED,
+    RELEASED_NOT_SUBMITTED,
+    RESERVED,
+    RUN_CLEAN_EXIT,
+    RUN_STARTED,
+    SUBMIT_UNKNOWN,
+    SUBMITTED,
+    TERMINAL,
+    Journal,
+    JournalError,
+    LockHeld,
+)
+from moneylab.live.kill import MONITOR, SUBMIT, KillConfig, KillInputs, LiveKill, evaluate, provisional_equity
+from moneylab.live.limits import Approval, RunScope, approval_mismatches, check
+from moneylab.live.reconcile import Reconciliation, reconcile
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+    def sleep(self, seconds: float) -> None: ...
+
+
+class StartRefused(Exception):
+    """The run does not start (no decisions are accepted)."""
+
+
+class RunStopped(Exception):
+    """A halt record could not be written: the run stops and keeps its lock (design 4.7 step 4)."""
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    scope: RunScope
+    approval: Approval | None
+    sizing: SizingConfig
+    fee: FeeConfirmation | None
+    kill: KillConfig
+    order_ttl_s: int = 600
+    kill_poll_s: int = 10
+    max_watch_polls: int = 360
+    dedicated_account: bool = False
+    initialize: bool = False  # first start of a new journal (design checklist 13)
+
+    def __post_init__(self) -> None:
+        for name in ("order_ttl_s", "kill_poll_s", "max_watch_polls"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise InputError(f"{name} must be an int > 0")
+        if self.kill.daily_loss_stop < self.scope.limits.daily_loss_stop or self.kill.mdd_stop > self.scope.limits.mdd_stop:
+            raise InputError("kill stops must be at least as strict as the run limits")
+
+
+@dataclass(frozen=True)
+class SubmitOutcome:
+    status: str  # no_intent | refused | released_not_submitted | terminal | rejected | blocked
+    key: str | None
+    reasons: tuple[str, ...] = ()
+    order: od.OrderState | None = None
+
+
+def intent_record(i: OrderIntent) -> dict[str, Any]:
+    d = i.decision
+    return dict(key=i.key, side=i.side, quantity=i.quantity, limit_price=i.limit_price,
+                worst_notional=i.worst_notional, worst_fee=i.worst_fee, fee_rate=i.fee_rate,
+                state_version=i.state_version, created_at=i.created_at.isoformat(),
+                decision=dict(study=d.study, candidate=d.candidate, market=d.market, record_date=d.record_date,
+                              kind=d.kind, target_weight=str(d.target_weight), ref_price=str(d.ref_price),
+                              price_time=d.price_time.isoformat(), state_version=d.state_version))
+
+
+def intent_from_record(p: dict[str, Any]) -> OrderIntent:
+    """The intent exactly as recorded; the adapter only ever gets these values (design 4.2)."""
+    d = p["decision"]
+    dec = Decision(d["study"], d["candidate"], d["market"], d["record_date"], d["kind"], Decimal(d["target_weight"]),
+                   Decimal(d["ref_price"]), datetime.fromisoformat(d["price_time"]), d["state_version"])
+    i = OrderIntent(p["key"], dec, p["side"], Decimal(p["quantity"]), Decimal(p["limit_price"]),
+                    Decimal(p["worst_notional"]), Decimal(p["worst_fee"]), Decimal(p["fee_rate"]),
+                    p["state_version"], datetime.fromisoformat(p["created_at"]))
+    if i.key != decision_key(dec):
+        raise JournalError("INTENT key does not match its decision")
+    return i
+
+
+class LiveRunner:
+    def __init__(self, journal: Journal, adapter: ExchangeAdapter, cfg: RunConfig, clock: Clock,
+                 run_id: str | None = None) -> None:
+        self.journal = journal
+        self.adapter = adapter
+        self.cfg = cfg
+        self.clock = clock
+        self.run_id = run_id or uuid.uuid4().hex
+        self.kill = LiveKill(self._cancel_strategy_orders, self._record_halt)
+        self.started = False
+        self.stopped = False
+        self.orders: dict[str, od.OrderState] = {}
+        self._errors = 0
+        self._state_error = False
+        self._reconcile_ok = True
+        self.last_reconciliation: Reconciliation | None = None
+
+    # ---- start ---------------------------------------------------------------------------------
+    def start(self) -> None:
+        mism = approval_mismatches(self.cfg.approval, self.cfg.scope)
+        if mism:
+            raise StartRefused(f"outside the owner approval: {mism}")
+        if self.cfg.scope.market != self.journal.market:
+            raise StartRefused("run market and journal market differ")
+        try:
+            self.journal.acquire_lock(self.run_id)
+        except (LockHeld, JournalError) as exc:
+            raise StartRefused(str(exc)) from exc
+        try:
+            self._start_locked()
+        except StartRefused:
+            if not self.started:
+                self.journal.release_lock(self.run_id)
+            raise
+
+    def _start_locked(self) -> None:
+        now = self.clock.now()
+        try:
+            records = self.journal.read()
+            led = self.journal.ledger()
+        except JournalError as exc:
+            raise StartRefused(f"journal unreadable: {exc}") from exc
+        scope = self.cfg.scope
+        if not records:
+            if not self.cfg.initialize:
+                raise StartRefused("journal is empty and this run is not the first initialisation")
+            try:
+                self.journal.append(JOURNAL_INIT, now, journal_id=scope.journal_id, market=scope.market,
+                                    candidate=scope.candidate, start_cash=scope.start_cash_krw)
+            except JournalError as exc:
+                raise StartRefused(f"journal not writable: {exc}") from exc
+            led = self.journal.ledger()
+        else:
+            if self.cfg.initialize:
+                raise StartRefused("initialisation requested but the journal already exists")
+            if led.journal_id != scope.journal_id or led.market != scope.market:
+                raise StartRefused("journal id or market differs from the approved journal")
+            if led.start_cash != scope.start_cash_krw:
+                raise StartRefused("journal start cash differs from the run")
+        restore = [f"unreleased_halt: {r}" for r in led.halts]
+        restore += [f"unclean_previous_run: {r}" for r in led.unclean_runs]
+        self._errors = led.errors
+        try:
+            self.journal.append(RUN_STARTED, now, run_id=self.run_id)  # doubles as the write check
+        except JournalError as exc:
+            raise StartRefused(f"journal not writable: {exc}") from exc
+        self.started = True
+        if restore:
+            self.kill.restore_latched(restore)
+        self._recover()
+
+    def _recover(self) -> None:
+        now = self.clock.now()
+        led = self.journal.ledger()
+        for k, s in led.keys.items():
+            if s.busy and s.intent is None:
+                self._append(RELEASED_NOT_SUBMITTED, now, key=k, reasons=["restart_without_intent"])
+        for k in led.open_keys():
+            s = led.keys[k]
+            assert s.intent is not None
+            o = od.OrderState(intent_from_record(s.intent))
+            if s.order_id is not None:
+                o = od.submitted(o, s.order_id)
+            else:
+                o = od.unknown(o)  # INTENT without SUBMITTED: the request may have gone out
+            if s.cancel_requested:
+                o = od.cancel_pending(o)
+            self.orders[k] = o
+            self._watch(k, cancel_now=True)
+        led = self.journal.ledger()
+        for k, s in led.keys.items():
+            if s.terminal is not None and not s.released:
+                self._release_after_terminal(k)
+        rec = self._reconcile()
+        if not rec.ok:
+            self._trip(["reconcile_mismatch", *rec.reasons])
+
+    # ---- submission ----------------------------------------------------------------------------
+    def submit(self, decision: Decision) -> SubmitOutcome:
+        if not self.started or self.stopped:
+            raise InputError("the run is not started or has stopped")
+        if not isinstance(decision, Decision):
+            raise InputError("decision must be a Decision")
+        key = decision_key(decision)
+        scope = self.cfg.scope
+        if decision.market != scope.market or decision.candidate != scope.candidate:
+            return SubmitOutcome("refused", key, ("decision_outside_run_scope",))
+        if self.kill.latched:
+            return SubmitOutcome("refused", key, ("halted", *self.kill.reasons))
+        led = self.journal.ledger()
+        if key in led.keys:
+            return SubmitOutcome("refused", key, ("duplicate_decision",))
+        if led.busy_keys():
+            return SubmitOutcome("refused", key, ("market_busy",))
+        rec = self._reconcile()
+        if not rec.ok:
+            self._trip(["reconcile_mismatch", *rec.reasons])
+            return SubmitOutcome("refused", key, ("reconcile_mismatch", *rec.reasons))
+        now = self.clock.now()
+        state = led.state()
+        res = size_intent(decision, state, self.cfg.sizing, now)
+        if res.intent is None:
+            return SubmitOutcome("no_intent", key, (res.reason or "",))
+        intent = res.intent
+        day = require_aware(now, "now").date().isoformat()
+        try:
+            self.journal.append(RESERVED, now, key=key, side=intent.side, day=day,
+                                worst_notional=intent.worst_notional,
+                                worst_cost=intent.worst_cost if intent.side == BUY else Decimal(0),
+                                state_version=state.version)
+        except JournalError as exc:
+            self._trip([f"journal_write_failed: {exc}"])
+            return SubmitOutcome("blocked", key, ("journal_write_failed",))
+        led = self.journal.ledger()
+        own = led.state(exclude_key=key)
+        usage = led.usage(day, exclude_key=key)
+        if own != state:  # checklist 12: own reservation is the only expected change
+            return self._release_not_submitted(key, ["state_changed_after_reservation"])
+        reasons = self._evaluate(SUBMIT, decision.price_time)
+        if reasons:
+            out = self._release_not_submitted(key, reasons)
+            self._trip(reasons)
+            return out
+        violations = check(intent, own, usage, scope.limits, self.cfg.sizing, self.cfg.fee)
+        if violations:
+            return self._release_not_submitted(key, violations)
+        try:
+            rec_i = self.journal.append(INTENT, self.clock.now(), **intent_record(intent))
+            sent = intent_from_record(rec_i.payload)
+        except JournalError as exc:
+            out = self._release_not_submitted(key, [f"intent_record_failed: {exc}"])
+            self._trip(["intent_record_failed"])
+            return out
+        order = od.OrderState(sent)
+        self.orders[key] = order
+        try:
+            oid = self.adapter.place_limit(sent)
+        except AdapterRejected as exc:
+            if not exc.duplicate:
+                self.orders[key] = od.rejected(order)
+                return self._finalize(key, status_name="rejected")
+            return self._submission_unknown(key, f"duplicate_refusal: {exc}")
+        except (AdapterTimeout, AdapterError) as exc:
+            return self._submission_unknown(key, f"{type(exc).__name__}: {exc}")
+        self._append(SUBMITTED, self.clock.now(), key=key, order_id=oid)
+        self.orders[key] = od.submitted(order, oid)
+        return self._watch(key)
+
+    def _submission_unknown(self, key: str, why: str) -> SubmitOutcome:
+        self._append(SUBMIT_UNKNOWN, self.clock.now(), key=key, why=why)
+        self.orders[key] = od.unknown(self.orders[key])
+        return self._watch(key)
+
+    def _release_not_submitted(self, key: str, reasons: list[str]) -> SubmitOutcome:
+        try:
+            self.journal.append(RELEASED_NOT_SUBMITTED, self.clock.now(), key=key, reasons=list(reasons))
+        except JournalError as exc:
+            self._trip([f"journal_write_failed: {exc}"])
+            return SubmitOutcome("blocked", key, tuple(reasons))
+        return SubmitOutcome("released_not_submitted", key, tuple(reasons))
+
+    # ---- watching an open order ----------------------------------------------------------------
+    def _query(self, o: od.OrderState) -> ExchangeOrder | None:
+        """The order as the exchange reports it; None when it was not found or the query failed."""
+        try:
+            if o.order_id is not None:
+                snap = self.adapter.get_order(order_id=o.order_id)
+            else:
+                snap = self.adapter.get_order(client_key=o.intent.key)
+        except AdapterError:
+            self._errors += 1
+            return None
+        self._errors = 0
+        return snap
+
+    def _request_cancel(self, key: str) -> None:
+        o = self.orders[key]
+        if o.order_id is None or o.cancel_requested or o.terminal:
+            return
+        try:
+            self.adapter.cancel(o.order_id)
+        except AdapterError:
+            self._errors += 1  # no answer: retried on the next poll, the order stays open exposure
+            return
+        self.orders[key] = od.cancel_pending(o)
+        self._append(CANCEL_REQUESTED, self.clock.now(), key=key)
+
+    def _watch(self, key: str, cancel_now: bool = False) -> SubmitOutcome:
+        polls = 0
+        while True:
+            polls += 1
+            o = self.orders[key]
+            deadline = o.intent.created_at + timedelta(seconds=self.cfg.order_ttl_s)
+            if cancel_now or self.kill.latched or self.clock.now() >= deadline:
+                self._request_cancel(key)
+            snap = self._query(self.orders[key])
+            if snap is not None:
+                was_unknown = self.orders[key].order_id is None
+                try:
+                    o = od.apply_update(self.orders[key], snap)
+                except od.StateError as exc:
+                    self._state_error = True
+                    self._trip([f"order_state_error: {exc}"])
+                    return SubmitOutcome("blocked", key, ("order_state_error",), self.orders[key])
+                if was_unknown:
+                    self._append(SUBMITTED, self.clock.now(), key=key, order_id=snap.order_id)
+                self.orders[key] = o
+                if o.terminal:
+                    return self._finalize(key)
+            reasons = self._evaluate(MONITOR)
+            if reasons:
+                self._trip(reasons)
+            o = self.orders[key]
+            if o.order_id is None and snap is None:
+                # UNKNOWN and not found: "not found" resolves nothing (design 4.4)
+                self._trip([f"unresolved_unknown: {key}"])
+                return SubmitOutcome("blocked", key, ("unresolved_unknown",), o)
+            if polls >= self.cfg.max_watch_polls:
+                self._trip([f"watch_exhausted: {key}"])
+                return SubmitOutcome("blocked", key, ("not_confirmed_terminal",), o)
+            self.clock.sleep(self.cfg.kill_poll_s)
+
+    def resolve_open(self) -> list[SubmitOutcome]:
+        """Try again to confirm every open intent (e.g. an UNKNOWN submission) terminal."""
+        out = []
+        for k in self.journal.ledger().open_keys():
+            out.append(self._watch(k, cancel_now=True))
+        led = self.journal.ledger()
+        for k, s in led.keys.items():
+            if s.terminal is not None and not s.released:
+                self._release_after_terminal(k)
+        return out
+
+    def _finalize(self, key: str, status_name: str = "terminal") -> SubmitOutcome:
+        o = self.orders[key]
+        self._append(TERMINAL, self.clock.now(), key=key, order_id=o.order_id or "", status=o.status,
+                     filled=o.filled, quote=o.quote, fee=o.fee,
+                     worst_price=None if o.worst_price is None else str(o.worst_price),
+                     best_price=None if o.best_price is None else str(o.best_price))
+        if self._release_after_terminal(key):
+            return SubmitOutcome(status_name, key, (), o)
+        return SubmitOutcome("blocked", key, ("reconcile_mismatch",), o)
+
+    def _release_after_terminal(self, key: str) -> bool:
+        rec = self._reconcile()
+        if not rec.ok:
+            self._trip(["reconcile_mismatch", *rec.reasons])
+            return False
+        self._append(RELEASED, self.clock.now(), key=key)
+        return True
+
+    # ---- reconciliation, evaluation, trip ------------------------------------------------------
+    def _reconcile(self) -> Reconciliation:
+        led = self.journal.ledger()
+        try:
+            open_orders = self.adapter.open_orders()
+            balances = self.adapter.balances()
+            trades = {}
+            for s in led.keys.values():
+                if s.terminal is not None and not s.released and s.order_id:
+                    trades[s.order_id] = self.adapter.trades(s.order_id)
+        except AdapterError as exc:
+            rec = Reconciliation((f"reconcile_unavailable: {type(exc).__name__}",), ())
+        else:
+            step = self.cfg.sizing.rules.qty_step.value  # type: ignore[union-attr]
+            assert step is not None
+            rec = reconcile(led, open_orders, balances, trades, step, self.cfg.dedicated_account)
+        self._reconcile_ok = rec.ok
+        self.last_reconciliation = rec
+        return rec
+
+    def _evaluate(self, phase: str, decision_price_time: datetime | None = None) -> list[str]:
+        try:
+            return self._evaluate_inner(phase, decision_price_time)
+        except Exception as exc:  # noqa: BLE001 - an evaluation that cannot run is a trip
+            return [f"evaluation_failed: {type(exc).__name__}"]
+
+    def _evaluate_inner(self, phase: str, decision_price_time: datetime | None) -> list[str]:
+        now = self.clock.now()
+        led = self.journal.ledger()
+        state = led.state()
+        fills = [o.open_fill() for k, o in self.orders.items() if k in led.open_keys() and o.filled > 0]
+        mark = mark_time = None
+        try:
+            mark, mark_time = self.adapter.mark_price()
+        except AdapterError:
+            self._errors += 1
+        server = None
+        try:
+            server = self.adapter.server_time()
+        except AdapterError:
+            self._errors += 1
+        if self._errors != led.errors:
+            self.journal.append(ERRORS, now, count=self._errors)
+        equity = None
+        if mark is not None and mark_time is not None:
+            age = (require_aware(now, "now") - require_aware(mark_time, "mark_time")).total_seconds()
+            if 0 - self.cfg.kill.max_clock_skew_s <= age < self.cfg.kill.mark_max_age_s:
+                equity = provisional_equity(state, fills, mark)
+        day = require_aware(now, "now").date().isoformat()
+        day0 = led.day_start.get(day)
+        peak = led.peak
+        if equity is not None:
+            if day0 is None:
+                self.journal.append(DAY_START, now, day=day, equity=equity)
+                day0 = equity
+            if peak is None or equity > peak:
+                self.journal.append(PEAK, now, equity=equity)
+                peak = equity
+        base = day0 if day0 is not None else (peak if peak is not None else Decimal(1))
+        unknown = any(s.unknown for s in led.keys.values() if s.open)
+        inputs = KillInputs(phase, now, state, fills, mark, mark_time, base, peak if peak is not None else base,
+                            self._errors, self._reconcile_ok, self._state_error, unknown, server,
+                            decision_price_time)
+        return evaluate(self.cfg.kill, inputs)
+
+    def _cancel_strategy_orders(self) -> None:
+        led = self.journal.ledger()
+        keys = led.open_keys()
+        self.adapter.cancel_strategy_orders(keys)
+        for k in keys:
+            if k in self.orders:
+                self.orders[k] = od.cancel_pending(self.orders[k])
+
+    def _record_halt(self, reasons: list[str]) -> None:
+        self.journal.append(HALT, self.clock.now(), reasons=list(reasons))
+
+    def _trip(self, reasons: list[str]) -> None:
+        outcome = self.kill.trip(reasons)
+        if outcome.stop_required:
+            self.stopped = True
+            raise RunStopped(f"halt record not written: {outcome.errors}")
+
+    def _append(self, type_: str, at: datetime, **fields: Any) -> None:
+        try:
+            self.journal.append(type_, at, **fields)
+        except JournalError as exc:
+            self._trip([f"journal_write_failed: {type_}: {exc}"])
+            raise RunStopped(f"journal write failed: {type_}") from exc
+
+    # ---- human reset and clean exit ------------------------------------------------------------
+    def reset(self, confirm: str) -> None:
+        """Human release: all strategy orders confirmed terminal, reconciliation passes, then HALT_RELEASED."""
+        if confirm != "RESET":
+            raise InputError("reset requires confirm='RESET'")
+        if self.stopped:
+            raise InputError("the run has stopped; restart it")
+        led = self.journal.ledger()
+        if led.open_keys():
+            raise InputError("reset refused: open or UNKNOWN strategy orders are not confirmed terminal")
+        rec = self._reconcile()
+        if not rec.ok:
+            raise InputError(f"reset refused: reconciliation has not passed: {rec.reasons}")
+        for k, s in led.keys.items():
+            if s.terminal is not None and not s.released:
+                self.journal.append(RELEASED, self.clock.now(), key=k)
+        self.journal.append(HALT_RELEASED, self.clock.now(), run_id=self.run_id)
+        self.kill.reset("RESET", orders_terminal=True, reconcile_ok=True)
+        self._state_error = False
+
+    def close(self) -> bool:
+        """Clean exit: no open or busy strategy order and a passing reconciliation. Returns whether it was written."""
+        if self.stopped or not self.started:
+            return False
+        led = self.journal.ledger()
+        if led.open_keys() or led.busy_keys():
+            return False
+        if not self._reconcile().ok:
+            return False
+        self.journal.append(RUN_CLEAN_EXIT, self.clock.now(), run_id=self.run_id)
+        self.journal.release_lock(self.run_id)
+        self.started = False
+        return True
