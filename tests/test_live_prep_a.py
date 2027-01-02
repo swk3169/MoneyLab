@@ -163,7 +163,7 @@ def usage(confirmed: str = "0", reserved: str = "0", orders: int = 0) -> lm.DayU
 
 
 def test_final_order_passes_inside_limits() -> None:
-    assert lm.check(_intent(w="0.5"), state(), usage(), limits(), D("0.0005")) == []
+    assert lm.check(_intent(w="0.5"), state(), usage(), limits()) == []
 
 
 @pytest.mark.parametrize("kw,use,expected", [
@@ -173,22 +173,22 @@ def test_final_order_passes_inside_limits() -> None:
     ({}, usage(orders=4), "max_orders_per_day"),
 ])
 def test_each_limit_is_reported(kw: dict[str, object], use: lm.DayUsage, expected: str) -> None:
-    out = lm.check(_intent(w="0.5"), state(), use, limits(**kw), D("0.0005"))
+    out = lm.check(_intent(w="0.5"), state(), use, limits(**kw))
     assert expected in out
 
 
 def test_cash_and_stale_intent_are_reported() -> None:
     i = _intent(w="0.5")
-    assert "cash" in lm.check(i, state(reserved="200000"), usage(), limits(), D("0.0005"))
-    assert "stale_intent" in lm.check(i, state(version=8), usage(), limits(), D("0.0005"))
+    assert "cash" in lm.check(i, state(reserved="200000"), usage(), limits())
+    assert "stale_intent" in lm.check(i, state(version=8), usage(), limits())
 
 
 def test_sells_have_no_amount_limits() -> None:
     st = state(cash="0", btc="0.003")
     r = it.size_intent(decision(it.SELL, w="0"), st, cfg(), NOW)
     assert r.intent is not None and r.intent.worst_notional > D(200000)
-    assert lm.check(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000)), D("0.0005")) == []
-    assert lm.check(r.intent, state(cash="0", btc="0.001"), usage(), limits(), D("0.0005")) == ["exceeds_holding"]
+    assert lm.check(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000))) == []
+    assert lm.check(r.intent, state(cash="0", btc="0.001"), usage(), limits()) == ["exceeds_holding"]
 
 
 def test_limits_only_tighten_while_running() -> None:
@@ -284,7 +284,7 @@ def test_manual_kill_flag_trips_in_both_phases(tmp_path: Path) -> None:
 
 def test_partial_buy_then_price_drop_trips_daily_loss() -> None:
     """Checklist 6: the provisional valuation sees a partly filled buy falling."""
-    fill = kl.OpenFill(it.BUY, D("0.0015"), D(150000), D(75), D(100100000), D(100000000))
+    fill = kl.OpenFill(it.BUY, D("0.0015"), D(150000), D(75), D(100100000), D(100000000), D(100000000))
     assert kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(100000000))) == []
     out = kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(89000000)))
     assert any(r.startswith("daily_loss") for r in out), out
@@ -294,15 +294,15 @@ def test_partial_buy_then_price_drop_trips_daily_loss() -> None:
 
 def test_provisional_equity_counts_fills_once() -> None:
     st = state(cash="300000")
-    fill = kl.OpenFill(it.BUY, D("0.001"), D(100000), D(50), D(100100000), D(100000000))
+    fill = kl.OpenFill(it.BUY, D("0.001"), D(100000), D(50), D(100100000), D(100000000), D(100000000))
     assert kl.provisional_equity(st, (fill,), D(100000000)) == D(300000) - D(50)
-    sell = kl.OpenFill(it.SELL, D("0.001"), D(99000), D(50), D(99000000), D(99000000))
+    sell = kl.OpenFill(it.SELL, D("0.001"), D(99000), D(50), D(99000000), D(99000000), D(99000000))
     st2 = state(cash="0", btc="0.001")
     assert kl.provisional_equity(st2, (sell,), D(100000000)) == D(99000) - D(50)
 
 
 def test_fill_outside_limit_trips() -> None:
-    bad = kl.OpenFill(it.BUY, D("0.001"), D(101000), D(0), D(100100000), D(101000000))  # avg 101,000,000 > limit
+    bad = kl.OpenFill(it.BUY, D("0.001"), D(101000), D(0), D(100100000), D(101000000), D(101000000))  # avg 101,000,000 > limit
     assert "fill_outside_limit" in kl.evaluate(KCFG, kin(open_fills=(bad,)))
 
 
@@ -439,9 +439,9 @@ def test_intent_carries_its_creation_time() -> None:
 def test_tiny_positive_target_never_liquidates_everything() -> None:
     """Checklist 9: only w = 0 sells the whole holding, whatever the rounding."""
     st = state(cash="0", btc="0.0012")
-    r = it.size_intent(decision(it.SELL, w="1e-60"), st, cfg(), NOW)
+    r = it.size_intent(decision(it.SELL, w="1e-12"), st, cfg(), NOW)
     assert r.intent is not None and r.intent.quantity == D("0.0011")
-    one = it.size_intent(decision(it.SELL, w="1e-60"), state(cash="0", btc="0.0001"), cfg(), NOW)
+    one = it.size_intent(decision(it.SELL, w="1e-12"), state(cash="0", btc="0.0001"), cfg(), NOW)
     assert one.intent is None and one.reason == it.NO_INTENT_NO_GAP
 
 
@@ -465,12 +465,12 @@ def test_decision_price_boundary_and_future(offset: int, prefix: str) -> None:
 
 def test_single_execution_outside_limit_is_not_hidden_by_the_average() -> None:
     # two equal fills at 99,000,000 and 101,000,000 against a 100,000,000 limit: average on the limit
-    f = kl.OpenFill(it.BUY, D("0.002"), D(200000), D(0), D(100000000), D(101000000))
+    f = kl.OpenFill(it.BUY, D("0.002"), D(200000), D(0), D(100000000), D(101000000), D(99000000))
     assert "fill_outside_limit" in kl.evaluate(KCFG, kin(open_fills=(f,)))
-    s = kl.OpenFill(it.SELL, D("0.002"), D(200000), D(0), D(100000000), D(99000000))
+    s = kl.OpenFill(it.SELL, D("0.002"), D(200000), D(0), D(100000000), D(99000000), D(101000000))
     assert "fill_outside_limit" in kl.evaluate(KCFG, kin(state=state(cash="0", btc="0.003"), open_fills=(s,)))
     with pytest.raises(InputError):
-        kl.OpenFill(it.BUY, D("0.001"), D(100000), D(0), D(100000000), None)
+        kl.OpenFill(it.BUY, D("0.001"), D(100000), D(0), D(100000000), None, None)
 
 
 @pytest.mark.parametrize("kw", [dict(state_error=None), dict(unresolved_unknown=None), dict(reconcile_ok="false"),
@@ -479,3 +479,54 @@ def test_single_execution_outside_limit_is_not_hidden_by_the_average() -> None:
 def test_malformed_safety_inputs_trip(kw: dict[str, object]) -> None:
     out = kl.evaluate(KCFG, kin(**kw))
     assert any(r.startswith("evaluation_failed") for r in out), out
+
+
+# --- review 2 regressions ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("terminal,reconciled", [("false", "false"), (1, True), (True, None)])
+def test_malformed_reset_inputs_keep_the_latch(terminal: object, reconciled: object) -> None:
+    s = _Steps()
+    k = kl.LiveKill(s.cancel, s.record)
+    k.trip(["x"])
+    with pytest.raises(InputError):
+        k.reset("RESET", terminal, reconciled)  # type: ignore[arg-type]
+    assert k.latched and not k.allows_new_orders
+
+
+def test_check_uses_the_intents_own_fee() -> None:
+    i = _intent(w="0.5")
+    # a tampered intent (fee removed) is reported, and the cash test counts the intent's fee
+    import dataclasses
+    tampered = dataclasses.replace(i, worst_notional=i.worst_notional + 1)
+    assert "intent_inconsistent" in lm.check(tampered, state(), usage(), limits())
+    tight = state(cash=str(i.worst_notional + i.worst_fee - 1))
+    assert "cash" in lm.check(dataclasses.replace(i, state_version=tight.version), tight, usage(), limits())
+
+
+@pytest.mark.parametrize("quote", [D(0), D(1), D(10**9)])
+def test_inconsistent_fill_amounts_are_refused(quote: D) -> None:
+    with pytest.raises(InputError):
+        kl.OpenFill(it.BUY, D("0.0015"), quote, D(75), D(100100000), D(100000000), D(100000000))
+
+
+def test_unfilled_order_has_no_amounts() -> None:
+    kl.OpenFill(it.BUY, D(0), D(0), D(0), D(100000000), None, None)
+    with pytest.raises(InputError):
+        kl.OpenFill(it.BUY, D(0), D(5), D(0), D(100000000), None, None)
+    with pytest.raises(InputError):  # inverted best/worst for a buy
+        kl.OpenFill(it.BUY, D("0.001"), D(100000), D(0), D(100100000), D(99000000), D(101000000))
+
+
+def test_partial_reduction_never_oversells_by_rounding() -> None:
+    """Checklist 9: 0.5 + 1e-12 leaves at least the target; the gap bound is checked exactly."""
+    st = state(cash="0", btc="0.0012")
+    r = it.size_intent(decision(it.SELL, w="0.500000000001"), st, cfg(), NOW)
+    assert r.intent is not None and r.intent.quantity == D("0.0005")
+    exact = it.size_intent(decision(it.SELL, w="0.5"), st, cfg(), NOW)
+    assert exact.intent is not None and exact.intent.quantity == D("0.0006")
+
+
+def test_target_weight_precision_is_bounded() -> None:
+    with pytest.raises(InputError):
+        decision(it.SELL, w="0.5000000000001")  # 13 places

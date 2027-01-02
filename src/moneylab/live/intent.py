@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, Inexact, localcontext
 
 from moneylab.backtest.costs import PRECISION
 from moneylab.backtest.order_rules import (
@@ -45,6 +45,10 @@ NO_INTENT_NO_GAP = "no_gap"
 NO_INTENT_BELOW_MIN = "below_min_order"
 
 KEY_LENGTH = 32
+MAX_WEIGHT_PLACES = 12  # target weights carry at most this many decimal places
+
+# Exact checks: every input has bounded digits, so products and sums fit; Inexact is trapped.
+_EXACT = Context(prec=400, traps=[Inexact])
 
 
 def _require_date(value: object, name: str) -> str:
@@ -98,6 +102,9 @@ class Decision:
         w = require_decimal(self.target_weight, "target_weight")
         if not 0 <= w <= 1:
             raise InputError(f"target_weight must be in [0, 1], got {w}")
+        exp = w.as_tuple().exponent
+        if not isinstance(exp, int) or exp < -MAX_WEIGHT_PLACES:
+            raise InputError(f"target_weight has more than {MAX_WEIGHT_PLACES} decimal places")
         require_positive(self.ref_price, "ref_price")
         require_aware(self.price_time, "price_time")
         require_version(self.state_version, "state_version")
@@ -243,6 +250,7 @@ def size_intent(decision: object, state: object, cfg: object, now: object) -> Si
                     # w > 0 must leave BTC: the excess is strictly below the holding, so a stepped
                     # quantity equal to it only comes from rounding the subtraction (checklist 9)
                     q -= step
+        q = _exact_gap_bound(decision.kind, q, step, lim, state, p, w)
         if q <= 0:
             return SizingResult(None, NO_INTENT_NO_GAP if decision.kind == SELL else NO_INTENT_BELOW_MIN)
         notional = q * lim
@@ -252,6 +260,27 @@ def size_intent(decision: object, state: object, cfg: object, now: object) -> Si
                              state.version, created_at)
     _post_check(intent, state, cfg)
     return SizingResult(intent, None)
+
+
+def _exact_gap_bound(kind: str, q: Decimal, step: Decimal, lim: Decimal, state: StrategyState, p: Decimal,
+                     w: Decimal) -> Decimal:
+    """Step q down until it respects the target gap exactly (no rounding can overshoot it).
+
+    buy:  q * L <= w * E - BTC * P          (never more than the gap, valued at the limit price)
+    sell: (BTC - q) * P >= w * E             (the holding left is at least the target)
+    """
+    c = _EXACT
+    equity = c.add(state.cash, c.multiply(state.btc, p))
+    target = c.multiply(w, equity)
+    while q > 0:
+        if kind == BUY:
+            ok = c.multiply(q, lim) <= c.subtract(target, c.multiply(state.btc, p))
+        else:
+            ok = c.multiply(c.subtract(state.btc, q), p) >= target
+        if ok:
+            return q
+        q = c.subtract(q, step)
+    return q
 
 
 def _post_check(intent: OrderIntent, state: StrategyState, cfg: SizingConfig) -> None:

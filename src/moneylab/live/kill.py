@@ -67,6 +67,7 @@ class OpenFill:
     fee: Decimal
     limit_price: Decimal
     worst_price: Decimal | None  # highest single execution price (buy) / lowest (sell); None if no fill
+    best_price: Decimal | None  # lowest single execution price (buy) / highest (sell); None if no fill
 
     def __post_init__(self) -> None:
         if self.side not in (BUY, SELL):
@@ -75,10 +76,21 @@ class OpenFill:
         require_nonnegative(self.quote, "quote")
         require_nonnegative(self.fee, "fee")
         require_positive(self.limit_price, "limit_price")
-        if self.quantity > 0 and self.worst_price is None:
-            raise InputError("worst_price is required once something has filled")
-        if self.worst_price is not None:
-            require_positive(self.worst_price, "worst_price")
+        if self.quantity == 0:
+            if self.quote != 0 or self.fee != 0 or self.worst_price is not None or self.best_price is not None:
+                raise InputError("an unfilled order has no quote, fee or execution prices")
+            return
+        worst = require_positive(self.worst_price, "worst_price")
+        best = require_positive(self.best_price, "best_price")
+        # every execution lies between best and worst, so the quote is bounded by them
+        lo, hi = (best, worst) if self.side == BUY else (worst, best)
+        if lo > hi:
+            raise InputError("best and worst execution prices are inverted")
+        with localcontext() as ctx:
+            ctx.prec = PRECISION
+            bounded = self.quantity * lo <= self.quote <= self.quantity * hi
+        if not bounded:
+            raise InputError("quote is inconsistent with quantity and execution prices")
 
 
 def provisional_equity(state: StrategyState, fills: Sequence[OpenFill], mark: Decimal) -> Decimal:
@@ -284,6 +296,9 @@ class LiveKill:
         return TripOutcome(cancel_ok, record_ok, tuple(errors))
 
     def reset(self, confirm: str, orders_terminal: bool, reconcile_ok: bool) -> None:
+        if orders_terminal is not True or reconcile_ok is not True:
+            if not isinstance(orders_terminal, bool) or not isinstance(reconcile_ok, bool):
+                raise InputError("reset refused: orders_terminal and reconcile_ok must be bools")
         if not orders_terminal:
             raise InputError("reset refused: open strategy orders are not confirmed terminal")
         if not reconcile_ok:

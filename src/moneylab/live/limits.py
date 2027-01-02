@@ -146,8 +146,12 @@ class DayUsage:
             raise InputError("orders must be an int >= 0")
 
 
-def check(intent: object, state: object, usage: object, limits: object, fee_rate: object) -> list[str]:
-    """Every limit the final order would violate (empty = may be sent)."""
+def check(intent: object, state: object, usage: object, limits: object) -> list[str]:
+    """Every limit the final order would violate (empty = may be sent).
+
+    The fee is the intent's own worst-case fee (sized with the confirmed rate), so the check cannot
+    use a different rate from the sizing.
+    """
     if not isinstance(intent, OrderIntent):
         raise InputError("intent must be an OrderIntent")
     if not isinstance(state, StrategyState):
@@ -156,8 +160,9 @@ def check(intent: object, state: object, usage: object, limits: object, fee_rate
         raise InputError("usage must be a DayUsage")
     if not isinstance(limits, Limits):
         raise InputError("limits must be Limits")
-    f = require_decimal(fee_rate, "fee_rate")
     out = []
+    if intent.worst_notional != intent.quantity * intent.limit_price or intent.worst_fee < 0:
+        out.append("intent_inconsistent")
     if intent.state_version != state.version:
         out.append("stale_intent")
     if usage.orders + 1 > limits.max_orders_per_day:
@@ -166,7 +171,7 @@ def check(intent: object, state: object, usage: object, limits: object, fee_rate
     with localcontext() as ctx:
         ctx.prec = PRECISION
         if intent.side == BUY:
-            cost = q * lim * (1 + f)
+            cost = intent.worst_notional + intent.worst_fee
             if q * lim > limits.max_order_krw:
                 out.append("max_order_krw")
             if usage.buy_confirmed_krw + usage.buy_reserved_krw + q * lim > limits.max_daily_krw:
