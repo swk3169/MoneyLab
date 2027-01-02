@@ -67,7 +67,8 @@ def test_an_unreadable_task_list_is_not_read(text):
 
 def _fake_schtasks(there: dict[str, str], full: str | None = None, seen: list | None = None):
     """A stand-in for subprocess.run: /tn <name> answers for the names in there, the rest exit 1 (no such task or
-    access denied: schtasks cannot tell them apart); the whole list answers full (None: exit 1)."""
+    access denied: schtasks cannot tell them apart); the whole list answers full (None: exit 1). Rows use ASCII
+    times: the reader decodes with the PC's OEM code page, which on a non-Korean runner does not read cp949."""
     def fake_run(argv, **kw):
         if seen is not None:
             seen.append((argv, kw))
@@ -94,10 +95,10 @@ def test_schtasks_is_a_fixed_query_per_task_name_and_an_unanswered_name_is_not_c
         assert ops.run_schtasks() is None  # not Windows: not read
         return
     seen: list = []
-    there = {"\\MoneyLab LT-FWD-01 daily": _row("MoneyLab LT-FWD-01 daily", "2027-01-01 오전 10:10:01", "0",
-                                                "2027-01-02 오전 10:10:00"),
-             "\\MoneyLab LT-FWD-02 weekly": _row("MoneyLab LT-FWD-02 weekly", "1999-11-30 오전 12:00:00", "267011",
-                                                 "2027-01-04 오후 12:35:00")}
+    there = {"\\MoneyLab LT-FWD-01 daily": _row("MoneyLab LT-FWD-01 daily", "2027-01-01 10:10:01", "0",
+                                                "2027-01-02 10:10:00"),
+             "\\MoneyLab LT-FWD-02 weekly": _row("MoneyLab LT-FWD-02 weekly", "1999-11-30 00:00:00", "267011",
+                                                 "2027-01-04 12:35:00")}
     monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks(there, seen=seen))
     text = ops.run_schtasks()
     names = [n for ns in ops.TASK_NAMES.values() for n in ns]
@@ -119,12 +120,12 @@ def test_schtasks_is_a_fixed_query_per_task_name_and_an_unanswered_name_is_not_c
 def test_when_no_task_name_answers_the_whole_list_is_read_for_the_registered_names_only(monkeypatch):
     if os.name != "nt":
         return
-    full = "\n".join([HEADER, _row("MoneyLab LT-FWD-01 obsolete", "2027-01-01 오전 10:10:01", "0", "N/A"),
-                      _row("Other task", "2027-01-01 오전 10:10:01", "0", "N/A"), ""])
+    full = "\n".join([HEADER, _row("MoneyLab LT-FWD-01 obsolete", "2027-01-01 10:10:01", "0", "N/A"),
+                      _row("Other task", "2027-01-01 10:10:01", "0", "N/A"), ""])
     monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, full))
     text = ops.run_schtasks()
     assert ops.parse_tasks(text, "LT-FWD-01") == [] and ops.parse_tasks(text, "LT-FWD-02") == []  # no task
-    full += _row("MoneyLab LT-FWD-02 daily", "2027-01-01 오전 11:20:01", "0", "N/A") + "\n"
+    full += _row("MoneyLab LT-FWD-02 daily", "2027-01-01 11:20:01", "0", "N/A") + "\n"
     monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, full))
     assert [t.name for t in ops.parse_tasks(ops.run_schtasks(), "LT-FWD-02")] == ["MoneyLab LT-FWD-02 daily"]
     monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, None))
