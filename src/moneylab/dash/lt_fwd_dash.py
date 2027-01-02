@@ -690,7 +690,7 @@ def _requests_html(reqs: list[dict[str, Any]]) -> list[str]:
              "shown.</p>"]
     if not reqs:
         return parts + ["<p class='muted'>No request records.</p>"]
-    parts.append("<table><tr><th>UTC date</th><th>requests</th><th>by kind</th><th>not ok responses</th>"
+    parts.append("<table data-rows='requests'><tr><th>UTC date</th><th>requests</th><th>by kind</th><th>not ok responses</th>"
                  "<th>no response record</th><th>unexpected file names</th></tr>")
     for r in reqs:
         kinds = ", ".join(f"{_e(k)} {_e(n)}" for k, n in sorted(r["kinds"].items())) or "—"

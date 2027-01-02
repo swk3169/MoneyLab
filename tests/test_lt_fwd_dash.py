@@ -44,8 +44,9 @@ def make_day(data: Path, d: str, *, mirror: Path | None = None, intervals: tuple
              mutate: Callable[[dict[str, Any]], Any] | None = None, publish: str | None = None,
              list_run: bool = True, extra: tuple[str, ...] = (), hhmm: str = "0110",
              extra_entries: tuple[tuple[str, str], ...] = (), marker_extra: dict[str, Any] | None = None,
-             pull_docs: dict[str, dict[str, Any]] | None = None) -> dict[str, str]:
-    """One record date as the recorder leaves it; `publish` is the marker's UTC time (default the run day 01:10)."""
+             pull_docs: dict[str, dict[str, Any]] | None = None, root: str = TRIAL) -> dict[str, str]:
+    """One record date as the recorder leaves it; `publish` is the marker's UTC time (default the run day 01:10);
+    root: the study folder under data."""
     ymd = d.replace("-", "")
     run_utc = f"{d}T{hhmm[:2]}:{hhmm[2:]}:10.000000Z"
     pub = datetime.fromisoformat((publish or f"{d}T{hhmm[:2]}:{hhmm[2:]}:14.000000Z").replace("Z", "+00:00"))
@@ -64,24 +65,24 @@ def make_day(data: Path, d: str, *, mirror: Path | None = None, intervals: tuple
     listed += extra_entries
     run: dict[str, Any] = {
         "study": "LT-FWD-01", "record_date": f"{d}T00:00:00Z", "run_utc": run_utc, "code_commit": CODE,
-        "recovered": False, "inputs": inputs, "start_record_sha256": dash._sha256(data / TRIAL / "start.json"),
+        "recovered": False, "inputs": inputs, "start_record_sha256": dash._sha256(data / root / "start.json"),
         "orderbook_snapshot": {"file": snap, "status": "VALID", "best_ask": float(SECRET)},
         "g1": {"A": {"recorded": True, "problems": []}, "B": {"recorded": True, "problems": []}},
         "cells": {c: _cell(c) for c in dash.CELLS}}
     if mutate:
         mutate(run)
     stamp = f"{ymd}T{hhmm}10000000Z"
-    run_rel = f"{TRIAL}/records/{d}/run_{stamp}.json"
-    end_rel = f"{TRIAL}/records/{d}/end_state_{stamp}.json"
+    run_rel = f"{root}/records/{d}/run_{stamp}.json"
+    end_rel = f"{root}/records/{d}/end_state_{stamp}.json"
     run_sha = _w(data / run_rel, json.dumps(run))
     end_sha = _w(data / end_rel, json.dumps({"study": "LT-FWD-01", "run_file": run_rel, "run_sha256": run_sha,
                                              "record_date": run["record_date"], "run_utc": run["run_utc"]}))
     if list_run:
         listed += [(run_rel, run_sha), (end_rel, end_sha)]
     pday = pub.strftime("%Y-%m-%d")
-    man_rel = f"{TRIAL}/hashes/{pday}/daily_hashes_{stamp}.json"
+    man_rel = f"{root}/hashes/{pday}/daily_hashes_{stamp}.json"
     man_sha = _w(data / man_rel, json.dumps({"files": [{"path": p, "sha256": s} for p, s in listed]}))
-    mk_rel = f"{TRIAL}/hashes/{pday}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
+    mk_rel = f"{root}/hashes/{pday}/published_{pub.strftime('%Y%m%dT%H%M%S%f')}Z.json"
     _w(data / mk_rel, json.dumps({"schema": dash.SCHEMA, "study": "LT-FWD-01", "manifest": man_rel,
                                   "manifest_sha256": man_sha, "runs": [[end_rel, run_rel]],
                                   "published_utc": pub.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), **(marker_extra or {})}))

@@ -92,10 +92,10 @@ def summary_html(c: ops.Checks, fs: list[Finding]) -> list[str]:
 
 def problems_html(fs: list[Finding]) -> list[str]:
     e = dash._e
-    parts = ["<h2>문제표 (나쁜 순서, 최대 7줄)</h2>"]
+    parts = [f"<h2>문제표 (나쁜 순서, 최대 {PROBLEM_ROWS}줄)</h2>"]
     if not fs:
         return parts + [f"<p>{ops.badge('ok', '표시할 문제가 없습니다.')}</p>"]
-    parts.append("<table><tr><th>상태</th><th>항목</th><th>측정값</th></tr>")
+    parts.append("<table data-rows='problems'><tr><th>상태</th><th>항목</th><th>측정값</th></tr>")
     parts += [f"<tr><td>{ops.badge(f.status)}</td><td>{e(f.item)}</td><td>{e(f.value)}</td></tr>"
               for f in fs[:PROBLEM_ROWS]]
     parts.append("</table>")
@@ -136,7 +136,7 @@ def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> l
         cls = f"day {st}" + (" mark" if mark else "")
         cells.append(f"<span class='{cls}' title='{e(k)}: {e(title)}'>{e((mark + ' ' + sym).strip())}</span>")
         d += timedelta(days=1)
-    parts.append("<div class='strip'>" + "".join(cells) + "</div>")
+    parts.append("<div class='strip' data-rows='strip'>" + "".join(cells) + "</div>")
     parts.append("<p class='muted'>✓ 점검 정상 · ✗ 문제 · · 기록 없음 · 빈칸 아직 · J0와 J0+90은 표시(칸에 마우스를 올리면 "
                  "날짜와 사유).</p>")
     return parts

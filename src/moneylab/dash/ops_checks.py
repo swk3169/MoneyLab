@@ -490,7 +490,7 @@ def checks_html(c: Checks, now: datetime) -> list[str]:
     if not c.devs:
         parts.append(f"<p>{badge('ok', '없음')}</p>")
     else:
-        parts.append("<table><tr><th>날짜</th><th>점검 결과</th></tr>")
+        parts.append("<table data-rows='deviations'><tr><th>날짜</th><th>점검 결과</th></tr>")
         parts += [f"<tr><td>{e(d)}</td>{cell('bad', ko_reasons(r))}</tr>" for d, r in c.devs[:DEVIATIONS_SHOWN]]
         parts.append("</table>")
         if len(c.devs) > DEVIATIONS_SHOWN:

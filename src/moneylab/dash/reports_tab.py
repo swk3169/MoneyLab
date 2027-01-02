@@ -119,7 +119,7 @@ def _cells_html(cells: Any) -> list[str]:
         return []
     budget = [MAX_CELL_ROWS]
     parts = ["<p class='muted'>셀별 주요 지표 요약(표 아래에 모든 셀의 모든 항목이 있습니다):</p>",
-             "<table><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
+             "<table data-rows='report_cells'><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
     for name, m in cells.items():
         if budget[0] <= 0:
             parts.append(f"<tr><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(더 있음, 표시 안 함)</td></tr>")
