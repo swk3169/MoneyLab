@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, Inexact, localcontext
+from decimal import ROUND_FLOOR, Context, Decimal, Inexact, localcontext
 
 from moneylab.backtest.costs import PRECISION
 from moneylab.backtest.order_rules import (
@@ -45,10 +45,39 @@ NO_INTENT_NO_GAP = "no_gap"
 NO_INTENT_BELOW_MIN = "below_min_order"
 
 KEY_LENGTH = 32
-MAX_WEIGHT_PLACES = 12  # target weights carry at most this many decimal places
+
+# Input precision (review 4): inputs finer than these are refused, so every product and sum below
+# fits the exact context and no rounding can move a value across a limit.
+RATIO_PLACES = 12  # weights, fee rate, slippage, stop ratios
+QTY_PLACES = 12  # BTC quantities and rule steps
+MONEY_PLACES = 24  # KRW amounts and prices (fees of Q x L x f need up to 24)
+MAX_ADJUSTED = 15  # magnitude below 1E16
 
 # Exact checks: every input has bounded digits, so products and sums fit; Inexact is trapped.
 EXACT = Context(prec=400, traps=[Inexact])
+
+
+def require_places(value: object, name: str, places: int) -> Decimal:
+    """A finite Decimal with at most `places` decimal places and magnitude below 1E16."""
+    d = require_decimal(value, name)
+    exp = d.as_tuple().exponent
+    if not isinstance(exp, int) or (d != 0 and -exp > places) or (d != 0 and d.adjusted() > MAX_ADJUSTED):
+        raise InputError(f"{name} must have at most {places} decimal places and be below 1E16, got {d}")
+    if d == 0 and isinstance(exp, int) and -exp > places:
+        raise InputError(f"{name} must have at most {places} decimal places")
+    return d
+
+
+def require_ratio(value: object, name: str) -> Decimal:
+    return require_places(value, name, RATIO_PLACES)
+
+
+def require_qty(value: object, name: str) -> Decimal:
+    return require_places(value, name, QTY_PLACES)
+
+
+def require_money(value: object, name: str) -> Decimal:
+    return require_places(value, name, MONEY_PLACES)
 
 
 def _require_date(value: object, name: str) -> str:
@@ -99,13 +128,10 @@ class Decision:
         _require_date(self.record_date, "record_date")
         if self.kind not in KINDS:
             raise InputError(f"kind must be one of {KINDS}, got {self.kind!r}")
-        w = require_decimal(self.target_weight, "target_weight")
+        w = require_ratio(self.target_weight, "target_weight")
         if not 0 <= w <= 1:
             raise InputError(f"target_weight must be in [0, 1], got {w}")
-        exp = w.as_tuple().exponent
-        if not isinstance(exp, int) or exp < -MAX_WEIGHT_PLACES:
-            raise InputError(f"target_weight has more than {MAX_WEIGHT_PLACES} decimal places")
-        require_positive(self.ref_price, "ref_price")
+        require_positive(require_money(self.ref_price, "ref_price"), "ref_price")
         require_aware(self.price_time, "price_time")
         require_version(self.state_version, "state_version")
 
@@ -130,9 +156,9 @@ class StrategyState:
     version: int
 
     def __post_init__(self) -> None:
-        require_nonnegative(self.cash, "cash")
-        require_nonnegative(self.btc, "btc")
-        r = require_nonnegative(self.reserved_buy, "reserved_buy")
+        require_nonnegative(require_money(self.cash, "cash"), "cash")
+        require_nonnegative(require_qty(self.btc, "btc"), "btc")
+        r = require_nonnegative(require_money(self.reserved_buy, "reserved_buy"), "reserved_buy")
         if r > self.cash:
             raise InputError("reserved_buy exceeds strategy cash")
         require_version(self.version, "version")
@@ -150,10 +176,10 @@ class SizingConfig:
 
     def __post_init__(self) -> None:
         require_live_rules(self.rules)
-        f = require_decimal(self.fee_rate, "fee_rate")
+        f = require_ratio(self.fee_rate, "fee_rate")
         if not 0 <= f < 1:
             raise InputError(f"fee_rate must be in [0, 1), got {f}")
-        s = require_decimal(self.slippage, "slippage")
+        s = require_ratio(self.slippage, "slippage")
         if not 0 <= s < 1:
             raise InputError(f"slippage must be in [0, 1), got {s}")
 
@@ -169,6 +195,7 @@ def require_live_rules(rules: object) -> OrderRules:
         rv = getattr(r, name)
         if rv.value is None or rv.value <= 0:
             raise RuleMissing(f"{name} must have a positive value for live sizing")
+        (require_qty if name == "qty_step" else require_money)(rv.value, name)
     return r
 
 
@@ -202,11 +229,16 @@ def _to_step(x: Decimal, step: Decimal, rounding: str) -> Decimal:
 
 
 def limit_price(side: str, ref_price: Decimal, slippage: Decimal, tick: Decimal) -> Decimal:
-    with localcontext() as ctx:
-        ctx.prec = PRECISION
-        if side == BUY:
-            return _to_step(ref_price * (1 + slippage), tick, ROUND_FLOOR)
-        return _to_step(ref_price * (1 - slippage), tick, ROUND_CEILING)
+    """Exact: a buy never above P(1 + s), a sell never below P(1 - s), on the tick grid."""
+    c = EXACT
+    if side == BUY:
+        bound = c.multiply(ref_price, c.add(Decimal(1), slippage))
+        return c.multiply(c.divide_int(bound, tick), tick)  # positive: truncation is floor
+    bound = c.multiply(ref_price, c.subtract(Decimal(1), slippage))
+    steps = c.divide_int(bound, tick)
+    if c.multiply(steps, tick) < bound:
+        steps = c.add(steps, Decimal(1))
+    return c.multiply(steps, tick)
 
 
 def size_intent(decision: object, state: object, cfg: object, now: object) -> SizingResult:

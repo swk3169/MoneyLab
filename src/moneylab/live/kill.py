@@ -26,8 +26,8 @@ from decimal import Context, Decimal, Inexact, localcontext
 from pathlib import Path
 
 from moneylab.backtest.costs import PRECISION
-from moneylab.backtest.order_rules import InputError, require_decimal, require_nonnegative, require_positive
-from moneylab.live.intent import BUY, SELL, StrategyState, require_aware
+from moneylab.backtest.order_rules import InputError, require_nonnegative, require_positive
+from moneylab.live.intent import BUY, SELL, StrategyState, require_aware, require_money, require_qty, require_ratio
 from moneylab.risk.kill_switch import KillSwitch
 
 SUBMIT = "submit"
@@ -47,10 +47,10 @@ class KillConfig:
     kill_flag_path: Path | None = None
 
     def __post_init__(self) -> None:
-        d = require_decimal(self.daily_loss_stop, "daily_loss_stop")
+        d = require_ratio(self.daily_loss_stop, "daily_loss_stop")
         if not -1 < d < 0:
             raise InputError("daily_loss_stop must be in (-1, 0)")
-        m = require_decimal(self.mdd_stop, "mdd_stop")
+        m = require_ratio(self.mdd_stop, "mdd_stop")
         if not 0 < m < 1:
             raise InputError("mdd_stop must be in (0, 1)")
         for name in ("max_consecutive_errors", "max_decision_age_s", "mark_max_age_s", "max_clock_skew_s"):
@@ -74,16 +74,16 @@ class OpenFill:
     def __post_init__(self) -> None:
         if self.side not in (BUY, SELL):
             raise InputError("side must be BUY or SELL")
-        require_nonnegative(self.quantity, "quantity")
-        require_nonnegative(self.quote, "quote")
-        require_nonnegative(self.fee, "fee")
-        require_positive(self.limit_price, "limit_price")
+        require_nonnegative(require_qty(self.quantity, "quantity"), "quantity")
+        require_nonnegative(require_money(self.quote, "quote"), "quote")
+        require_nonnegative(require_money(self.fee, "fee"), "fee")
+        require_positive(require_money(self.limit_price, "limit_price"), "limit_price")
         if self.quantity == 0:
             if self.quote != 0 or self.fee != 0 or self.worst_price is not None or self.best_price is not None:
                 raise InputError("an unfilled order has no quote, fee or execution prices")
             return
-        worst = require_positive(self.worst_price, "worst_price")
-        best = require_positive(self.best_price, "best_price")
+        worst = require_positive(require_money(self.worst_price, "worst_price"), "worst_price")
+        best = require_positive(require_money(self.best_price, "best_price"), "best_price")
         # every execution lies between best and worst, so the quote is bounded by them
         lo, hi = (best, worst) if self.side == BUY else (worst, best)
         if lo > hi:
@@ -97,7 +97,7 @@ class OpenFill:
 
 def provisional_equity(state: StrategyState, fills: Sequence[OpenFill], mark: Decimal) -> Decimal:
     """Confirmed balance plus open fills, marked; an impossible balance raises (evaluation fails)."""
-    require_positive(mark, "mark")
+    require_positive(require_money(mark, "mark"), "mark")
     c = _EXACT
     cash, btc = state.cash, state.btc
     for f in fills:
@@ -216,18 +216,17 @@ def _evaluate(cfg: KillConfig, x: KillInputs) -> list[str]:
             equity = None
         else:
             equity = provisional_equity(x.state, fills, x.mark_price)
-    day0 = require_positive(x.day_start_equity, "day_start_equity")
-    peak = require_positive(x.peak_equity, "peak_equity")
+    day0 = require_positive(require_money(x.day_start_equity, "day_start_equity"), "day_start_equity")
+    peak = require_positive(require_money(x.peak_equity, "peak_equity"), "peak_equity")
     if equity is not None:
-        with localcontext() as ctx:
-            ctx.prec = PRECISION
-            ret = equity / day0 - 1
-            peak = max(peak, equity)
-            dd = (peak - equity) / peak
-        if ret <= cfg.daily_loss_stop:
-            out.append(f"daily_loss: {ret} <= {cfg.daily_loss_stop}")
-        if dd >= cfg.mdd_stop:
-            out.append(f"mdd: {dd} >= {cfg.mdd_stop}")
+        c = _EXACT  # cross-multiplied: no division, no rounding across the stop
+        peak = max(peak, equity)
+        # equity / day0 - 1 <= stop  <=>  equity - day0 <= stop * day0   (day0 > 0)
+        if c.subtract(equity, day0) <= c.multiply(cfg.daily_loss_stop, day0):
+            out.append(f"daily_loss: equity {equity} vs day start {day0}, stop {cfg.daily_loss_stop}")
+        # (peak - equity) / peak >= mdd  <=>  peak - equity >= mdd * peak   (peak > 0)
+        if c.subtract(peak, equity) >= c.multiply(cfg.mdd_stop, peak):
+            out.append(f"mdd: equity {equity} vs peak {peak}, stop {cfg.mdd_stop}")
     if not reconcile_ok:
         out.append("reconcile_mismatch")
     if state_error:

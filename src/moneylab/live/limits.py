@@ -13,8 +13,17 @@ from datetime import datetime
 from decimal import Decimal, localcontext
 
 from moneylab.backtest.costs import PRECISION
-from moneylab.backtest.order_rules import InputError, require_decimal, require_nonnegative, require_positive
-from moneylab.live.intent import BUY, EXACT, SELL, OrderIntent, StrategyState
+from moneylab.backtest.order_rules import InputError, require_nonnegative, require_positive
+from moneylab.live.intent import (
+    BUY,
+    EXACT,
+    SELL,
+    OrderIntent,
+    StrategyState,
+    decision_key,
+    require_money,
+    require_ratio,
+)
 
 # field -> which direction is stricter: "lower" (a smaller value is stricter) or "higher"
 _STRICTER = {
@@ -39,19 +48,19 @@ class Limits:
     mdd_stop: Decimal  # a drawdown ratio, e.g. 0.20
 
     def __post_init__(self) -> None:
-        require_positive(self.max_order_krw, "max_order_krw")
-        require_positive(self.max_daily_krw, "max_daily_krw")
-        w = require_positive(self.max_position_weight, "max_position_weight")
+        require_positive(require_money(self.max_order_krw, "max_order_krw"), "max_order_krw")
+        require_positive(require_money(self.max_daily_krw, "max_daily_krw"), "max_daily_krw")
+        w = require_positive(require_ratio(self.max_position_weight, "max_position_weight"), "max_position_weight")
         if w > 1:
             raise InputError("max_position_weight must be <= 1")
-        require_positive(self.max_capital_krw, "max_capital_krw")
+        require_positive(require_money(self.max_capital_krw, "max_capital_krw"), "max_capital_krw")
         n = self.max_orders_per_day
         if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
             raise InputError("max_orders_per_day must be an int > 0")
-        d = require_decimal(self.daily_loss_stop, "daily_loss_stop")
+        d = require_ratio(self.daily_loss_stop, "daily_loss_stop")
         if not -1 < d < 0:
             raise InputError("daily_loss_stop must be in (-1, 0)")
-        m = require_decimal(self.mdd_stop, "mdd_stop")
+        m = require_ratio(self.mdd_stop, "mdd_stop")
         if not 0 < m < 1:
             raise InputError("mdd_stop must be in (0, 1)")
 
@@ -94,7 +103,7 @@ class Approval:
             v = getattr(self, name)
             if not isinstance(v, str) or not v:
                 raise InputError(f"{name} must be a non-empty string")
-        require_positive(self.start_cash_krw, "start_cash_krw")
+        require_positive(require_money(self.start_cash_krw, "start_cash_krw"), "start_cash_krw")
         if not isinstance(self.limits, Limits):
             raise InputError("limits must be Limits")
         if self.start_cash_krw > self.limits.max_capital_krw:
@@ -140,8 +149,8 @@ class DayUsage:
     orders: int  # submitted plus reserved orders
 
     def __post_init__(self) -> None:
-        require_nonnegative(self.buy_confirmed_krw, "buy_confirmed_krw")
-        require_nonnegative(self.buy_reserved_krw, "buy_reserved_krw")
+        require_nonnegative(require_money(self.buy_confirmed_krw, "buy_confirmed_krw"), "buy_confirmed_krw")
+        require_nonnegative(require_money(self.buy_reserved_krw, "buy_reserved_krw"), "buy_reserved_krw")
         if isinstance(self.orders, bool) or not isinstance(self.orders, int) or self.orders < 0:
             raise InputError("orders must be an int >= 0")
 
@@ -162,8 +171,12 @@ def check(intent: object, state: object, usage: object, limits: object) -> list[
         raise InputError("limits must be Limits")
     out = []
     try:
-        f = require_decimal(intent.fee_rate, "fee_rate")
+        f = require_ratio(intent.fee_rate, "fee_rate")
         consistent = (0 <= f < 1
+                      and intent.side == intent.decision.kind
+                      and intent.state_version == intent.decision.state_version
+                      and intent.key == decision_key(intent.decision)
+                      and intent.decision.market != ""
                       and intent.worst_notional == EXACT.multiply(intent.quantity, intent.limit_price)
                       and intent.worst_fee == EXACT.multiply(intent.worst_notional, f))
     except (InputError, ArithmeticError):

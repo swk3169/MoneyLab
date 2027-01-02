@@ -18,11 +18,12 @@ from moneylab.backtest.order_rules import (
     RULE_FIELDS,
     InputError,
     OrderRules,
-    require_decimal,
 )
+from moneylab.live.intent import require_ratio
 from moneylab.live.limits import Approval, RunScope, approval_mismatches
 
 LIVE_READY = "LIVE_READY"
+FEE_SOURCE_OWNER = "owner_account_screen"  # the only accepted source (design 3)
 ACCOUNT_FEE = "account_fee_unconfirmed"
 RULES_UNCONFIRMED = "rules_unconfirmed"
 ADAPTER = "live_adapter_not_implemented"
@@ -55,7 +56,7 @@ def _fee_problems(fee: FeeConfirmation | None) -> list[str]:
         return ["missing"]
     out = []
     try:
-        r = require_decimal(fee.rate, "rate")
+        r = require_ratio(fee.rate, "rate")
         if not 0 <= r < 1:
             out.append("rate_out_of_range")
     except InputError:
@@ -64,8 +65,8 @@ def _fee_problems(fee: FeeConfirmation | None) -> list[str]:
         datetime.strptime(fee.confirmed_at, "%Y-%m-%d")
     except (TypeError, ValueError):
         out.append("confirmed_at")
-    if not isinstance(fee.source, str) or not fee.source.strip():
-        out.append("source")
+    if fee.source != FEE_SOURCE_OWNER:
+        out.append("source_not_owner_account_screen")
     return out
 
 

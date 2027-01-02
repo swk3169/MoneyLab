@@ -379,7 +379,7 @@ def test_restore_latched_starts_locked() -> None:
 # --- readiness ---------------------------------------------------------------------------------
 
 
-FEE = rd.FeeConfirmation(D("0.0005"), "2027-03-01", "owner account screen")
+FEE = rd.FeeConfirmation(D("0.0005"), "2027-03-01", rd.FEE_SOURCE_OWNER)
 
 
 def test_best_case_still_not_live_ready() -> None:
@@ -553,7 +553,7 @@ def test_target_weight_precision_is_bounded() -> None:
 
 
 def test_sizing_respects_the_fee_inclusive_cash_exactly() -> None:
-    st = it.StrategyState(D("10004." + "9" * 50), D(0), D(0), 7)  # 10005 - 1E-50, written exactly
+    st = it.StrategyState(D("10004." + "9" * 24), D(0), D(0), 7)  # 10005 - 1E-24, written exactly
     r = it.size_intent(decision(w="1", price="100000000"), st, cfg(slip="0"), NOW)
     assert r.intent is None or r.intent.worst_cost <= st.available_cash
     ok = it.StrategyState(D("10005"), D(0), D(0), 7)
@@ -584,3 +584,55 @@ def test_impossible_provisional_balance_trips() -> None:
     buy = kl.OpenFill(it.BUY, D("0.004"), D(400000), D(200), D(100100000), D(100000000), D(100000000))
     out2 = kl.evaluate(KCFG, kin(state=state(cash="300000"), open_fills=(buy,)))
     assert any(r.startswith("evaluation_failed") for r in out2), out2
+
+
+# --- review 4 regressions ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", [
+    lambda: decision(w="0.5000000000001"),
+    lambda: it.SizingConfig(rules(), D("0.0005"), D("0.001") - D("1E-13")),
+    lambda: kl.KillConfig(daily_loss_stop=D("-0.05") - D("5E-13"), mdd_stop=D("0.2")),
+    lambda: limits(mdd_stop=D("0.2") + D("1E-13")),
+    lambda: state(cash="1E+16"),
+    lambda: it.StrategyState(D("1." + "0" * 24 + "1"), D(0), D(0), 0),
+])
+def test_inputs_finer_than_the_caps_are_refused(make: object) -> None:
+    with pytest.raises(InputError):
+        make()  # type: ignore[operator]
+
+
+def test_limit_price_respects_the_exact_slippage_bound() -> None:
+    s = D("0.001") - D("1E-12")
+    assert it.limit_price(it.BUY, D(100000000), s, D(1000)) == D(100099000)
+    assert it.limit_price(it.SELL, D(100000000), s, D(1000)) == D(99901000)  # bound 99,900,000.0001 -> up
+    assert it.limit_price(it.BUY, D(100000000), D("0.001"), D(1000)) == D(100100000)
+
+
+def test_loss_and_drawdown_are_compared_exactly() -> None:
+    c = kl.KillConfig(daily_loss_stop=D("-0.05"), mdd_stop=D("0.2"))
+    # equity exactly at the stop trips; one won above does not
+    at = kin(state=state(cash="285000"), day_start_equity=D(300000), peak_equity=D(300000))
+    assert any(r.startswith("daily_loss") for r in kl.evaluate(c, at))
+    above = kin(state=state(cash="285001"), day_start_equity=D(300000), peak_equity=D(300000))
+    assert not any(r.startswith("daily_loss") for r in kl.evaluate(c, above))
+    fine = kin(state=state(cash="284999.999999999999"), day_start_equity=D(300000), peak_equity=D(300000))
+    assert any(r.startswith("daily_loss") for r in kl.evaluate(c, fine))
+    dd = kin(state=state(cash="240000"), day_start_equity=D(240000), peak_equity=D(300000))
+    assert any(r.startswith("mdd") for r in kl.evaluate(c, dd))
+
+
+def test_intent_must_agree_with_its_decision() -> None:
+    import dataclasses
+    i = _intent(w="0.5")
+    st = state(cash="300000", btc="0.01")
+    for bad in (dataclasses.replace(i, side=it.SELL), dataclasses.replace(i, state_version=8),
+                dataclasses.replace(i, key="0" * 32)):
+        assert "intent_inconsistent" in lm.check(bad, st if bad.state_version == 7 else state(version=8), usage(),
+                                                 limits())
+
+
+def test_fee_source_must_be_the_owner_account_screen() -> None:
+    est = rd.FeeConfirmation(D("0.0005"), "2027-03-01", "synthetic backtest estimate")
+    r = rd.live_readiness(rules(DOC_PUBLIC), est, _approval(), _run())
+    assert rd.ACCOUNT_FEE in r.reasons and "source_not_owner_account_screen" in r.details[rd.ACCOUNT_FEE]
