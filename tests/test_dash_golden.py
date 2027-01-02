@@ -126,6 +126,8 @@ def test_each_tab_matches_its_reference_html(state: str, tmp_path: Path) -> None
             ref.parent.mkdir(parents=True, exist_ok=True)
             ref.write_bytes(html.encode("utf-8"))
             continue
+    if UPDATE:  # never a silent pass: the update run says it wrote the references instead of comparing
+        pytest.skip(f"MONEYLAB_UPDATE_GOLDEN=1: wrote the references of {state}; review the diff of tests/golden")
         assert ref.is_file(), f"no reference {ref.name}: run the update command in this file's header"
         want = ref.read_bytes().decode("utf-8").replace("\r\n", "\n")  # a CRLF checkout of the reference
         assert html == want, f"{ref.name} differs from the built page: review the change, then update the reference"
@@ -164,7 +166,7 @@ def test_every_reference_page_keeps_its_row_limits_and_names_each_capped_table(t
         for tab, html in render(state, tmp_path / state).items():
             assert page_check.check_rows(tab, html) == [], (state, tab)
             names |= {n for n, _rows in page_check.table_rows(html)}
-    assert {"problems", "requests", "strip"} <= names  # the tables these states fill are found
+    assert {"problems", "deviations", "requests", "strip"} <= names  # the tables these states fill are found
 
 
 def _checks_with(devs: int) -> ops.Checks:
@@ -213,6 +215,13 @@ def test_a_table_over_its_limit_or_without_a_limit_is_a_problem(monkeypatch: pyt
 
 def test_the_strip_limit_is_what_the_strip_can_show() -> None:
     assert page_check.row_limits()["strip"] == overview.STRIP_CELLS == min(overview.STRIP_MAX, ops.PERIOD_DAYS)
+
+
+def test_only_the_report_cell_table_leaves_out_its_more_row() -> None:
+    rows = "".join("<tr><td>d</td></tr>" for _ in range(dash.LT2_REQUEST_DAYS)) + "<tr class='more'><td>x</td></tr>"
+    html = f"<table data-rows='requests'><tr><th>h</th></tr>{rows}</table>"
+    assert page_check.table_rows(html) == [("requests", dash.LT2_REQUEST_DAYS + 1)]
+    assert page_check.check_rows("lt2", html) != []
 
 
 def test_a_table_inside_a_named_table_does_not_add_to_its_rows() -> None:

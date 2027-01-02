@@ -61,7 +61,7 @@ class _Marked:
 
 class _Rows(HTMLParser):
     """Rows of every element named with data-rows: its own rows below the header row (a table's first row; not
-    the rows of a table inside it, nor a "more" row that says rows were left out), or the day cells of the strip."""
+    the rows of a table inside it, nor the report cell table's "more" row that says rows were left out), or the day cells of the strip."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -74,7 +74,8 @@ class _Rows(HTMLParser):
             if tag == m.tag:
                 m.depth += 1
             classes = (a.get("class") or "").split()
-            if (m.tag == "table" and tag == "tr" and m.depth == 1 and "more" not in classes) or \
+            more = m.name == "report_cells" and "more" in classes  # only that table has a "more" row
+            if (m.tag == "table" and tag == "tr" and m.depth == 1 and not more) or \
                     (m.tag == "div" and tag == "span" and "day" in classes):
                 m.rows += 1
         name = a.get("data-rows")
