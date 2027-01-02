@@ -29,6 +29,8 @@ JOURNAL_ONLY = "journal_only_open_order"
 OPEN_AFTER_TERMINAL = "open_after_terminal"
 BALANCE = "balance_mismatch"
 FEE = "fee_mismatch"
+DUPLICATE = "duplicate_strategy_order"
+MISMATCH = "mismatched_strategy_order"
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,14 @@ def reconcile(ledger: Ledger, open_orders: Sequence[ExchangeOrder], balances: Ba
                 external.append(o.order_id)
                 reasons.append(f"{EXCHANGE_ONLY_EXTERNAL}: {o.order_id}")
             continue
+        if s.key in seen:
+            reasons.append(f"{DUPLICATE}: {s.key}: {o.order_id}")
         seen.add(s.key)
+        it_ = s.intent
+        if it_ is not None and (o.side != it_["side"] or o.quantity != Decimal(it_["quantity"])
+                                or o.limit_price != Decimal(it_["limit_price"])
+                                or (s.order_id is not None and o.order_id != s.order_id)):
+            reasons.append(f"{MISMATCH}: {s.key}: {o.order_id}")
         if not s.open:
             reasons.append(f"{OPEN_AFTER_TERMINAL}: {s.key}")
     for k in ledger.open_keys():

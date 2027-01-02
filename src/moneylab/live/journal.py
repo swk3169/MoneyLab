@@ -2,6 +2,10 @@
 
 Layout: `<root>/<market>/LOCK` (create-new, single-run lock) and `<root>/<market>/records/NNNNNN.json`
 (the type is inside; a name per sequence number means two writers cannot both create record N).
+
+Operating rule (owner): the journal root is part of the approval and never changes for a journal id. A first
+initialisation registers the id in `<root>/INITIALISED/`; a run pointed at a different root cannot see that
+registration, so changing the root is a procedure violation the code cannot detect.
 Every record is a create-new file (`storage.atomic.atomic_create_new_bytes`); nothing is rewritten.
 One sequence per market gives the records a total order, which the ledger (strategy balance,
 reservations, state version, halts, run records) is derived from. Each record carries its decision
@@ -29,6 +33,7 @@ from typing import Any
 
 from moneylab.backtest.order_rules import InputError
 from moneylab.live.intent import BUY, EXACT, SELL, StrategyState, require_money, require_qty
+from moneylab.live.kill import OpenFill
 from moneylab.live.limits import DayUsage
 from moneylab.storage.atomic import CreateNewError, atomic_create_new_bytes
 
@@ -105,6 +110,7 @@ class KeyStatus:
     unknown: bool = False  # a submission without a confirmed order id
     cancel_requested: bool = False
     progress: dict[str, Any] | None = None  # last FILL_UPDATE (cumulative)
+    cancel_unconfirmed: bool = False
     terminal: dict[str, Any] | None = None
     terminal_day: str | None = None  # UTC day of the terminal confirmation
     released: bool = False
@@ -124,6 +130,7 @@ class KeyStatus:
 class Ledger:
     journal_id: str | None = None
     market: str | None = None
+    candidate: str | None = None
     start_cash: Decimal = Decimal(0)
     cash: Decimal = Decimal(0)
     btc: Decimal = Decimal(0)
@@ -210,7 +217,7 @@ def _apply(led: Ledger, r: Record) -> None:
         raise JournalError("JOURNAL_INIT must be the first record")
     led.last_seq = r.seq
     if t == JOURNAL_INIT:
-        led.journal_id, led.market = _str(p, "journal_id"), _str(p, "market")
+        led.journal_id, led.market, led.candidate = _str(p, "journal_id"), _str(p, "market"), _str(p, "candidate")
         led.start_cash = led.cash = require_money(_dec(p, "start_cash"), "start_cash")
         return
     if t == RUN_STARTED:
@@ -222,8 +229,10 @@ def _apply(led: Ledger, r: Record) -> None:
         return
     if t == RUN_CLEAN_EXIT:
         run = _str(p, "run_id")
-        if led.runs.get(run) is not False:
-            raise JournalError(f"clean exit for run {run} without a start")
+        if run != led.last_run or led.runs.get(run) is not False:
+            raise JournalError(f"clean exit for run {run}: only the latest started run can exit cleanly")
+        if led.busy_keys():
+            raise JournalError("clean exit with an outstanding reservation or open order")
         led.runs[run] = True
         return
     if t == HALT:
@@ -236,6 +245,8 @@ def _apply(led: Ledger, r: Record) -> None:
         run = _str(p, "run_id")
         if run != led.last_run or led.runs.get(run) is not False:
             raise JournalError("HALT_RELEASED must come from the latest started run (the lock holder)")
+        if led.busy_keys():
+            raise JournalError("HALT_RELEASED with an outstanding reservation or open order")
         led.halts.clear()
         for other in list(led.runs):
             if other != run:  # a reset releases earlier unclean runs, never its own (design 4.6)
@@ -298,6 +309,8 @@ def _apply(led: Ledger, r: Record) -> None:
         if s.intent is None or s.terminal is not None:
             raise JournalError("CANCEL_REQUESTED without an open order")
         s.cancel_requested = True
+        if p.get("confirmed") is not True:
+            s.cancel_unconfirmed = True  # a cancel without an answer stays UNKNOWN until terminal (design 4.4)
     elif t == FILL_UPDATE:
         if s.intent is None or s.terminal is not None or s.order_id is None:
             raise JournalError("FILL_UPDATE without a confirmed open order")
@@ -348,17 +361,30 @@ def _check_progress(s: KeyStatus, p: dict[str, Any]) -> Decimal:
     fee = require_money(_dec(p, "fee"), "fee")
     if filled < 0 or quote < 0 or fee < 0 or filled > Decimal(s.intent["quantity"]) or (filled == 0) != (quote == 0):
         raise JournalError("fill values out of range")
-    if filled > 0:  # execution-price evidence is required for any fill (design 4.4)
+    if filled > 0:  # execution-price evidence is required for any fill, consistent with the quote (design 4.4)
+        prices = []
         for name in ("worst_price", "best_price"):
             v = p.get(name)
             if not isinstance(v, str):
                 raise JournalError(f"{name} missing for a fill")
-            require_money(Decimal(v), name)
+            prices.append(require_money(Decimal(v), name))
+        OpenFill(s.side, filled, quote, fee, Decimal(s.intent["limit_price"]), prices[0], prices[1])
     if s.progress is not None:
         if (filled < Decimal(s.progress["filled"]) or quote < Decimal(s.progress["quote"])
                 or fee < Decimal(s.progress["fee"])):
             raise JournalError("cumulative fill went down")
+        if Decimal(s.progress["filled"]) > 0 and filled > 0:
+            if extremes_regress(s.side, Decimal(s.progress["worst_price"]), Decimal(s.progress["best_price"]),
+                                Decimal(p["worst_price"]), Decimal(p["best_price"])):
+                raise JournalError("cumulative execution-price extremes went back")
     return filled
+
+
+def extremes_regress(side: str, worst0: Decimal, best0: Decimal, worst1: Decimal, best1: Decimal) -> bool:
+    """Cumulative extremes only widen: a buy's worst (highest) never falls and its best (lowest) never rises."""
+    if side == BUY:
+        return worst1 < worst0 or best1 > best0
+    return worst1 > worst0 or best1 < best0
 
 
 class Journal:

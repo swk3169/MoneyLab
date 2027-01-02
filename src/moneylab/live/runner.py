@@ -27,6 +27,7 @@ from moneylab.live import orders as od
 from moneylab.live.adapter import AdapterError, AdapterRejected, AdapterTimeout, ExchangeAdapter, ExchangeOrder
 from moneylab.live.intent import (
     BUY,
+    EXACT,
     Decision,
     FeeConfirmation,
     OrderIntent,
@@ -85,12 +86,13 @@ class RunConfig:
     kill: KillConfig
     order_ttl_s: int = 600
     kill_poll_s: int = 10
-    max_watch_polls: int = 360
+    max_watch_polls: int = 360  # then the run trips but keeps watching while the exchange answers
+    max_watch_total_polls: int = 8640  # hard backstop (24 h at 10 s); the order stays open in the journal
     dedicated_account: bool = False
     initialize: bool = False  # first start of a new journal (design checklist 13)
 
     def __post_init__(self) -> None:
-        for name in ("order_ttl_s", "kill_poll_s", "max_watch_polls"):
+        for name in ("order_ttl_s", "kill_poll_s", "max_watch_polls", "max_watch_total_polls"):
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise InputError(f"{name} must be an int > 0")
@@ -145,8 +147,10 @@ class LiveRunner:
         self._state_error = False
         self._reconcile_ok = True
         self._verified: set[str] = set()  # keys whose exchange order matched the intent in this run
-        self._cancel_unconfirmed: set[str] = set()  # cancel sent without an answer: treated as UNKNOWN
+        self._cancel_unconfirmed: set[str] = set()  # the last cancel got no answer: retry it
+        self._cancel_unanswered: set[str] = set()  # some cancel got no answer: UNKNOWN until terminal (sticky)
         self.last_reconciliation: Reconciliation | None = None
+        self._silent_polls = 0
 
     # ---- start ---------------------------------------------------------------------------------
     def start(self) -> None:
@@ -188,8 +192,9 @@ class LiveRunner:
         else:
             if self.cfg.initialize:
                 raise StartRefused("initialisation requested but the journal already exists")
-            if led.journal_id != scope.journal_id or led.market != scope.market:
-                raise StartRefused("journal id or market differs from the approved journal")
+            if (led.journal_id != scope.journal_id or led.market != scope.market
+                    or led.candidate != scope.candidate):
+                raise StartRefused("journal id, market or candidate differs from the approved journal")
             if led.start_cash != scope.start_cash_krw:
                 raise StartRefused("journal start cash differs from the run")
         restore = [f"unreleased_halt: {r}" for r in led.halts]
@@ -236,6 +241,8 @@ class LiveRunner:
                 o = replace(o, filled=Decimal(pr["filled"]), quote=Decimal(pr["quote"]), fee=Decimal(pr["fee"]),
                             worst_price=None if pr.get("worst_price") is None else Decimal(pr["worst_price"]),
                             best_price=None if pr.get("best_price") is None else Decimal(pr["best_price"]))
+            if s.cancel_unconfirmed:
+                self._cancel_unanswered.add(k)  # still UNKNOWN until terminal (design 4.4)
             self.orders[k] = o  # a cancel is sent again, but only after the exchange order is verified
             self._watch(k, cancel_now=True)
         led = self.journal.ledger()
@@ -282,26 +289,37 @@ class LiveRunner:
         except JournalError as exc:
             self._trip([f"journal_write_failed: {exc}"])
             return SubmitOutcome("blocked", key, ("journal_write_failed",))
-        led = self.journal.ledger()
-        own = led.state(exclude_key=key)
-        usage = led.usage(day, exclude_key=key)
-        if own != state:  # checklist 12: own reservation is the only expected change
-            return self._release_not_submitted(key, ["state_changed_after_reservation"])
-        reasons = self._evaluate(SUBMIT, decision.price_time)
-        if reasons:
-            out = self._release_not_submitted(key, reasons)
-            self._trip(reasons)
+        try:  # between RESERVED and INTENT nothing can be sent: any failure releases and trips
+            led = self.journal.ledger()
+            own = led.state(exclude_key=key)
+            usage = led.usage(day, exclude_key=key)
+            if own != state:  # checklist 12: own reservation is the only expected change
+                return self._release_not_submitted(key, ["state_changed_after_reservation"])
+            reasons = self._evaluate(SUBMIT, decision.price_time)
+            if reasons:
+                out = self._release_not_submitted(key, reasons)
+                self._trip(reasons)
+                return out
+            violations = check(intent, own, usage, scope.limits, self.cfg.sizing, self.cfg.fee)
+            if violations:
+                return self._release_not_submitted(key, violations)
+        except RunStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            out = self._release_not_submitted(key, [f"pre_submit_failed: {type(exc).__name__}"])
+            self._trip([f"pre_submit_failed: {type(exc).__name__}"])
             return out
-        violations = check(intent, own, usage, scope.limits, self.cfg.sizing, self.cfg.fee)
-        if violations:
-            return self._release_not_submitted(key, violations)
         try:
             rec_i = self.journal.append(INTENT, self.clock.now(), **intent_record(intent))
             sent = intent_from_record(rec_i.payload)
-        except JournalError as exc:
-            out = self._release_not_submitted(key, [f"intent_record_failed: {exc}"])
+        except Exception as exc:  # noqa: BLE001 - journal or clock failure; the INTENT may exist
+            out = self._release_not_submitted(key, [f"intent_record_failed: {type(exc).__name__}"])
             self._trip(["intent_record_failed"])
             return out
+        if self.journal.lock_owner() != self.run_id:  # a superseded run never places (R3)
+            self.stopped = True
+            self._retry_cancel_by_key(key)
+            raise RunStopped("the market lock is no longer held by this run; nothing was placed")
         order = od.OrderState(sent)
         self.orders[key] = order
         try:
@@ -342,8 +360,18 @@ class LiveRunner:
                 snap = self.adapter.get_order(client_key=o.intent.key)
         except AdapterError:
             self._errors += 1
-            return None
-        self._errors = 0
+            snap = None
+        else:
+            self._errors = 0
+        if snap is None:
+            # the order lookup may be inconclusive while the open-order list still shows the order and its fills
+            try:
+                for x in self.adapter.open_orders():
+                    if (o.order_id is not None and x.order_id == o.order_id) or (
+                            o.order_id is None and x.client_key == o.intent.key):
+                        return x
+            except AdapterError:
+                self._errors += 1
         return snap
 
     def _request_cancel(self, key: str) -> None:
@@ -358,6 +386,7 @@ class LiveRunner:
             self.adapter.cancel(o.order_id)
         except AdapterError:
             self._cancel_unconfirmed.add(key)
+            self._cancel_unanswered.add(key)
             self._append(CANCEL_REQUESTED, key=key, confirmed=False)
             self._trip([f"cancel_unconfirmed: {key}"])
             return
@@ -366,9 +395,32 @@ class LiveRunner:
             self.orders[key] = od.cancel_pending(o)
         self._append(CANCEL_REQUESTED, key=key, confirmed=True)
 
+    def _cancel_matching(self, keys: set[str]) -> int:
+        """Cancel, by order id, every open exchange order whose client key is one of `keys` AND whose side,
+        quantity and limit price are that key's intent. An order that carries the key but differs is never
+        cancelled (it may be another execution's); reconciliation reports it (design 4.5)."""
+        intents: dict[str, OrderIntent] = {k: o.intent for k, o in self.orders.items() if k in keys}
+        try:
+            for k, s in self.journal.ledger().keys.items():
+                if k in keys and k not in intents and s.intent is not None:
+                    intents[k] = intent_from_record(s.intent)
+        except Exception:  # noqa: BLE001 - the journal may be the failing part
+            pass
+        n = 0
+        for x in self.adapter.open_orders():
+            i = intents.get(x.client_key or "")
+            if i is None or (x.side, x.quantity, x.limit_price) != (i.side, i.quantity, i.limit_price):
+                continue
+            known = self.orders.get(i.key)
+            if known is not None and known.order_id is not None and x.order_id != known.order_id:
+                continue
+            self.adapter.cancel(x.order_id)
+            n += 1
+        return n
+
     def _retry_cancel_by_key(self, key: str) -> None:
         try:
-            self.adapter.cancel_strategy_orders([key])
+            self._cancel_matching({key})
         except Exception:  # noqa: BLE001 - best effort; the market stays blocked and latched
             pass
 
@@ -387,8 +439,15 @@ class LiveRunner:
                 out = None
             if out is not None:
                 return out
-            if polls >= self.cfg.max_watch_polls:
+            # past max_watch_polls the run trips but keeps watching (late fills, loss stops, cancel retries)
+            # while the exchange still answers; it gives up only after max_watch_polls polls in a row without
+            # any answer, when there is nothing left to observe (design 4.7)
+            if polls == self.cfg.max_watch_polls:
                 self._trip([f"watch_exhausted: {key}"])
+            if self._silent_polls >= self.cfg.max_watch_polls or polls >= self.cfg.max_watch_total_polls:
+                # backstop only: the intent stays open in the journal; resolve_open() or the next start
+                # resumes watching it, and the market stays latched and busy until it is confirmed terminal
+                self._trip([f"watch_stopped_open: {key}"])
                 return SubmitOutcome("blocked", key, ("not_confirmed_terminal",), self.orders[key])
             try:
                 self.clock.sleep(self.cfg.kill_poll_s)
@@ -398,6 +457,7 @@ class LiveRunner:
     def _watch_step(self, key: str, st: _WatchState) -> SubmitOutcome | None:
         before = self.orders[key]
         snap = self._query(before)
+        self._silent_polls = 0 if snap is not None else self._silent_polls + 1
         if snap is not None:
             try:
                 o = od.apply_update(before, snap)
@@ -427,6 +487,7 @@ class LiveRunner:
         o = self.orders[key]
         if o.terminal:
             self._cancel_unconfirmed.discard(key)
+            self._cancel_unanswered.discard(key)
             return self._finalize(key)
         deadline = o.intent.created_at + timedelta(seconds=self.cfg.order_ttl_s)
         if st.cancel_now or self.kill.latched or self.clock.now() >= deadline:
@@ -484,12 +545,13 @@ class LiveRunner:
                     continue
                 if o.terminal:
                     closed.add(k)
+                c = EXACT  # exact: the ambient context must not round the expected balance
                 if o.intent.side == BUY:
-                    cash_d = cash_d - o.quote - o.fee
-                    btc_d = btc_d + o.filled
+                    cash_d = c.subtract(c.subtract(cash_d, o.quote), o.fee)
+                    btc_d = c.add(btc_d, o.filled)
                 else:
-                    cash_d = cash_d + o.quote - o.fee
-                    btc_d = btc_d - o.filled
+                    cash_d = c.subtract(c.add(cash_d, o.quote), o.fee)
+                    btc_d = c.subtract(btc_d, o.filled)
         try:
             open_orders = self.adapter.open_orders()
             balances = self.adapter.balances()
@@ -549,7 +611,8 @@ class LiveRunner:
                 self.journal.append(PEAK, now, equity=equity)
                 peak = equity
         base = day0 if day0 is not None else (peak if peak is not None else Decimal(1))
-        unknown = any(s.unknown for s in led.keys.values() if s.open) or bool(self._cancel_unconfirmed)
+        unknown = (any(s.unknown or s.cancel_unconfirmed for s in led.keys.values() if s.open)
+                   or bool(self._cancel_unanswered))
         inputs = KillInputs(phase, now, state, fills, mark, mark_time, base, peak if peak is not None else base,
                             self._errors, self._reconcile_ok, self._state_error, unknown, server,
                             decision_price_time)
@@ -564,7 +627,7 @@ class LiveRunner:
             keys |= set(self.journal.ledger().open_keys())
         except JournalError:
             pass
-        self.adapter.cancel_strategy_orders(sorted(keys))
+        self._cancel_matching(keys)
 
     def _record_halt(self, reasons: list[str]) -> None:
         self.journal.append(HALT, self.clock.now(), reasons=list(reasons))
@@ -616,7 +679,9 @@ class LiveRunner:
         led = self.journal.ledger()
         if led.open_keys() or led.busy_keys():
             return False
-        if not self._reconcile().ok:
+        rec = self._reconcile()
+        if not rec.ok:
+            self._trip(["reconcile_mismatch", *rec.reasons])  # every mismatch is a halt (design 4.5)
             return False
         self.started = False
         self.stopped = True

@@ -117,6 +117,11 @@ def apply_update(order: OrderState, snap: ExchangeOrder) -> OrderState:
                 require_money(v, "execution price")
         if snap.filled > 0:
             OpenFill(i.side, snap.filled, snap.quote, snap.fee, i.limit_price, snap.worst_price, snap.best_price)
+            if order.filled > 0:
+                assert order.worst_price is not None and order.best_price is not None
+                assert snap.worst_price is not None and snap.best_price is not None
+                if _regress(i.side, order.worst_price, order.best_price, snap.worst_price, snap.best_price):
+                    raise InputError("cumulative execution-price extremes went back")
     except (InputError, ArithmeticError) as exc:
         raise StateError(f"fill evidence rejected: {exc}") from exc
     if snap.status in _FROM_EXCHANGE:
@@ -129,3 +134,10 @@ def apply_update(order: OrderState, snap: ExchangeOrder) -> OrderState:
         status = SUBMITTED
     return replace(order, status=status, order_id=snap.order_id, filled=snap.filled, quote=snap.quote,
                    fee=snap.fee, worst_price=snap.worst_price, best_price=snap.best_price)
+
+
+def _regress(side: str, worst0: Decimal, best0: Decimal, worst1: Decimal, best1: Decimal) -> bool:
+    """Cumulative extremes only widen (same rule as journal.extremes_regress)."""
+    if side == "BUY":
+        return worst1 < worst0 or best1 > best0
+    return worst1 > worst0 or best1 < best0
