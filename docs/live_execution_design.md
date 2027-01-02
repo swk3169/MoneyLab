@@ -6,6 +6,9 @@ keys or connects a wallet. Building any of this requires explicit approval from 
 Accessing it from a blocked region, including through a VPN or proxy, is out of scope and will
 never be supported.
 
+For Upbit KRW-BTC spot (the LT-FWD studies), see `docs/live_execution_upbit_design.md` (LIVE-PREP-01): the
+pure-logic and mock-adapter preparation, and the conditions a real adapter must meet.
+
 Endpoints and SDK facts below come from docs.polymarket.com (checked 2026-10-04). Re-verify them
 before implementing.
 
