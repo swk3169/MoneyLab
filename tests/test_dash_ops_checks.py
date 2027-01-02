@@ -65,22 +65,106 @@ def test_an_unreadable_task_list_is_not_read(text):
     assert ops.parse_tasks(text, "LT-FWD-01") is None
 
 
-def test_schtasks_is_a_fixed_query(monkeypatch):
+def _fake_schtasks(there: dict[str, str], full: str | None = None, seen: list | None = None):
+    """A stand-in for subprocess.run: /tn <name> answers for the names in there, the rest exit 1 (no such task or
+    access denied: schtasks cannot tell them apart); the whole list answers full (None: exit 1). Rows use ASCII
+    times: the reader decodes with the PC's OEM code page, which on a non-Korean runner does not read cp949."""
+    def fake_run(argv, **kw):
+        if seen is not None:
+            seen.append((argv, kw))
+        if "/tn" in argv:
+            row = there.get(argv[-1])
+            if row is None:
+                return subprocess.CompletedProcess(argv, 1, b"", "ERROR".encode("cp949"))
+            return subprocess.CompletedProcess(argv, 0, (HEADER + "\n" + row + "\n").encode("cp949"), b"")
+        if full is None:
+            return subprocess.CompletedProcess(argv, 1, b"", b"x")
+        return subprocess.CompletedProcess(argv, 0, full.encode("cp949"), b"")
+    return fake_run
+
+
+def test_the_task_names_are_the_studies_registered_tasks():
+    assert ops.TASK_NAMES == {
+        "LT-FWD-01": ("MoneyLab LT-FWD-01 snapshot", "MoneyLab LT-FWD-01 daily", "MoneyLab LT-FWD-01 hash backup"),
+        "LT-FWD-02": ("MoneyLab LT-FWD-02 snapshot", "MoneyLab LT-FWD-02 daily", "MoneyLab LT-FWD-02 daily retry",
+                      "MoneyLab LT-FWD-02 weekly", "MoneyLab LT-FWD-02 hash backup")}
+
+
+def test_schtasks_is_a_fixed_query_per_task_name_and_an_unanswered_name_is_not_checked(monkeypatch):
     if os.name != "nt":
         assert ops.run_schtasks() is None  # not Windows: not read
         return
-    seen: dict[str, Any] = {}
+    seen: list = []
+    there = {"\\MoneyLab LT-FWD-01 daily": _row("MoneyLab LT-FWD-01 daily", "2027-01-01 10:10:01", "0",
+                                                "2027-01-02 10:10:00"),
+             "\\MoneyLab LT-FWD-02 weekly": _row("MoneyLab LT-FWD-02 weekly", "1999-11-30 00:00:00", "267011",
+                                                 "2027-01-04 12:35:00")}
+    monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks(there, seen=seen))
+    text = ops.run_schtasks()
+    names = [n for ns in ops.TASK_NAMES.values() for n in ns]
+    assert [a[1:] for a, _kw in seen] == [["/query", "/v", "/fo", "csv", "/tn", "\\" + n] for n in names]
+    for argv, kw in seen:
+        assert argv[0].lower().endswith("schtasks.exe") and "shell" not in kw
+        assert 0 < kw["timeout"] <= ops.SCHTASKS_TIMEOUT and kw["stdin"] is subprocess.DEVNULL
+    lt1 = {t.name: t for t in ops.parse_tasks(text, "LT-FWD-01")}
+    assert set(lt1) == set(ops.TASK_NAMES["LT-FWD-01"])  # every registered name is shown
+    assert ops.status_of_task(lt1["MoneyLab LT-FWD-01 daily"]) == "ok"
+    # a name schtasks did not answer for (not there, or access denied) is not checked, never left out
+    for name in ("MoneyLab LT-FWD-01 snapshot", "MoneyLab LT-FWD-01 hash backup"):
+        assert ops.status_of_task(lt1[name]) == "warn" and lt1[name].result == dash.UNSHOWN
+    lt2 = {t.name: t for t in ops.parse_tasks(text, "LT-FWD-02")}
+    assert set(lt2) == set(ops.TASK_NAMES["LT-FWD-02"]) and lt2["MoneyLab LT-FWD-02 weekly"].result == "NOT_RUN_YET"
+    assert [ops.status_of_task(lt2[n]) for n in ops.TASK_NAMES["LT-FWD-02"]].count("warn") == 4
+
+
+def test_when_no_task_name_answers_the_whole_list_is_read_for_the_registered_names_only(monkeypatch):
+    if os.name != "nt":
+        return
+    full = "\n".join([HEADER, _row("MoneyLab LT-FWD-01 obsolete", "2027-01-01 10:10:01", "0", "N/A"),
+                      _row("Other task", "2027-01-01 10:10:01", "0", "N/A"), ""])
+    monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, full))
+    text = ops.run_schtasks()
+    assert ops.parse_tasks(text, "LT-FWD-01") == [] and ops.parse_tasks(text, "LT-FWD-02") == []  # no task
+    full += _row("MoneyLab LT-FWD-02 daily", "2027-01-01 11:20:01", "0", "N/A") + "\n"
+    monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, full))
+    assert [t.name for t in ops.parse_tasks(ops.run_schtasks(), "LT-FWD-02")] == ["MoneyLab LT-FWD-02 daily"]
+    monkeypatch.setattr(ops.subprocess, "run", _fake_schtasks({}, None))
+    assert ops.run_schtasks() is None  # the whole list fails too: not read
+
+
+@pytest.mark.parametrize("fail", ["timeout", "oserror"])
+def test_a_query_that_times_out_or_cannot_start_gives_no_partial_list(monkeypatch, fail):
+    if os.name != "nt":
+        return
+    calls = []
 
     def fake_run(argv, **kw):
-        seen["argv"], seen["kw"] = argv, kw
-        return subprocess.CompletedProcess(argv, 0, HEADER.encode("cp949"), b"")
+        calls.append(argv)
+        if len(calls) == 2:
+            if fail == "timeout":
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            raise OSError("cannot start")
+        return subprocess.CompletedProcess(argv, 0, (HEADER + "\n").encode("cp949"), b"")
 
     monkeypatch.setattr(ops.subprocess, "run", fake_run)
-    assert ops.run_schtasks() is not None
-    assert seen["argv"][0].lower().endswith("schtasks.exe") and seen["argv"][1:] == ["/query", "/v", "/fo", "csv"]
-    assert "shell" not in seen["kw"] and seen["kw"]["timeout"] and seen["kw"]["stdin"] is subprocess.DEVNULL
-    monkeypatch.setattr(ops.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, b"", b"x"))
-    assert ops.run_schtasks() is None
+    assert ops.run_schtasks() is None and len(calls) == 2
+
+
+def test_all_queries_share_one_time_budget(monkeypatch):
+    if os.name != "nt":
+        return
+    clock = [1000.0]
+    timeouts = []
+
+    def fake_run(argv, **kw):
+        timeouts.append(kw["timeout"])
+        clock[0] += 7  # each query takes 7 s
+        return subprocess.CompletedProcess(argv, 0, (HEADER + "\n").encode("cp949"), b"")
+
+    monkeypatch.setattr(ops.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    assert ops.run_schtasks() is None  # the budget runs out before the eight names are read
+    assert timeouts == [ops.SCHTASKS_TIMEOUT, ops.SCHTASKS_BUDGET - 7, ops.SCHTASKS_BUDGET - 14]
 
 
 @pytest.mark.parametrize("text,want", [("2027-01-01 오전 10:10:01", (10, 10)), ("2027-01-01 오후 1:10:01", (13, 10)),

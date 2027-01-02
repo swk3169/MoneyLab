@@ -3,8 +3,11 @@
 Read-only, and no performance value in any form (the same display rules as DASH-01):
 
 - Scheduled tasks: the last run time, last result code and next run time of the study's Windows tasks
-  ("MoneyLab LT-FWD-0N ..."), read with `schtasks /query /v /fo csv` (a query; nothing is changed). Only the task
-  name, the two times and the result code are shown; the command line and other columns are not.
+  ("MoneyLab LT-FWD-0N ..."), read with `schtasks /query /v /fo csv /tn <name>` for each name in TASK_NAMES (a
+  query; nothing is changed). Listing every task of the PC took 5 to 15 s and could pass the time limit (PR 7), one
+  name takes about 0.1 s. A name that does not answer shows as not checked; only when none answers is the whole
+  list read (its TASK_NAMES rows only), so a study with no task still shows as such. Only the task name, the two times and the result code are shown; the command line and
+  other columns are not.
 - Time since the last record: the newest daily run record (its run_utc) of each started mode.
 - Hash backup: the time and outcome of the last run in the backup log
   (`<state dir>/lt_fwd_0N/logs/hash_backup.log`, see docs/lt_fwd_hash_backup.md). Only the time and a status code
@@ -23,6 +26,7 @@ import io
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -35,6 +39,13 @@ INTERIM_DAYS = (90, 180, 270)  # backtest.lt_fwd_eval.INTERIM_DAYS (a test keeps
 PERIOD_DAYS = 365  # backtest.lt_fwd.PERIOD_DAYS (a test keeps them equal)
 KST = timezone(timedelta(hours=9), "KST")
 TASK_PREFIX = {"LT-FWD-01": "MoneyLab LT-FWD-01", "LT-FWD-02": "MoneyLab LT-FWD-02"}
+# the tasks each study registers (docs/lt_fwd_hash_backup.md, docs/lt_fwd_02_study_start_prep.md); run_schtasks
+# reads these by name, so a task outside this list is not shown
+TASK_NAMES = {"LT-FWD-01": tuple(f"MoneyLab LT-FWD-01 {n}" for n in ("snapshot", "daily", "hash backup")),
+              "LT-FWD-02": tuple(f"MoneyLab LT-FWD-02 {n}" for n in ("snapshot", "daily", "daily retry", "weekly",
+                                                                    "hash backup"))}
+SCHTASKS_TIMEOUT = 15  # seconds for one schtasks query
+SCHTASKS_BUDGET = 20  # seconds for all of them (run_schtasks)
 STATE_SUBDIR = {"LT-FWD-01": "lt_fwd_01", "LT-FWD-02": "lt_fwd_02"}
 RECORD_LATE = timedelta(hours=26)  # one daily run a day
 BACKUP_LATE = timedelta(hours=14)  # two backup runs a day (LT-FWD-01 10:40 / 20:00, LT-FWD-02 00:40 / 13:10 KST)
@@ -68,19 +79,71 @@ class Task:
     next_run: str
 
 
+_FAILED, _TIMED_OUT = "\0failed", "\0timed out"  # not schtasks output (it never holds a NUL)
+
+
 def run_schtasks() -> str | None:
-    """`schtasks /query /v /fo csv` (a query only), or None when it cannot run (not Windows, error, timeout)."""
+    """The studies' tasks as `schtasks /query /v /fo csv` output (queries only): one query per name in TASK_NAMES,
+    joined (parse_tasks skips the repeated header). schtasks exits non-zero alike for a task that is not there and
+    for one it cannot read, so such a name gets a row whose times and result cannot be read: the page shows it as
+    not checked, never leaves it out. When no name answers, the whole list is read, keeping only the TASK_NAMES
+    rows (so a study with none of its tasks shows "no task"). None when schtasks cannot run (not Windows, a query
+    that cannot start, a timeout, or SCHTASKS_BUDGET seconds used up): no partial list."""
     if os.name != "nt":
         return None
+    names = [n for ns in TASK_NAMES.values() for n in ns]
+    deadline = time.monotonic() + SCHTASKS_BUDGET
+    out, unread = [], []
+    for name in names:
+        text = _schtasks(deadline, "/query", "/v", "/fo", "csv", "/tn", "\\" + name)
+        if text is None or text == _TIMED_OUT:
+            return None
+        if text == _FAILED:
+            unread.append(name)
+        else:
+            out.append(text)
+    if out:
+        return "".join(out) + "".join(_unread_row(n) for n in unread)
+    text = _schtasks(deadline, "/query", "/v", "/fo", "csv")
+    return None if text in (None, _FAILED, _TIMED_OUT) else _only(text, set(names))
+
+
+def _unread_row(name: str) -> str:
+    """A CSV row for a task schtasks did not answer for: name only; its times and result read as unreadable."""
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerow(["", "\\" + name, "?", "", "", "?", "?", "", ""])
+    return buf.getvalue()
+
+
+def _only(text: str, names: set[str]) -> str:
+    """The whole list with only the header rows and the rows of the given task names."""
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        return text
+    header = rows[0]
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(
+        r for r in rows if r[:7] == header[:7] or (len(r) > 1 and r[1].lstrip("\\") in names))
+    return buf.getvalue()
+
+
+def _schtasks(deadline: float, *args: str) -> str | None:
+    """One schtasks query within the shared deadline: its output, _FAILED (a non-zero exit), _TIMED_OUT, or None
+    when it cannot start."""
+    left = min(SCHTASKS_TIMEOUT, deadline - time.monotonic())
+    if left <= 0:
+        return _TIMED_OUT
     exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "schtasks.exe"
     try:
-        res = subprocess.run([str(exe), "/query", "/v", "/fo", "csv"], capture_output=True, timeout=15,
+        res = subprocess.run([str(exe), *args], capture_output=True, timeout=left,
                              check=False, stdin=subprocess.DEVNULL,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return _TIMED_OUT
     except (OSError, subprocess.SubprocessError):
         return None
     if res.returncode != 0:
-        return None
+        return _FAILED
     return res.stdout.decode("oem", errors="replace")  # the console code page schtasks writes in
 
 
