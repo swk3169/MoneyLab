@@ -1,0 +1,261 @@
+"""Candidate decision -> order intent (design 4.1, 4.2 decision key; checklist 1, 9, 11).
+
+The direction is never decided here. A `Decision` is what the candidate's own decision function
+produced (BUY / SELL / NO_ORDER / LOCKED); this module only sizes it against the strategy state.
+
+  E = strategy cash + strategy BTC * P,  target BTC value = w * E
+  limit price L: buy  = floor_tick(P * (1 + slippage)),  sell = ceil_tick(P * (1 - slippage))
+  buy:  need = w * E - BTC * P;  Q = floor_step(min(need * (1 + f), available cash) / (L * (1 + f)))
+  sell: w = 0 -> Q = floor_step(BTC);  w > 0 -> Q = floor_step((BTC * P - w * E) / P), Q <= BTC
+  minimum order on Q * L (fee excluded, the same choice as backtest.order_rules)
+
+`available cash` is the strategy cash minus unreleased buy reservations (worst case, fee included).
+The intent carries the state version it was sized from; a decision made from another state version
+is refused as `stale_decision` and must be re-decided by the candidate (checklist 11).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
+
+from moneylab.backtest.costs import PRECISION
+from moneylab.backtest.order_rules import (
+    InputError,
+    OrderRules,
+    RuleMissing,
+    require_complete,
+    require_decimal,
+    require_nonnegative,
+    require_positive,
+)
+
+BUY = "BUY"
+SELL = "SELL"
+NO_ORDER = "NO_ORDER"
+LOCKED = "LOCKED"
+KINDS = (BUY, SELL, NO_ORDER, LOCKED)
+
+NO_INTENT_NO_ORDER = "no_order"
+NO_INTENT_LOCKED = "locked"
+NO_INTENT_STALE = "stale_decision"
+NO_INTENT_NO_GAP = "no_gap"
+NO_INTENT_BELOW_MIN = "below_min_order"
+
+KEY_LENGTH = 32
+
+
+def _require_date(value: object, name: str) -> str:
+    if not isinstance(value, str) or len(value) != 10:
+        raise InputError(f"{name} must be YYYY-MM-DD")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise InputError(f"{name} must be YYYY-MM-DD") from exc
+    return value
+
+
+def _require_text(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value or "|" in value:
+        raise InputError(f"{name} must be a non-empty string without '|'")
+    return value
+
+
+def require_aware(value: object, name: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise InputError(f"{name} must be a timezone-aware datetime")
+    return value
+
+
+def require_version(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise InputError(f"{name} must be an int >= 0")
+    return value
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One candidate decision, as the candidate's decision function produced it."""
+
+    study: str
+    candidate: str
+    market: str
+    record_date: str
+    kind: str
+    target_weight: Decimal
+    ref_price: Decimal
+    price_time: datetime
+    state_version: int  # the strategy state version the decision was made from
+
+    def __post_init__(self) -> None:
+        for name in ("study", "candidate", "market"):
+            _require_text(getattr(self, name), name)
+        _require_date(self.record_date, "record_date")
+        if self.kind not in KINDS:
+            raise InputError(f"kind must be one of {KINDS}, got {self.kind!r}")
+        w = require_decimal(self.target_weight, "target_weight")
+        if not 0 <= w <= 1:
+            raise InputError(f"target_weight must be in [0, 1], got {w}")
+        require_positive(self.ref_price, "ref_price")
+        require_aware(self.price_time, "price_time")
+        require_version(self.state_version, "state_version")
+
+
+def decision_key(d: Decision) -> str:
+    """Same logical decision -> same key, whatever balances or prices are (design 4.2)."""
+    text = "|".join((d.study, d.candidate, d.market, d.record_date, d.kind))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:KEY_LENGTH]
+
+
+@dataclass(frozen=True)
+class StrategyState:
+    """The strategy's own balance (design 4.1), read while holding the market lock.
+
+    `version` changes only with confirmed fills, reservations and releases (checklist 12).
+    `reserved_buy` is the worst-case cash (fee included) of unreleased buy reservations.
+    """
+
+    cash: Decimal
+    btc: Decimal
+    reserved_buy: Decimal
+    version: int
+
+    def __post_init__(self) -> None:
+        require_nonnegative(self.cash, "cash")
+        require_nonnegative(self.btc, "btc")
+        r = require_nonnegative(self.reserved_buy, "reserved_buy")
+        if r > self.cash:
+            raise InputError("reserved_buy exceeds strategy cash")
+        require_version(self.version, "version")
+
+    @property
+    def available_cash(self) -> Decimal:
+        return self.cash - self.reserved_buy
+
+
+@dataclass(frozen=True)
+class SizingConfig:
+    rules: OrderRules
+    fee_rate: Decimal  # the owner-confirmed account fee (ratio)
+    slippage: Decimal  # allowed slippage (ratio) for the limit price
+
+    def __post_init__(self) -> None:
+        require_live_rules(self.rules)
+        f = require_decimal(self.fee_rate, "fee_rate")
+        if not 0 <= f < 1:
+            raise InputError(f"fee_rate must be in [0, 1), got {f}")
+        s = require_decimal(self.slippage, "slippage")
+        if not 0 <= s < 1:
+            raise InputError(f"slippage must be in [0, 1), got {s}")
+
+
+def require_live_rules(rules: object) -> OrderRules:
+    """Complete rules with positive values; SYNTHETIC_UNCONSTRAINED is refused for sizing.
+
+    Sizing accepts SYNTHETIC_TEST values so the logic can be tested; `live_readiness` separately
+    requires DOC_PUBLIC for every rule.
+    """
+    r = require_complete(rules)
+    for name in ("min_order_krw", "qty_step", "price_tick"):
+        rv = getattr(r, name)
+        if rv.value is None or rv.value <= 0:
+            raise RuleMissing(f"{name} must have a positive value for live sizing")
+    return r
+
+
+@dataclass(frozen=True)
+class OrderIntent:
+    key: str
+    decision: Decision
+    side: str  # BUY or SELL
+    quantity: Decimal
+    limit_price: Decimal
+    worst_notional: Decimal  # Q * L (the buy's upper bound; a sell's lower bound)
+    worst_fee: Decimal  # Q * L * f
+    state_version: int
+
+
+@dataclass(frozen=True)
+class SizingResult:
+    intent: OrderIntent | None
+    reason: str | None  # why there is no intent
+
+
+def _to_step(x: Decimal, step: Decimal, rounding: str) -> Decimal:
+    return (x / step).to_integral_value(rounding=rounding) * step
+
+
+def limit_price(side: str, ref_price: Decimal, slippage: Decimal, tick: Decimal) -> Decimal:
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        if side == BUY:
+            return _to_step(ref_price * (1 + slippage), tick, ROUND_FLOOR)
+        return _to_step(ref_price * (1 - slippage), tick, ROUND_CEILING)
+
+
+def size_intent(decision: object, state: object, cfg: object) -> SizingResult:
+    if not isinstance(decision, Decision):
+        raise InputError("decision must be a Decision")
+    if not isinstance(state, StrategyState):
+        raise InputError("state must be a StrategyState")
+    if not isinstance(cfg, SizingConfig):
+        raise InputError("cfg must be a SizingConfig")
+    if decision.kind == NO_ORDER:
+        return SizingResult(None, NO_INTENT_NO_ORDER)
+    if decision.kind == LOCKED:
+        return SizingResult(None, NO_INTENT_LOCKED)
+    if decision.state_version != state.version:
+        return SizingResult(None, NO_INTENT_STALE)
+    rules = cfg.rules
+    step = rules.qty_step.value  # type: ignore[union-attr]
+    tick = rules.price_tick.value  # type: ignore[union-attr]
+    minimum = rules.min_order_krw.value  # type: ignore[union-attr]
+    assert step is not None and tick is not None and minimum is not None
+    p, w, f = decision.ref_price, decision.target_weight, cfg.fee_rate
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        equity = state.cash + state.btc * p
+        target = w * equity
+        lim = limit_price(decision.kind, p, cfg.slippage, tick)
+        if lim <= 0:
+            return SizingResult(None, NO_INTENT_BELOW_MIN)
+        if decision.kind == BUY:
+            need = target - state.btc * p
+            if need <= 0:
+                return SizingResult(None, NO_INTENT_NO_GAP)
+            budget = min(need * (1 + f), state.available_cash)
+            q = _to_step(budget / (lim * (1 + f)), step, ROUND_FLOOR)
+            if q > 0 and q * lim * (1 + f) > state.available_cash:
+                q -= step  # 50-digit rounding guard
+        else:
+            if w == 0:
+                q = _to_step(state.btc, step, ROUND_FLOOR)
+            else:
+                excess = (state.btc * p - target) / p
+                if excess <= 0:
+                    return SizingResult(None, NO_INTENT_NO_GAP)
+                q = min(_to_step(excess, step, ROUND_FLOOR), _to_step(state.btc, step, ROUND_FLOOR))
+        if q <= 0:
+            return SizingResult(None, NO_INTENT_NO_GAP if decision.kind == SELL else NO_INTENT_BELOW_MIN)
+        notional = q * lim
+        if notional < minimum:
+            return SizingResult(None, NO_INTENT_BELOW_MIN)
+        intent = OrderIntent(decision_key(decision), decision, decision.kind, q, lim, notional, notional * f,
+                             state.version)
+    _post_check(intent, state, cfg)
+    return SizingResult(intent, None)
+
+
+def _post_check(intent: OrderIntent, state: StrategyState, cfg: SizingConfig) -> None:
+    step = cfg.rules.qty_step.value  # type: ignore[union-attr]
+    tick = cfg.rules.price_tick.value  # type: ignore[union-attr]
+    assert step is not None and tick is not None
+    ok = intent.quantity > 0 and intent.quantity % step == 0 and intent.limit_price % tick == 0
+    if intent.side == BUY:
+        ok = ok and intent.worst_notional + intent.worst_fee <= state.available_cash
+    else:
+        ok = ok and intent.quantity <= state.btc
+    if not ok:
+        raise AssertionError(f"intent post-check failed: {intent}")

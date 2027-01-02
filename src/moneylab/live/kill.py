@@ -1,0 +1,257 @@
+"""Upbit kill conditions and the ordered trip (design 4.7; checklist 5, 6, 7).
+
+`evaluate` is called right before every submission (phase "submit") and while an order is open
+(phase "monitor": on every fill update and every kill_poll interval). Anything it cannot evaluate
+counts as a trip (fail closed). Decision-price staleness only gates submission.
+
+While an order is open the daily loss and drawdown use a provisional valuation: the confirmed
+strategy balance plus the open orders' cumulative fills and fees, marked at a fresh price. It is
+only used for evaluation and never enters the journal balance (fills are counted once, at terminal
+confirmation).
+
+`LiveKill.trip` latches through `risk.kill_switch.KillSwitch` (no callbacks registered), then calls
+each step itself so that one failure cannot skip the next: (1) latch, (2) cancel the strategy's own
+orders, (3) write the halt record. A failed record write returns `stop_required`; the caller stops,
+and restart is blocked by the run records (design 4.6). A repeated trip while latched retries the
+cancellation. Reset needs 'RESET', all orders confirmed terminal and a passing reconciliation.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, localcontext
+from pathlib import Path
+
+from moneylab.backtest.costs import PRECISION
+from moneylab.backtest.order_rules import InputError, require_decimal, require_nonnegative, require_positive
+from moneylab.live.intent import BUY, SELL, StrategyState, require_aware
+from moneylab.risk.kill_switch import KillSwitch
+
+SUBMIT = "submit"
+MONITOR = "monitor"
+
+
+@dataclass(frozen=True)
+class KillConfig:
+    daily_loss_stop: Decimal  # negative ratio, e.g. -0.05
+    mdd_stop: Decimal  # ratio, e.g. 0.20
+    max_consecutive_errors: int = 3
+    max_decision_age_s: int = 600
+    mark_max_age_s: int = 30
+    max_clock_skew_s: int = 5
+    kill_flag_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        d = require_decimal(self.daily_loss_stop, "daily_loss_stop")
+        if not -1 < d < 0:
+            raise InputError("daily_loss_stop must be in (-1, 0)")
+        m = require_decimal(self.mdd_stop, "mdd_stop")
+        if not 0 < m < 1:
+            raise InputError("mdd_stop must be in (0, 1)")
+        for name in ("max_consecutive_errors", "max_decision_age_s", "mark_max_age_s", "max_clock_skew_s"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise InputError(f"{name} must be an int > 0")
+
+
+@dataclass(frozen=True)
+class OpenFill:
+    """Cumulative fills so far of one open order."""
+
+    side: str
+    quantity: Decimal
+    quote: Decimal  # KRW paid (buy) or received (sell), fee excluded
+    fee: Decimal
+    limit_price: Decimal
+
+    def __post_init__(self) -> None:
+        if self.side not in (BUY, SELL):
+            raise InputError("side must be BUY or SELL")
+        require_nonnegative(self.quantity, "quantity")
+        require_nonnegative(self.quote, "quote")
+        require_nonnegative(self.fee, "fee")
+        require_positive(self.limit_price, "limit_price")
+
+
+def provisional_equity(state: StrategyState, fills: Sequence[OpenFill], mark: Decimal) -> Decimal:
+    require_positive(mark, "mark")
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        cash, btc = state.cash, state.btc
+        for f in fills:
+            if f.side == BUY:
+                cash, btc = cash - f.quote - f.fee, btc + f.quantity
+            else:
+                cash, btc = cash + f.quote - f.fee, btc - f.quantity
+        return cash + btc * mark
+
+
+@dataclass(frozen=True)
+class KillInputs:
+    phase: str
+    now: datetime
+    state: StrategyState
+    open_fills: Sequence[OpenFill]
+    mark_price: Decimal | None
+    mark_time: datetime | None
+    day_start_equity: Decimal
+    peak_equity: Decimal
+    consecutive_errors: int
+    reconcile_ok: bool
+    state_error: bool
+    unresolved_unknown: bool
+    server_time: datetime | None
+    decision_price_time: datetime | None = None  # required for phase "submit"
+    extra_reasons: Sequence[str] = field(default_factory=tuple)
+
+
+def _flag_reason(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        exists = Path(path).exists()
+    except OSError as exc:
+        return f"kill_flag_unreadable: {type(exc).__name__}"
+    return f"manual_kill_flag: {path}" if exists else None
+
+
+def _fill_outside_limit(f: OpenFill) -> bool:
+    if f.quantity == 0:
+        return False
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        avg = f.quote / f.quantity
+    return avg > f.limit_price if f.side == BUY else avg < f.limit_price
+
+
+def evaluate(cfg: KillConfig, inputs: KillInputs) -> list[str]:
+    """Every violated condition; evaluation failures are reasons too (fail closed)."""
+    try:
+        return _evaluate(cfg, inputs)
+    except Exception as exc:  # noqa: BLE001 - any failure to evaluate is a trip
+        return [f"evaluation_failed: {type(exc).__name__}"]
+
+
+def _evaluate(cfg: KillConfig, x: KillInputs) -> list[str]:
+    if x.phase not in (SUBMIT, MONITOR):
+        return [f"evaluation_failed: unknown phase {x.phase!r}"]
+    now = require_aware(x.now, "now")
+    out: list[str] = []
+    flag = _flag_reason(cfg.kill_flag_path)
+    if flag:
+        out.append(flag)
+    if x.server_time is None:
+        out.append("clock_unverified: no server time")
+    else:
+        skew = abs((now - require_aware(x.server_time, "server_time")).total_seconds())
+        if skew > cfg.max_clock_skew_s:
+            out.append(f"clock_skew: {skew:.1f}s > {cfg.max_clock_skew_s}s")
+    if x.phase == SUBMIT:
+        if x.decision_price_time is None:
+            out.append("decision_price_stale: no price time")
+        else:
+            age = (now - require_aware(x.decision_price_time, "decision_price_time")).total_seconds()
+            if age > cfg.max_decision_age_s:
+                out.append(f"decision_price_stale: {age:.0f}s > {cfg.max_decision_age_s}s")
+    if x.mark_price is None or x.mark_time is None:
+        out.append("mark_unavailable")
+        equity = None
+    else:
+        mark_age = (now - require_aware(x.mark_time, "mark_time")).total_seconds()
+        if mark_age > cfg.mark_max_age_s or mark_age < -cfg.max_clock_skew_s:
+            out.append(f"mark_stale: {mark_age:.0f}s")
+            equity = None
+        else:
+            equity = provisional_equity(x.state, x.open_fills, x.mark_price)
+    day0 = require_positive(x.day_start_equity, "day_start_equity")
+    peak = require_positive(x.peak_equity, "peak_equity")
+    if equity is not None:
+        with localcontext() as ctx:
+            ctx.prec = PRECISION
+            ret = equity / day0 - 1
+            peak = max(peak, equity)
+            dd = (peak - equity) / peak
+        if ret <= cfg.daily_loss_stop:
+            out.append(f"daily_loss: {ret} <= {cfg.daily_loss_stop}")
+        if dd >= cfg.mdd_stop:
+            out.append(f"mdd: {dd} >= {cfg.mdd_stop}")
+    if not x.reconcile_ok:
+        out.append("reconcile_mismatch")
+    if x.state_error:
+        out.append("order_state_error")
+    if x.unresolved_unknown:
+        out.append("unresolved_unknown")
+    if x.consecutive_errors >= cfg.max_consecutive_errors:
+        out.append(f"adapter_errors: {x.consecutive_errors} consecutive")
+    for f in x.open_fills:
+        if _fill_outside_limit(f):
+            out.append("fill_outside_limit")
+            break
+    out.extend(x.extra_reasons)
+    return out
+
+
+@dataclass(frozen=True)
+class TripOutcome:
+    cancel_ok: bool
+    record_ok: bool
+    errors: tuple[str, ...]
+
+    @property
+    def stop_required(self) -> bool:
+        """The halt record is missing: stop; restart is blocked by the run records."""
+        return not self.record_ok
+
+
+class LiveKill:
+    def __init__(self, cancel: Callable[[], object], record: Callable[[list[str]], None]):
+        self._switch = KillSwitch()
+        self._cancel = cancel
+        self._record = record
+        self._recorded = False
+
+    @property
+    def latched(self) -> bool:
+        return self._switch.tripped
+
+    @property
+    def allows_new_orders(self) -> bool:
+        return self._switch.allows_new_orders
+
+    @property
+    def reasons(self) -> list[str]:
+        return list(self._switch.reasons)
+
+    def restore_latched(self, reasons: list[str]) -> None:
+        """Start latched from the journal (an unreleased halt record or an unclean previous run)."""
+        self._switch.trip(list(reasons) or ["restored"])
+        self._recorded = True
+
+    def trip(self, reasons: list[str]) -> TripOutcome:
+        reasons = list(reasons) or ["unspecified"]
+        self._switch.trip(reasons)  # (1) latch; no callbacks registered
+        errors = []
+        cancel_ok = True
+        try:
+            self._cancel()  # (2) always attempted, also when already latched
+        except Exception as exc:  # noqa: BLE001 - a failed cancel must not skip the record
+            cancel_ok = False
+            errors.append(f"cancel_failed: {type(exc).__name__}")
+        record_ok = self._recorded
+        if not self._recorded:
+            try:
+                self._record(self._switch.reasons)  # (3)
+                self._recorded = record_ok = True
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"record_failed: {type(exc).__name__}")
+        return TripOutcome(cancel_ok, record_ok, tuple(errors))
+
+    def reset(self, confirm: str, orders_terminal: bool, reconcile_ok: bool) -> None:
+        if not orders_terminal:
+            raise InputError("reset refused: open strategy orders are not confirmed terminal")
+        if not reconcile_ok:
+            raise InputError("reset refused: reconciliation has not passed")
+        self._switch.reset(confirm)
+        self._recorded = False

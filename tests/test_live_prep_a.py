@@ -1,0 +1,425 @@
+"""LIVE-PREP-01 PR A: pure logic (intent, limits, kill, readiness). Offline, no keys, no orders.
+
+Checklist items of docs/live_execution_upbit_design.md 7.1 are named in the test docstrings.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from pathlib import Path
+
+import pytest
+
+from moneylab.backtest.order_rules import (
+    DOC_PUBLIC,
+    FIXED_NOT_READY_REASONS,
+    NOT_LIVE_READY,
+    SYNTHETIC_TEST,
+    UNCONFIRMED,
+    InputError,
+    OrderRules,
+    RuleMissing,
+    RuleValue,
+)
+from moneylab.live import intent as it
+from moneylab.live import kill as kl
+from moneylab.live import limits as lm
+from moneylab.live import readiness as rd
+
+NOW = datetime(2027, 1, 5, 3, 0, tzinfo=UTC)
+DOC = "https://docs.example/upbit updatedAt 2026-12-01"
+
+
+def rules(status: str = SYNTHETIC_TEST, step: D | None = D("0.0001")) -> OrderRules:
+    src = DOC if status == DOC_PUBLIC else "test"
+    return OrderRules(RuleValue(D(5000), status, src), RuleValue(step, status, src), RuleValue(D(1000), status, src))
+
+
+def cfg(fee: str = "0.0005", slip: str = "0.001") -> it.SizingConfig:
+    return it.SizingConfig(rules(), D(fee), D(slip))
+
+
+def decision(kind: str = it.BUY, w: str = "0.5", price: str = "100000000", version: int = 7,
+             record_date: str = "2027-01-05") -> it.Decision:
+    return it.Decision("LT-FWD-01", "B", "KRW-BTC", record_date, kind, D(w), D(price), NOW, version)
+
+
+def state(cash: str = "300000", btc: str = "0", reserved: str = "0", version: int = 7) -> it.StrategyState:
+    return it.StrategyState(D(cash), D(btc), D(reserved), version)
+
+
+def limits(**kw: object) -> lm.Limits:
+    base: dict[str, object] = dict(max_order_krw=D(200000), max_daily_krw=D(300000), max_position_weight=D("0.6"),
+                                   max_capital_krw=D(300000), max_orders_per_day=4, daily_loss_stop=D("-0.05"),
+                                   mdd_stop=D("0.2"))
+    base.update(kw)
+    return lm.Limits(**base)  # type: ignore[arg-type]
+
+
+# --- intent ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind,reason", [(it.NO_ORDER, "no_order"), (it.LOCKED, "locked")])
+def test_no_order_and_locked_make_no_intent(kind: str, reason: str) -> None:
+    r = it.size_intent(decision(kind), state(), cfg())
+    assert r.intent is None and r.reason == reason
+
+
+def test_buy_sizes_at_worst_case_and_stays_inside_available_cash() -> None:
+    """Checklist 9: worst-case limit price and the confirmed fee."""
+    r = it.size_intent(decision(w="0.5"), state(cash="300000", reserved="10000"), cfg())
+    i = r.intent
+    assert i is not None and i.side == it.BUY
+    assert i.limit_price == D(100100000)  # 1e8 * 1.001 floored to the 1,000 KRW tick
+    assert i.quantity % D("0.0001") == 0
+    assert i.worst_notional == i.quantity * i.limit_price
+    assert i.worst_notional + i.worst_fee <= D(290000)
+    # need = 0.5 * 300000 = 150000 -> Q * L * (1 + f) <= 150000 * (1 + f)
+    assert i.worst_notional <= D(150000)
+
+
+def test_buy_is_capped_by_available_cash_when_reservations_exist() -> None:
+    r = it.size_intent(decision(w="1"), state(cash="300000", reserved="250000"), cfg())
+    assert r.intent is not None
+    assert r.intent.worst_notional + r.intent.worst_fee <= D(50000)
+
+
+def test_limit_price_rounding_directions() -> None:
+    assert it.limit_price(it.BUY, D(100000500), D("0.001"), D(1000)) == D(100100000)
+    assert it.limit_price(it.SELL, D(100000500), D("0.001"), D(1000)) == D(99901000)
+
+
+def test_partial_reduction_sells_only_the_gap() -> None:
+    """Checklist 9: 40% -> 25% sells 15% of equity, not everything."""
+    st = state(cash="180000", btc="0.0012")  # BTC 120000 of 300000 = 40%
+    r = it.size_intent(decision(it.SELL, w="0.25"), st, cfg())
+    assert r.intent is not None
+    assert r.intent.quantity == D("0.0004")  # (120000 - 75000) / 1e8 = 0.00045 -> floor 0.0004
+    full = it.size_intent(decision(it.SELL, w="0"), st, cfg())
+    assert full.intent is not None and full.intent.quantity == D("0.0012")
+
+
+def test_minimum_order_boundary() -> None:
+    # need 5000 KRW exactly at P -> with slippage the floored Q * L falls below 5000
+    st = state(cash="9999", btc="0")
+    r = it.size_intent(decision(w="0.5", price="10000000"), st, cfg(slip="0"))
+    assert r.intent is None and r.reason == it.NO_INTENT_BELOW_MIN
+    ok = it.size_intent(decision(w="0.6", price="10000000"), st, cfg(slip="0"))
+    assert ok.intent is not None and ok.intent.worst_notional >= D(5000)
+
+
+def test_buy_without_gap_and_sell_without_excess() -> None:
+    st = state(cash="150000", btc="0.0015")  # 50%
+    assert it.size_intent(decision(w="0.5"), st, cfg()).reason == it.NO_INTENT_NO_GAP
+    assert it.size_intent(decision(it.SELL, w="0.5"), st, cfg()).reason == it.NO_INTENT_NO_GAP
+
+
+def test_decision_key_ignores_balances_and_prices() -> None:
+    a = decision(w="0.3", price="100000000")
+    b = decision(w="0.9", price="50000000", version=99)
+    assert it.decision_key(a) == it.decision_key(b)
+    assert len(it.decision_key(a)) == 32
+    assert it.decision_key(a) != it.decision_key(decision(record_date="2027-01-06"))
+    assert it.decision_key(a) != it.decision_key(decision(it.SELL))
+
+
+def test_stale_decision_is_refused() -> None:
+    """Checklist 11: a decision made from another state version must be re-decided."""
+    r = it.size_intent(decision(version=6), state(version=7), cfg())
+    assert r.intent is None and r.reason == it.NO_INTENT_STALE
+
+
+def test_inputs_refuse_floats_and_bad_weights() -> None:
+    with pytest.raises(InputError):
+        it.Decision("s", "c", "m", "2027-01-05", it.BUY, 0.5, D(1), NOW, 0)  # type: ignore[arg-type]
+    with pytest.raises(InputError):
+        decision(w="1.1")
+    with pytest.raises(InputError):
+        it.Decision("s", "c", "m", "2027-01-05", it.BUY, D("0.5"), D(1), NOW.replace(tzinfo=None), 0)
+    with pytest.raises(InputError):
+        state(cash="100", reserved="200")
+
+
+def test_sizing_refuses_unconstrained_or_missing_rules() -> None:
+    with pytest.raises(RuleMissing):
+        it.SizingConfig(OrderRules.synthetic_unconstrained(), D(0), D(0))
+    with pytest.raises(RuleMissing):
+        it.SizingConfig(OrderRules(RuleValue(D(5000), SYNTHETIC_TEST, "t"), None, RuleValue(D(1000), SYNTHETIC_TEST, "t")),
+                        D(0), D(0))
+
+
+# --- limits ------------------------------------------------------------------------------------
+
+
+def _intent(**kw: str) -> it.OrderIntent:
+    r = it.size_intent(decision(**kw), state(), cfg())  # type: ignore[arg-type]
+    assert r.intent is not None
+    return r.intent
+
+
+def usage(confirmed: str = "0", reserved: str = "0", orders: int = 0) -> lm.DayUsage:
+    return lm.DayUsage(D(confirmed), D(reserved), orders)
+
+
+def test_final_order_passes_inside_limits() -> None:
+    assert lm.check(_intent(w="0.5"), state(), usage(), limits(), D("0.0005")) == []
+
+
+@pytest.mark.parametrize("kw,use,expected", [
+    (dict(max_order_krw=D(100000)), usage(), "max_order_krw"),
+    ({}, usage(confirmed="100000", reserved="60000"), "max_daily_krw"),
+    (dict(max_position_weight=D("0.3")), usage(), "max_position_weight"),
+    ({}, usage(orders=4), "max_orders_per_day"),
+])
+def test_each_limit_is_reported(kw: dict[str, object], use: lm.DayUsage, expected: str) -> None:
+    out = lm.check(_intent(w="0.5"), state(), use, limits(**kw), D("0.0005"))
+    assert expected in out
+
+
+def test_cash_and_stale_intent_are_reported() -> None:
+    i = _intent(w="0.5")
+    assert "cash" in lm.check(i, state(reserved="200000"), usage(), limits(), D("0.0005"))
+    assert "stale_intent" in lm.check(i, state(version=8), usage(), limits(), D("0.0005"))
+
+
+def test_sells_have_no_amount_limits() -> None:
+    st = state(cash="0", btc="0.003")
+    r = it.size_intent(decision(it.SELL, w="0"), st, cfg())
+    assert r.intent is not None and r.intent.worst_notional > D(200000)
+    assert lm.check(r.intent, st, usage(confirmed="300000"), limits(max_order_krw=D(1000)), D("0.0005")) == []
+    assert lm.check(r.intent, state(cash="0", btc="0.001"), usage(), limits(), D("0.0005")) == ["exceeds_holding"]
+
+
+def test_limits_only_tighten_while_running() -> None:
+    cur = limits()
+    assert lm.tighten(cur, limits(max_order_krw=D(10000), daily_loss_stop=D("-0.03"))).max_order_krw == D(10000)
+    for loose in (dict(max_order_krw=D(300000)), dict(daily_loss_stop=D("-0.10")), dict(mdd_stop=D("0.5")),
+                  dict(max_orders_per_day=5)):
+        with pytest.raises(InputError):
+            lm.tighten(cur, limits(**loose))
+
+
+def _approval(**kw: object) -> lm.Approval:
+    base: dict[str, object] = dict(approved_on="2027-03-01", candidate="B", market="KRW-BTC",
+                                   start_cash_krw=D(300000), limits=limits(), journal_id="J-1")
+    base.update(kw)
+    return lm.Approval(**base)  # type: ignore[arg-type]
+
+
+def _run(**kw: object) -> lm.RunScope:
+    base: dict[str, object] = dict(candidate="B", market="KRW-BTC", start_cash_krw=D(300000), limits=limits(),
+                                   journal_id="J-1")
+    base.update(kw)
+    return lm.RunScope(**base)  # type: ignore[arg-type]
+
+
+def test_approval_scope_must_match() -> None:
+    assert lm.approval_mismatches(_approval(), _run()) == []
+    assert lm.approval_mismatches(_approval(), _run(limits=limits(max_order_krw=D(1000)))) == []
+    assert lm.approval_mismatches(None, _run()) == ["no_approval"]
+    assert "candidate" in lm.approval_mismatches(_approval(), _run(candidate="DDC-20"))
+    assert "market" in lm.approval_mismatches(_approval(), _run(market="KRW-ETH"))
+    assert "journal_id" in lm.approval_mismatches(_approval(), _run(journal_id="J-2"))
+    assert "start_cash_krw" in lm.approval_mismatches(_approval(start_cash_krw=D(100000)), _run())
+    assert "limit:max_daily_krw" in lm.approval_mismatches(_approval(), _run(limits=limits(max_daily_krw=D(10**6))))
+    with pytest.raises(InputError):
+        _approval(start_cash_krw=D(400000))
+
+
+# --- kill --------------------------------------------------------------------------------------
+
+
+KCFG = kl.KillConfig(daily_loss_stop=D("-0.05"), mdd_stop=D("0.2"))
+
+
+def kin(**kw: object) -> kl.KillInputs:
+    base: dict[str, object] = dict(phase=kl.MONITOR, now=NOW, state=state(), open_fills=(), mark_price=D(100000000),
+                                   mark_time=NOW, day_start_equity=D(300000), peak_equity=D(300000),
+                                   consecutive_errors=0, reconcile_ok=True, state_error=False,
+                                   unresolved_unknown=False, server_time=NOW, decision_price_time=NOW)
+    base.update(kw)
+    return kl.KillInputs(**base)  # type: ignore[arg-type]
+
+
+def test_clean_inputs_do_not_trip() -> None:
+    assert kl.evaluate(KCFG, kin()) == []
+    assert kl.evaluate(KCFG, kin(phase=kl.SUBMIT)) == []
+
+
+@pytest.mark.parametrize("kw,prefix", [
+    (dict(reconcile_ok=False), "reconcile_mismatch"),
+    (dict(state_error=True), "order_state_error"),
+    (dict(unresolved_unknown=True), "unresolved_unknown"),
+    (dict(consecutive_errors=3), "adapter_errors"),
+    (dict(server_time=NOW - timedelta(seconds=6)), "clock_skew"),
+    (dict(server_time=None), "clock_unverified"),
+    (dict(mark_price=None), "mark_unavailable"),
+    (dict(mark_time=NOW - timedelta(seconds=31)), "mark_stale"),
+    (dict(day_start_equity=D(0)), "evaluation_failed"),
+    (dict(now=NOW.replace(tzinfo=None)), "evaluation_failed"),
+    (dict(phase="later"), "evaluation_failed"),
+])
+def test_each_condition_trips(kw: dict[str, object], prefix: str) -> None:
+    """Checklist 5: failures to evaluate are trips too."""
+    out = kl.evaluate(KCFG, kin(**kw))
+    assert any(r.startswith(prefix) for r in out), out
+
+
+def test_decision_price_staleness_gates_submission_only() -> None:
+    old = NOW - timedelta(seconds=601)
+    assert any(r.startswith("decision_price_stale") for r in kl.evaluate(KCFG, kin(phase=kl.SUBMIT,
+                                                                                    decision_price_time=old)))
+    assert kl.evaluate(KCFG, kin(phase=kl.MONITOR, decision_price_time=old)) == []
+
+
+def test_manual_kill_flag_trips_in_both_phases(tmp_path: Path) -> None:
+    flag = tmp_path / "KILL"
+    c = kl.KillConfig(daily_loss_stop=D("-0.05"), mdd_stop=D("0.2"), kill_flag_path=flag)
+    assert kl.evaluate(c, kin()) == []
+    flag.write_text("stop", encoding="utf-8")
+    for phase in (kl.SUBMIT, kl.MONITOR):
+        assert any(r.startswith("manual_kill_flag") for r in kl.evaluate(c, kin(phase=phase)))
+
+
+def test_partial_buy_then_price_drop_trips_daily_loss() -> None:
+    """Checklist 6: the provisional valuation sees a partly filled buy falling."""
+    fill = kl.OpenFill(it.BUY, D("0.0015"), D(150000), D(75), D(100100000))
+    assert kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(100000000))) == []
+    out = kl.evaluate(KCFG, kin(open_fills=(fill,), mark_price=D(89000000)))
+    assert any(r.startswith("daily_loss") for r in out), out
+    # the confirmed-only view would not see it: no fill -> all cash, no loss
+    assert kl.evaluate(KCFG, kin(mark_price=D(89000000))) == []
+
+
+def test_provisional_equity_counts_fills_once() -> None:
+    st = state(cash="300000")
+    fill = kl.OpenFill(it.BUY, D("0.001"), D(100000), D(50), D(100100000))
+    assert kl.provisional_equity(st, (fill,), D(100000000)) == D(300000) - D(50)
+    sell = kl.OpenFill(it.SELL, D("0.001"), D(99000), D(50), D(99000000))
+    st2 = state(cash="0", btc="0.001")
+    assert kl.provisional_equity(st2, (sell,), D(100000000)) == D(99000) - D(50)
+
+
+def test_fill_outside_limit_trips() -> None:
+    bad = kl.OpenFill(it.BUY, D("0.001"), D(101000), D(0), D(100100000))  # avg 101,000,000 > limit
+    assert "fill_outside_limit" in kl.evaluate(KCFG, kin(open_fills=(bad,)))
+
+
+def test_mdd_uses_the_provisional_peak() -> None:
+    out = kl.evaluate(KCFG, kin(state=state(cash="0", btc="0.003"), mark_price=D(79000000),
+                                day_start_equity=D(240000), peak_equity=D(300000)))
+    assert any(r.startswith("mdd") for r in out), out
+
+
+class _Steps:
+    def __init__(self, cancel_fails: bool = False, record_fails: bool = False):
+        self.calls: list[str] = []
+        self.cancel_fails, self.record_fails = cancel_fails, record_fails
+
+    def cancel(self) -> None:
+        self.calls.append("cancel")
+        if self.cancel_fails:
+            raise OSError("adapter down")
+
+    def record(self, reasons: list[str]) -> None:
+        self.calls.append("record")
+        if self.record_fails:
+            raise OSError("disk full")
+
+
+def test_trip_cancels_first_then_records() -> None:
+    """Checklist 7: cancellation comes first and does not depend on the record."""
+    s = _Steps()
+    k = kl.LiveKill(s.cancel, s.record)
+    out = k.trip(["manual_kill_flag"])
+    assert s.calls == ["cancel", "record"] and out.cancel_ok and out.record_ok and not out.stop_required
+    assert k.latched and not k.allows_new_orders
+
+
+def test_record_failure_still_cancels_and_requires_stop() -> None:
+    s = _Steps(record_fails=True)
+    k = kl.LiveKill(s.cancel, s.record)
+    out = k.trip(["mdd"])
+    assert s.calls == ["cancel", "record"] and out.cancel_ok and out.stop_required
+    # a second trip retries both the cancellation and the missing record
+    s.record_fails = False
+    out2 = k.trip(["mdd"])
+    assert s.calls == ["cancel", "record", "cancel", "record"] and out2.record_ok
+
+
+def test_cancel_failure_does_not_skip_the_record() -> None:
+    s = _Steps(cancel_fails=True)
+    out = kl.LiveKill(s.cancel, s.record).trip(["x"])
+    assert s.calls == ["cancel", "record"] and not out.cancel_ok and out.record_ok
+
+
+def test_reset_needs_terminal_orders_reconciliation_and_confirm() -> None:
+    s = _Steps()
+    k = kl.LiveKill(s.cancel, s.record)
+    k.trip(["x"])
+    with pytest.raises(InputError):
+        k.reset("RESET", orders_terminal=False, reconcile_ok=True)
+    with pytest.raises(InputError):
+        k.reset("RESET", orders_terminal=True, reconcile_ok=False)
+    with pytest.raises(ValueError):
+        k.reset("yes", orders_terminal=True, reconcile_ok=True)
+    assert k.latched
+    k.reset("RESET", orders_terminal=True, reconcile_ok=True)
+    assert not k.latched
+
+
+def test_restore_latched_starts_locked() -> None:
+    s = _Steps()
+    k = kl.LiveKill(s.cancel, s.record)
+    k.restore_latched(["unclean_previous_run"])
+    assert k.latched and k.reasons == ["unclean_previous_run"]
+
+
+# --- readiness ---------------------------------------------------------------------------------
+
+
+FEE = rd.FeeConfirmation(D("0.0005"), "2027-03-01", "owner account screen")
+
+
+def test_best_case_still_not_live_ready() -> None:
+    """Checklist 10: in this scope the adapter and the component reasons always remain."""
+    r = rd.live_readiness(rules(DOC_PUBLIC), FEE, _approval(), _run())
+    assert r.status == NOT_LIVE_READY
+    assert rd.ADAPTER in r.reasons
+    for reason in rd.COMPONENT_REASONS:
+        assert reason in r.reasons
+    assert rd.ACCOUNT_FEE not in r.reasons
+    assert rd.RULES_UNCONFIRMED not in r.reasons
+    assert rd.OWNER_APPROVAL not in r.reasons
+    assert set(FIXED_NOT_READY_REASONS) - {rd.ACCOUNT_FEE} <= set(r.reasons)
+
+
+@pytest.mark.parametrize("bad", [
+    rules(SYNTHETIC_TEST),
+    rules(UNCONFIRMED, step=None),
+    OrderRules.synthetic_unconstrained(),
+    OrderRules(RuleValue(D(5000), DOC_PUBLIC, DOC), None, RuleValue(D(1000), DOC_PUBLIC, DOC)),
+    OrderRules(RuleValue(D(0), DOC_PUBLIC, DOC), RuleValue(D("0.0001"), DOC_PUBLIC, DOC),
+               RuleValue(D(1000), DOC_PUBLIC, DOC)),
+])
+def test_rules_must_all_be_doc_public_and_positive(bad: OrderRules) -> None:
+    r = rd.live_readiness(bad, FEE, _approval(), _run())
+    assert rd.RULES_UNCONFIRMED in r.reasons and r.details[rd.RULES_UNCONFIRMED]
+
+
+@pytest.mark.parametrize("fee", [None, rd.FeeConfirmation(0.0005, "2027-03-01", "x"),
+                                 rd.FeeConfirmation(D("0.0005"), "", "x"), rd.FeeConfirmation(D(1), "2027-03-01", "x"),
+                                 rd.FeeConfirmation(D("0.0005"), "2027-03-01", " ")])
+def test_fee_must_be_confirmed(fee: rd.FeeConfirmation | None) -> None:
+    assert rd.ACCOUNT_FEE in rd.live_readiness(rules(DOC_PUBLIC), fee, _approval(), _run()).reasons
+
+
+def test_approval_mismatch_keeps_owner_reason() -> None:
+    r = rd.live_readiness(rules(DOC_PUBLIC), FEE, _approval(), _run(candidate="DDC-20"))
+    assert rd.OWNER_APPROVAL in r.reasons and "candidate" in r.details[rd.OWNER_APPROVAL]
+    assert rd.OWNER_APPROVAL in rd.live_readiness(rules(DOC_PUBLIC), FEE, None, _run()).reasons
+
+
+def test_no_component_is_marked_implemented_in_pr_a() -> None:
+    assert rd.IMPLEMENTED_COMPONENTS == frozenset()
