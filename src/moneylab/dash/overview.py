@@ -22,6 +22,7 @@ from moneylab.dash import ops_checks as ops
 
 PROBLEM_ROWS = 7
 STRIP_MAX = 400  # dates in the strip at most (the period is 365)
+STRIP_CELLS = min(STRIP_MAX, ops.PERIOD_DAYS)  # the cells the strip can show (page_check.row_limits)
 _RANK = {"bad": 0, "caution": 1, "warn": 2}
 
 
@@ -117,7 +118,7 @@ def strip_html(c: ops.Checks, summaries: list[dict[str, Any]], today: date) -> l
         return parts + ["<p class='muted'>study가 아직 시작되지 않았습니다.</p>"]
     days = {d.date: d for d in study[0].get("days", [])}
     devs = dict(c.devs) if c.study_started else {}
-    last = min(max(today, j0 + timedelta(days=90)), j0 + timedelta(days=min(STRIP_MAX, ops.PERIOD_DAYS) - 1))
+    last = min(max(today, j0 + timedelta(days=90)), j0 + timedelta(days=STRIP_CELLS - 1))
     cells = []
     d = j0
     while d <= last:

@@ -35,8 +35,8 @@ def row_limits() -> dict[str, int]:
         "problems": overview.PROBLEM_ROWS,
         "deviations": ops.DEVIATIONS_SHOWN,
         "requests": dash.LT2_REQUEST_DAYS,
-        "report_cells": reports_tab.MAX_CELL_ROWS + 1,  # and the one "(더 있음, 표시 안 함)" row
-        "strip": overview.STRIP_MAX,
+        "report_cells": reports_tab.MAX_CELL_ROWS,  # its "(더 있음, 표시 안 함)" row (class more) is not counted
+        "strip": overview.STRIP_CELLS,
     }
 
 
@@ -60,8 +60,8 @@ class _Marked:
 
 
 class _Rows(HTMLParser):
-    """Rows of every element named with data-rows: table rows below the header row (a table's first row), or
-    the day cells of the strip."""
+    """Rows of every element named with data-rows: its own rows below the header row (a table's first row; not
+    the rows of a table inside it, nor a "more" row that says rows were left out), or the day cells of the strip."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -73,8 +73,9 @@ class _Rows(HTMLParser):
         for m in self._open:
             if tag == m.tag:
                 m.depth += 1
-            if (m.tag == "table" and tag == "tr") or (m.tag == "div" and tag == "span"
-                                                      and "day" in (a.get("class") or "").split()):
+            classes = (a.get("class") or "").split()
+            if (m.tag == "table" and tag == "tr" and m.depth == 1 and "more" not in classes) or \
+                    (m.tag == "div" and tag == "span" and "day" in classes):
                 m.rows += 1
         name = a.get("data-rows")
         if name is not None:

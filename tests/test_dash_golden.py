@@ -24,7 +24,7 @@ from test_dash_ops_checks import HEADER, SHA, _row
 from test_lt_fwd_dash import make_day
 from test_lt_fwd_dash_02 import CODE2, SECRET, make_day2
 
-from moneylab.dash import app, overview, page_check
+from moneylab.dash import app, overview, page_check, reports_tab
 from moneylab.dash import lt_fwd_dash as dash
 from moneylab.dash import ops_checks as ops
 
@@ -104,7 +104,8 @@ def render(state: str, tmp: Path) -> dict[str, str]:
     out = {}
     for tab, _name in app.TABS:
         html = app.page(tab, src, KEY, now=NOW)
-        for t in {str(tmp), tmp.as_posix(), str(tmp).replace("\\", "\\\\")}:
+        for t in sorted({v for p in (str(tmp), tmp.as_posix(), str(tmp).replace("\\", "\\\\"))
+                         for v in (p, dash._e(p))}, key=len, reverse=True):  # also as the page escapes it
             html = html.replace(t, "<tmp>")
         # a path under the tmp folder reads the same on Windows and Linux
         out[tab] = re.sub(r"<tmp>[^<'\"\s]*", lambda m: m.group(0).replace("\\", "/"), html)
@@ -197,12 +198,40 @@ def test_a_table_over_its_limit_or_without_a_limit_is_a_problem(monkeypatch: pyt
         f"lt1: the table 'problems' has {overview.PROBLEM_ROWS + 1} rows (limit {overview.PROBLEM_ROWS})"]
     assert page_check.check_rows("lt1", "<table data-rows='other'><tr><th>h</th></tr></table>") == [
         "lt1: the table 'other' has no row limit"]
-    strip = "<div class='strip' data-rows='strip'>" + "<span class='day ok'>✓</span>" * (overview.STRIP_MAX + 1) + \
+    strip = "<div class='strip' data-rows='strip'>" + "<span class='day ok'>✓</span>" * (overview.STRIP_CELLS + 1) + \
         "<span class='legend'>x</span></div><span class='day ok'>outside</span>"
-    assert page_check.table_rows(strip) == [("strip", overview.STRIP_MAX + 1)]
+    assert page_check.table_rows(strip) == [("strip", overview.STRIP_CELLS + 1)]
+    assert page_check.check_rows("lt1", strip) == [
+        f"lt1: the table 'strip' has {overview.STRIP_CELLS + 1} rows (limit {overview.STRIP_CELLS})"]
     # the page check of the real tabs runs the row check too
     monkeypatch.setattr(app, "page", lambda tab, src, key, now: "<html><head></head><body>" + over + "</body></html>")
     _lines, problems = page_check.run(app.Source(Path("none"), None, "", None), 10.0, NOW)
     assert problems == [f"{t}: the table 'problems' has {overview.PROBLEM_ROWS + 1} rows (limit "
                         f"{overview.PROBLEM_ROWS})" for t, _n in app.TABS]
 
+
+
+def test_the_strip_limit_is_what_the_strip_can_show() -> None:
+    assert page_check.row_limits()["strip"] == overview.STRIP_CELLS == min(overview.STRIP_MAX, ops.PERIOD_DAYS)
+
+
+def test_a_table_inside_a_named_table_does_not_add_to_its_rows() -> None:
+    html = ("<table data-rows='problems'><tr><th>h</th></tr><tr><td><table><tr><td>a</td></tr><tr><td>b</td></tr>"
+            "</table></td></tr></table>")
+    assert page_check.table_rows(html) == [("problems", 1)]
+
+
+@pytest.mark.parametrize("cells,shown,more", [(reports_tab.MAX_CELL_ROWS, reports_tab.MAX_CELL_ROWS, False),
+                                              (reports_tab.MAX_CELL_ROWS + 1, reports_tab.MAX_CELL_ROWS, True)])
+def test_the_report_cell_table_keeps_its_limit_with_or_without_the_more_row(cells: int, shown: int,
+                                                                            more: bool) -> None:
+    html = "".join(reports_tab._cells_html({f"C{i}/E0": {"n_returns": 1} for i in range(cells)}))
+    assert dict(page_check.table_rows(html))["report_cells"] == shown
+    assert ("(더 있음, 표시 안 함)" in html) is more and page_check.check_rows("reports", html) == []
+
+
+def test_one_report_cell_row_too_many_is_a_problem() -> None:
+    rows = "".join("<tr><td>c</td></tr>" for _ in range(reports_tab.MAX_CELL_ROWS + 1))
+    html = f"<table data-rows='report_cells'><tr><th>cell</th></tr>{rows}</table>"
+    assert page_check.check_rows("reports", html) == [
+        f"reports: the table 'report_cells' has {reports_tab.MAX_CELL_ROWS + 1} rows (limit {reports_tab.MAX_CELL_ROWS})"]

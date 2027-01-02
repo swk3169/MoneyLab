@@ -122,7 +122,8 @@ def _cells_html(cells: Any) -> list[str]:
              "<table data-rows='report_cells'><tr><th>cell</th>" + "".join(f"<th>{e(h)}</th>" for _k, h in CELL_COLUMNS) + "</tr>"]
     for name, m in cells.items():
         if budget[0] <= 0:
-            parts.append(f"<tr><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(더 있음, 표시 안 함)</td></tr>")
+            parts.append(f"<tr class='more'><td colspan='{len(CELL_COLUMNS) + 1}' class='muted'>(더 있음, 표시 안 함)"
+                         "</td></tr>")
             break
         budget[0] -= 1
         if not isinstance(m, dict):
